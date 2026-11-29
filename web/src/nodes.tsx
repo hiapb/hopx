@@ -563,19 +563,17 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
           <button type="button" className="button-link data-title node-name" onClick={() => showDetails(node.id)}>
             <NodeFlag node={node} /><DismissibleTooltip title={name}><span>{name}</span></DismissibleTooltip>
           </button>
-          {narrow && <NodeStatus online={node.online} />}
         </div>;
       },
     },
     ...(!narrow && showExitIP ? [addressColumn] : []),
-    ...(!narrow ? [
-      {
-        title: "状态",
-        key: "status",
-        width: 56,
-        render: (_: unknown, node: Node) => <NodeStatus online={node.online} />,
-      },
-    ] : []),
+    {
+      title: "状态",
+      key: "status",
+      width: mobile ? 64 : 56,
+      shouldCellUpdate: (node, previous) => node.online !== previous.online,
+      render: (_, node) => <NodeStatus online={node.online} />,
+    },
     ...trafficDirections.map(direction => ({
       title: direction.label,
       key: `${direction.rate}-${narrow ? "mobile" : "desktop"}`,
