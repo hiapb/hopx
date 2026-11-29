@@ -609,6 +609,7 @@ button.probe-meter { width: 100%; border: 0; border-radius: 4px; background: non
   .probe-filters .ant-select { flex: 1 1 94px; max-width: none; }
   .node-head { gap: 0 10px; }
   .probe-group-rates { gap: 2px 8px; }
+  .node-table .probe-rate { white-space: nowrap; }
   .probe-rate-unit { font-size: 11px; font-weight: 550; }
 }
 @media (max-width: 355px) {
@@ -617,7 +618,6 @@ button.probe-meter { width: 100%; border: 0; border-radius: 4px; background: non
   .probe-filters .ant-select { min-width: 0; }
   .probe-group-rates { flex-wrap: nowrap; }
   .probe-group-rates .probe-rate { font-size: 13px; }
-  .node-table .probe-rate-unit { display: block; }
 }
 
 .section-title { margin-bottom: 12px; }

@@ -579,7 +579,7 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
     ...trafficDirections.map(direction => ({
       title: direction.label,
       key: `${direction.rate}-${narrow ? "mobile" : "desktop"}`,
-      width: mobile ? 84 : narrow ? "25%" : screens.xl ? 105 : 90,
+      width: mobile ? 96 : narrow ? "25%" : screens.xl ? 105 : 90,
       className: "probe-rate-cell",
       align: "right" as const,
       shouldCellUpdate: (node: Node, previous: Node) =>
@@ -727,7 +727,7 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
                   size="small"
                   rowKey="id"
                   tableLayout="fixed"
-                  scroll={mobile ? { x: (showExitIP ? 780 : 632) + (user.admin || lookingGlass ? 40 : 0) } : undefined}
+                  scroll={mobile ? { x: columns.reduce((width, column) => width + (typeof column.width === "number" ? column.width : 0), 0) } : undefined}
                   dataSource={matches}
                   pagination={matches.length > 25 ? { pageSize: 25, hideOnSinglePage: true, size: "small" } : false}
                   columns={columns}
