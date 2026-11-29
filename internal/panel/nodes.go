@@ -1367,6 +1367,11 @@ func (s *Server) syncNode(w http.ResponseWriter, r *http.Request) {
 		config.value.Revision = digest(config.value.Revision + ":without-haproxy")[:32]
 		config.previous = wire.Config{}
 	}
+	if !input.AcceptHAProxyQuota && slices.ContainsFunc(config.value.Rules, wire.Forward.HAProxyQuotaManaged) {
+		config.value.Rules = slices.DeleteFunc(slices.Clone(config.value.Rules), wire.Forward.HAProxyQuotaManaged)
+		config.value.Revision = digest(config.value.Revision + ":without-haproxy-quota")[:32]
+		config.previous = wire.Config{}
+	}
 	if !input.AcceptUDPProxy {
 		unsupportedUDP := func(f wire.Forward) bool {
 			return f.ProxyOut && f.ProxyOutVersion == 2 && f.Protocol != "tcp"

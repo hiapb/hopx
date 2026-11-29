@@ -626,6 +626,40 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 	respond(w, 200, list)
 }
 
+func (s *Server) ruleTraffic(w http.ResponseWriter, r *http.Request, u User) {
+	var rules []int64
+	if !decodeLimit(w, r, &rules, 24<<10) {
+		return
+	}
+	if len(rules) > 1000 || slices.ContainsFunc(rules, func(id int64) bool { return id <= 0 }) {
+		fail(w, 400, "规则编号无效")
+		return
+	}
+	ids, _ := json.Marshal(rules)
+	var usage struct {
+		Used             int64  `json:"used"`
+		Quota            int64  `json:"quota"`
+		Expires          int64  `json:"expires"`
+		PlanID           int64  `json:"planId"`
+		MaxRules         int    `json:"maxRules"`
+		UnlimitedTraffic bool   `json:"unlimitedTraffic"`
+		ServiceBlock     string `json:"serviceBlock"`
+	}
+	var traffic string
+	// Keep account usage and the requested rule counters on one SQLite snapshot.
+	err := s.db.QueryRowContext(r.Context(), `SELECT u.used,u.quota,u.expires,u.plan_id,u.max_rules,u.unlimited_traffic,`+ruleServiceBlockSQL+`,
+		(SELECT json_group_object(r.id,json_array(coalesce(t.inbound,0),coalesce(t.outbound,0)))
+		 FROM json_each(?) AS selected CROSS JOIN rules r ON r.id=selected.value
+		 LEFT JOIN traffic t ON t.rule_id=r.id WHERE r.owner=u.id OR u.admin=1)
+		FROM users u WHERE u.id=?`, string(ids), u.ID).
+		Scan(&usage.Used, &usage.Quota, &usage.Expires, &usage.PlanID, &usage.MaxRules, &usage.UnlimitedTraffic, &usage.ServiceBlock, &traffic)
+	if err != nil {
+		dbFailure(w, err)
+		return
+	}
+	respond(w, 200, map[string]any{"usage": usage, "rules": json.RawMessage(traffic)})
+}
+
 func targetOK(target string) bool {
 	host, port, e := net.SplitHostPort(target)
 	n, parse := strconv.Atoi(port)

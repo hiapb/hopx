@@ -31,10 +31,15 @@ type localGrant struct {
 func (q *quotaBook) updateRules(rules []wire.Forward) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	previous := q.rules
 	q.rules = make(map[quotaKey]bool)
 	for _, rule := range rules {
-		if rule.Enabled && rule.QuotaManaged && (!rule.HAProxy || rule.Protocol != "tcp") {
-			q.rules[quotaKey{rule.Owner, rule.QuotaEpoch}] = true
+		if rule.Enabled && rule.QuotaManaged {
+			key := quotaKey{rule.Owner, rule.QuotaEpoch}
+			if !previous[key] && q.active[key] == nil {
+				q.requestSync()
+			}
+			q.rules[key] = true
 		}
 	}
 	for key := range q.changes {
@@ -188,6 +193,9 @@ func (q *quotaBook) take(rule wire.Forward, length int) (quotaReservation, bool)
 func (q *quotaBook) reserve(rule wire.Forward, length int, wait bool) (quotaReservation, bool, <-chan struct{}) {
 	if !rule.QuotaManaged || rule.Ratio == 0 {
 		return quotaReservation{}, true, nil
+	}
+	if rule.Expires > 0 && rule.Expires <= time.Now().Unix() {
+		return quotaReservation{}, false, nil
 	}
 	cost := int64(length) * rule.Ratio
 	q.mu.Lock()

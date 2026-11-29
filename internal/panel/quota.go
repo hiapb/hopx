@@ -24,7 +24,7 @@ func (s *Server) allocateNodeQuota(node, group int64, generation string, rules [
 	eligible := make(map[int64]int64)
 	paired := make(map[int64]bool)
 	for _, rule := range rules {
-		if rule.QuotaManaged && (!rule.HAProxy || rule.Protocol != "tcp") {
+		if rule.QuotaManaged {
 			eligible[rule.Owner] = rule.QuotaEpoch
 			paired[rule.Owner] = paired[rule.Owner] || metered && rule.EntryRatio > 0 &&
 				(rule.ExitMeter != "" && rule.Ratio > rule.EntryRatio ||

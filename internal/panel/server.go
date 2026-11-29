@@ -641,6 +641,7 @@ func (s *Server) Handler() http.Handler {
 	user("GET /api/rules/folders", s.ruleFolders)
 	user("PUT /api/rules/folders", s.ruleFolders)
 	user("GET /api/rules/statistics", s.ruleStatistics)
+	user("POST /api/rules/traffic", s.ruleTraffic)
 	user("POST /api/rules", s.saveRule)
 	user("POST /api/rules/preflight", s.preflightRule)
 	user("POST /api/rules/{id}/diagnose", s.diagnoseRule)

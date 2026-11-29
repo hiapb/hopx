@@ -70,6 +70,10 @@ type InputRule = Omit<Rule, "targets" | "path" | "backupPath" | "tlsAllowedUsers
 };
 type BatchInput = { entry?: number; path?: number[]; targets: string; options?: string };
 type RuleFilters = { name?: string; entry?: number; exit?: number; port?: number; target?: string };
+type RuleTraffic = {
+  usage: Pick<User, "used" | "quota" | "unlimitedTraffic" | "expires" | "maxRules" | "planId" | "serviceBlock">;
+  rules: Record<number, [inbound: number, outbound: number]>;
+};
 const runtimeLabels: Record<string, { label: string; color: string }> = {
   paused: { label: "已暂停", color: "default" },
   offline: { label: "入口离线", color: "default" },
@@ -179,6 +183,59 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
     "/rules?limit=" + pageSize + "&" + filters + (adminSearch ? "&owners=1" : "") + (sort ? "&direction=" + direction + "&offset=" + offset : "&before=" + before),
     [],
   );
+  const visibleRules = list.value;
+  const showSummary = !owner && !adminSearch;
+  const [trafficSnapshot, setTrafficSnapshot] = useState<{ visibleRules: Rule[]; data: RuleTraffic }>();
+  const traffic = trafficSnapshot?.visibleRules === visibleRules ? trafficSnapshot.data : undefined;
+  const usage = traffic?.usage ?? user;
+  useEffect(() => {
+    if (!showSummary && !visibleRules.length) return;
+    const ids = visibleRules.map(rule => rule.id);
+    let request: AbortController | undefined;
+    let timer: number | undefined;
+    let lastSnapshot = "";
+
+    async function refreshTraffic() {
+      if (document.hidden || request) return;
+      const current = new AbortController();
+      request = current;
+      try {
+        const data = await api<RuleTraffic>("/rules/traffic", "POST", ids, current.signal);
+        if (!current.signal.aborted) {
+          const snapshot = JSON.stringify(data);
+          if (snapshot !== lastSnapshot) {
+            lastSnapshot = snapshot;
+            setTrafficSnapshot({ visibleRules, data });
+          }
+        }
+      } catch {
+        // The next refresh can recover from a transient connection failure.
+      } finally {
+        if (request === current) {
+          request = undefined;
+          if (!document.hidden) timer = window.setTimeout(refreshTraffic, 5000);
+        }
+      }
+    }
+
+    function stopRefresh() {
+      window.clearTimeout(timer);
+      request?.abort();
+      request = undefined;
+    }
+
+    function updateVisibility() {
+      stopRefresh();
+      if (!document.hidden) void refreshTraffic();
+    }
+
+    document.addEventListener("visibilitychange", updateVisibility);
+    void refreshTraffic();
+    return () => {
+      document.removeEventListener("visibilitychange", updateVisibility);
+      stopRefresh();
+    };
+  }, [visibleRules, showSummary]);
   const countFilters = new URLSearchParams(filters);
   countFilters.delete("sort");
   const hasFilter = Boolean(ruleID || owner || label !== undefined || search.trim() || status ||
@@ -188,9 +245,9 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
   const showFilteredTotal = hasFilter || adminSearch;
   const filteredRules = useData<{ total: number; owner?: number; serviceBlock?: string }>(showFilteredTotal ? "/rules/count?" + countFilters : null, { total: 0 });
   const ownRules = !owner || owner === user.id;
-  const creationBlock = ownRules ? user.serviceBlock
+  const creationBlock = ownRules ? usage.serviceBlock
     : filteredRules.value.owner === owner ? filteredRules.value.serviceBlock : undefined;
-  const subscribed = hasPlan(user);
+  const subscribed = hasPlan(usage);
   const totals = showFilteredTotal ? filteredRules : allRules;
   const foldersPath = "/rules/folders" + (owner ? "?owner=" + owner : "");
   const folders = useData<{ name: string; count: number }[]>(foldersPath, []);
@@ -626,10 +683,10 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
           <RefreshButton reload={[...ruleReloads, groups.reload]} />
         </Space>
       </header>
-      {!owner && !adminSearch && <dl className="rule-summary">
-        <div><dt>流量</dt><dd>{bytes(user.used)} / {subscribed && user.unlimitedTraffic ? "不限流量" : bytes(subscribed ? user.quota : 0)}</dd></div>
-        <div><dt>到期</dt><dd>{planExpiryLabel(user)}</dd></div>
-        <div><dt>规则数</dt><dd>{allRules.value.total} / {ruleLimitLabel(user)}</dd></div>
+      {showSummary && <dl className="rule-summary">
+        <div><dt>流量</dt><dd>{bytes(usage.used)} / {subscribed && usage.unlimitedTraffic ? "不限流量" : bytes(subscribed ? usage.quota : 0)}</dd></div>
+        <div><dt>到期</dt><dd>{planExpiryLabel(usage)}</dd></div>
+        <div><dt>规则数</dt><dd>{allRules.value.total} / {ruleLimitLabel(usage)}</dd></div>
       </dl>}
       {creationBlock && <Alert className="alert-gap" type="info" showIcon message={creationBlock}
         action={ownRules && (subscribed || showShop) && <Button size="small" href={subscribed ? "#/profile" : "#/shop"}>
@@ -858,9 +915,10 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
               ...sortable("traffic"),
               width: 106,
               align: "right",
-              render: (_, r) => (
-                <span className="mono">{((r.in + r.out) / 2 ** 30).toFixed(2)} GiB</span>
-              ),
+              render: (_, r) => {
+                const [inbound, outbound] = traffic?.rules[r.id] ?? [r.in, r.out];
+                return <span className="mono">{((inbound + outbound) / 2 ** 30).toFixed(2)} GiB</span>;
+              },
             },
             {
               title: "状态",
@@ -1053,8 +1111,8 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
                 {detail.protocol === "haproxy-both" && <dl><dt>UDP 路径</dt><dd>{pathWithRatio(detail.path, detail.routeRepair?.path)}</dd></dl>}
               </> : <dl><dt>出口</dt><dd>{pathWithRatio(detail.path, detail.routeRepair?.path)}</dd></dl>}
               {(!!detail.backupPath?.length || detail.routeRepair?.backupPath) && <dl><dt>{detail.protocol === "haproxy-both" ? "UDP 备用路径" : "备用链路"}</dt><dd>{pathWithRatio(detail.backupPath, detail.routeRepair?.backupPath)}</dd></dl>}
-              <dl><dt>入站流量</dt><dd>{bytes(detail.in)}</dd></dl>
-              <dl><dt>出站流量</dt><dd>{bytes(detail.out)}</dd></dl>
+              <dl><dt>入站流量</dt><dd>{bytes(traffic?.rules[detail.id]?.[0] ?? detail.in)}</dd></dl>
+              <dl><dt>出站流量</dt><dd>{bytes(traffic?.rules[detail.id]?.[1] ?? detail.out)}</dd></dl>
               <dl>
                 <dt>目标地址</dt>
                 <dd>{detail.tlsShared ? "按 SNI 分流" : detail.targets?.map((target, index) => <div className="mono table-address" key={index}>{target}</div>)}</dd>

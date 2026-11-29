@@ -137,7 +137,7 @@ func (e *Engine) serveUDP(ctx context.Context, l *listener) {
 		sessions.mu.Lock()
 		s := sessions.items[addr]
 		if s == nil {
-			rr := l.route.Load()
+			rr := l.route.Load().ruleRuntime
 			select {
 			case e.slots <- struct{}{}:
 				if rr.admit(addr.Addr().String()) {

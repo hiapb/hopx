@@ -451,7 +451,7 @@ func TestQuotaReservationsAcrossNodes(t *testing.T) {
 	if _, err = s.db.Exec("UPDATE users SET quota=100,unlimited_traffic=0,expires=unixepoch()+600 WHERE id=1"); err != nil {
 		t.Fatal(err)
 	}
-	rules := []wire.Forward{{Rule: wire.Rule{Owner: 1}, QuotaManaged: true}}
+	rules := []wire.Forward{{Rule: wire.Rule{Owner: 1, Protocol: "tcp"}, HAProxy: true, HAProxyRatio: 1000, QuotaManaged: true}}
 	claims := []wire.QuotaClaim{{Owner: 1, Want: true}}
 	g, _, err := s.allocateQuota(10, token(), rules, claims)
 	if err != nil || len(g) != 1 || g[0].Allocated != 100000 {
@@ -470,6 +470,41 @@ func TestQuotaReservationsAcrossNodes(t *testing.T) {
 	remaining, _, err := s.allocateQuota(11, token(), rules, claims)
 	if err != nil || len(remaining) != 1 || remaining[0].Allocated != 35000 {
 		t.Fatalf("remaining: %+v (%v)", remaining, err)
+	}
+}
+
+func TestNodeSyncRequiresQuotaSupportForMeteredHAProxy(t *testing.T) {
+	s, err := Open(Options{Database: filepath.Join(t.TempDir(), "quota.db"), AdminPassword: "fixture-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	giveFixtureUsersActivePlan(t, s)
+	if _, err := s.db.Exec(`
+		UPDATE users SET quota=100,unlimited_traffic=0 WHERE id=1;
+		INSERT INTO groups(id,name,kind,first_port,last_port,ratio,user_group,offline_seconds)
+			VALUES(1,'entry','entry',10000,20000,1000,0,30);
+		INSERT INTO devices(id,group_id,token,registration) VALUES(1,1,?,'{"name":"node"}');
+		INSERT INTO rules(id,owner,entry,port,json) VALUES
+			(1,1,1,10001,'{"name":"proxy","entry":1,"port":10001,"protocol":"haproxy-tcp","enabled":true,"targets":["127.0.0.1:443"]}'),
+			(2,1,1,10002,'{"name":"builtin","entry":1,"port":10002,"protocol":"tcp","enabled":true,"targets":["127.0.0.1:443"]}');
+	`, digest("fixture-token")); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(s.Handler())
+	defer server.Close()
+	headers := map[string]string{"Authorization": "Bearer fixture-token", "X-Node-ID": "1"}
+	heartbeat := wire.Heartbeat{AcceptHAProxy: true, AcceptHAProxyHandoff: true, AcceptDelta: true}
+	var legacy, upgraded wire.Sync
+	testRequest(t, server.Client(), "POST", server.URL+"/api/node/sync", headers, heartbeat, 200, &legacy)
+	if legacy.Config == nil || len(legacy.Config.Rules) != 1 || legacy.Config.Rules[0].ID != 2 {
+		t.Fatalf("legacy node received an unenforceable proxy rule: %+v", legacy.Config)
+	}
+	heartbeat.AcceptHAProxyQuota, heartbeat.Revision = true, legacy.Config.Revision
+	testRequest(t, server.Client(), "POST", server.URL+"/api/node/sync", headers, heartbeat, 200, &upgraded)
+	if upgraded.Config == nil || len(upgraded.Config.Rules) != 2 || !upgraded.Config.Rules[0].HAProxyQuotaManaged() ||
+		upgraded.Config.Revision == legacy.Config.Revision {
+		t.Fatalf("upgraded node did not receive the managed rule: %+v", upgraded.Config)
 	}
 }
 

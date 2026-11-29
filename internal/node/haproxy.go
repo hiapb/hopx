@@ -29,15 +29,16 @@ type proxyRule struct {
 }
 
 type proxyProcess struct {
-	socket    string
-	command   *exec.Cmd
-	done      chan struct{}
-	exitError error
-	counters  map[int64]*counter
-	last      map[int64][2]int64
-	frontends map[int64]proxyFrontend
-	draining  bool
-	log       proxyTrafficLog
+	socket       string
+	command      *exec.Cmd
+	done         chan struct{}
+	exitError    error
+	counters     map[int64]*counter
+	quotaSockets map[int64]string
+	last         map[int64][2]int64
+	frontends    map[int64]proxyFrontend
+	draining     bool
+	log          proxyTrafficLog
 }
 
 // Runtime stats account for live sessions. Close logs cover bytes sent after
@@ -100,7 +101,6 @@ func (p *proxyProcess) flushTraffic() {
 type proxyFrontend struct {
 	expires int64
 	targets int
-	metered bool
 }
 
 type proxyStartupLog struct {
@@ -130,10 +130,7 @@ type proxyEngine struct {
 	listeners, connections int
 	reserved               int
 	expiry                 *time.Timer
-	reportUntil            time.Time
 }
-
-func meteredProxy(rule wire.Forward) bool { return rule.HAProxy && rule.QuotaManaged }
 
 func (p *proxyEngine) available() bool { return bundledHAProxy != "" || p.binary != "" }
 
@@ -161,12 +158,6 @@ func (p *proxyEngine) executable() (path string, cleanup func(), err error) {
 		return "", nil, err
 	}
 	return file.Name(), cleanup, nil
-}
-
-func (e *Engine) authorizeProxyTraffic(period time.Duration) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.proxy.reportUntil = time.Now().Add(max(30*time.Second, 3*period))
 }
 
 func (p *proxyProcess) running() bool {
@@ -282,10 +273,6 @@ func (e *Engine) scheduleProxyExpiry() {
 		e.proxy.expiry = nil
 	}
 	var earliest time.Time
-	reportUntil := e.proxy.reportUntil
-	if reportUntil.IsZero() {
-		reportUntil = time.Now()
-	}
 	for _, process := range []*proxyProcess{e.proxy.active, e.proxy.draining} {
 		if !process.running() {
 			continue
@@ -297,9 +284,6 @@ func (e *Engine) scheduleProxyExpiry() {
 					earliest = deadline
 				}
 			}
-			if frontend.metered && (earliest.IsZero() || reportUntil.Before(earliest)) {
-				earliest = reportUntil
-			}
 		}
 	}
 	if !earliest.IsZero() {
@@ -310,12 +294,8 @@ func (e *Engine) scheduleProxyExpiry() {
 			for _, process := range []*proxyProcess{e.proxy.active, e.proxy.draining} {
 				stopped := make(map[int64]bool)
 				process.stopFrontends(func(id int64, frontend proxyFrontend) bool {
-					staleMeter := frontend.metered && !now.Before(e.proxy.reportUntil)
-					if staleMeter || frontend.expires > 0 && frontend.expires <= now.Unix() {
+					if frontend.expires > 0 && frontend.expires <= now.Unix() {
 						stopped[id] = true
-						if staleMeter && process == e.proxy.active {
-							e.applied = ""
-						}
 						return true
 					}
 					return false
@@ -339,6 +319,9 @@ func (e *Engine) scheduleProxyExpiry() {
 }
 
 func (p *proxyProcess) sample() (int, error) {
+	if len(p.counters) == 0 {
+		return 0, nil
+	}
 	conn, err := net.DialTimeout("unix", p.socket, 250*time.Millisecond)
 	if err != nil {
 		return 0, err
@@ -459,13 +442,18 @@ func proxyConfig(rules []proxyRule, hosts []string, maxConnections int) (string,
 	fd := 3
 	for _, rule := range rules {
 		fmt.Fprintf(&config, "\nfrontend hopx_%d\n", rule.ID)
+		bindHosts := hosts
+		if rule.HAProxyQuotaManaged() {
+			fmt.Fprintf(&config, "    no log\n    bind unix@%s/q-%d accept-proxy mode 600\n", proxyDirectoryPlaceholder, rule.ID)
+			bindHosts = nil
+		}
 		if rule.HAProxyRatio > 0 {
 			fmt.Fprintf(&config, "    # traffic quota epoch %d\n", rule.QuotaEpoch)
 		}
 		if rule.Expires > 0 {
 			fmt.Fprintf(&config, "    tcp-request connection reject if { date ge %d }\n", rule.Expires)
 		}
-		for _, host := range hosts {
+		for _, host := range bindHosts {
 			bind := net.JoinHostPort(host, strconv.Itoa(rule.Port))
 			if host != "" && !safeProxyAddress(bind, true) {
 				return "", fmt.Errorf("HAProxy requires an IP bind address: %s", host)
@@ -530,6 +518,9 @@ func (e *Engine) stageProxy(ctx context.Context, rules []proxyRule, pending map[
 		}
 	}()
 	for _, rule := range rules {
+		if rule.HAProxyQuotaManaged() {
+			continue
+		}
 		for _, host := range e.bind {
 			key := listenerKey{host: host, network: "tcp", port: rule.Port}
 			l := pending[key]
@@ -557,6 +548,8 @@ func (e *Engine) stageProxy(ctx context.Context, rules []proxyRule, pending map[
 
 var errProxyStartupTimeout = errors.New("HAProxy startup timed out")
 
+const proxyDirectoryPlaceholder = "__HOPX_PRIVATE_SOCKET_DIR__"
+
 func startProxy(ctx context.Context, binary, config string, files []*os.File, rules []proxyRule, save func() error) (*proxyProcess, error) {
 	dir, err := os.MkdirTemp("/tmp", "hopx-ha-")
 	if err != nil {
@@ -570,7 +563,7 @@ func startProxy(ctx context.Context, binary, config string, files []*os.File, ru
 	}()
 	path := filepath.Join(dir, "haproxy.cfg")
 	socket := filepath.Join(dir, "admin.sock")
-	content := "global\n    stats socket " + socket + " mode 600 level admin\n" + config
+	content := "global\n    stats socket " + socket + " mode 600 level admin\n" + strings.ReplaceAll(config, proxyDirectoryPlaceholder, dir)
 	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
 		return nil, err
 	}
@@ -602,12 +595,17 @@ func startProxy(ctx context.Context, binary, config string, files []*os.File, ru
 	var stderr proxyStartupLog
 	command.Stderr = &stderr
 	p := &proxyProcess{socket: socket, command: command, done: make(chan struct{}), counters: make(map[int64]*counter),
-		last: make(map[int64][2]int64), frontends: make(map[int64]proxyFrontend, len(rules)),
+		quotaSockets: make(map[int64]string),
+		last:         make(map[int64][2]int64), frontends: make(map[int64]proxyFrontend, len(rules)),
 		log: proxyTrafficLog{closed: make(map[int64][2]int64, len(rules))}}
 	command.Stdout = &p.log
 	for _, rule := range rules {
-		p.counters[rule.ID] = rule.stats
-		p.frontends[rule.ID] = proxyFrontend{expires: rule.Expires, targets: len(rule.Targets), metered: meteredProxy(rule.Forward)}
+		if rule.HAProxyQuotaManaged() {
+			p.quotaSockets[rule.ID] = filepath.Join(dir, fmt.Sprintf("q-%d", rule.ID))
+		} else {
+			p.counters[rule.ID] = rule.stats
+		}
+		p.frontends[rule.ID] = proxyFrontend{expires: rule.Expires, targets: len(rule.Targets)}
 	}
 	if err := command.Start(); err != nil {
 		return nil, fmt.Errorf("start HAProxy: %w", err)
@@ -662,14 +660,57 @@ func (e *Engine) commitProxy(next *proxyProcess, config string, rules []proxyRul
 	}
 	if next != nil {
 		for _, rule := range rules {
-			next.counters[rule.ID] = rule.stats
-			next.frontends[rule.ID] = proxyFrontend{expires: rule.Expires, targets: len(rule.Targets), metered: meteredProxy(rule.Forward)}
+			if !rule.HAProxyQuotaManaged() {
+				next.counters[rule.ID] = rule.stats
+			}
+			next.frontends[rule.ID] = proxyFrontend{expires: rule.Expires, targets: len(rule.Targets)}
 		}
 	}
 	e.proxy.config = config
 	e.proxy.listeners = len(rules) * len(e.bind)
 	e.releaseIdleProxySessions()
 	e.scheduleProxyExpiry()
+}
+
+func (route *listenerRoute) serveQuotaProxy(client net.Conn) {
+	defer client.Close()
+	ctx := route.lifetime
+	billing := route.rule
+	billing.Ratio = billing.HAProxyRatio
+	reservation, allowed := route.quota.take(billing, 1)
+	if !allowed {
+		return
+	}
+	reservation.finish(0)
+	dialer := net.Dialer{Timeout: time.Second}
+	target, err := dialer.DialContext(ctx, "unix", route.proxyAddress)
+	if err != nil {
+		return
+	}
+	defer target.Close()
+	stop := context.AfterFunc(ctx, func() {
+		client.Close()
+		target.Close()
+	})
+	defer stop()
+	_ = target.SetWriteDeadline(time.Now().Add(time.Second))
+	if proxyOutput(target, client.RemoteAddr(), client.LocalAddr(), 2) != nil {
+		return
+	}
+	_ = target.SetWriteDeadline(time.Time{})
+	stats := route.proxyAccounting
+	if !stats.retain() {
+		return
+	}
+	defer stats.writers.Add(-1)
+	route.recordRoute(&route.lastTCPRoute, false)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		route.copy(ctx, target, client, billing, &stats.in)
+	}()
+	route.copy(ctx, client, target, billing, &stats.out)
+	<-done
 }
 
 func (e *Engine) reserveProxySessions() error {

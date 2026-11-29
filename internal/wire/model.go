@@ -208,6 +208,10 @@ type Forward struct {
 	Backup [][]Hop `json:"backup,omitempty"`
 }
 
+func (f Forward) HAProxyQuotaManaged() bool {
+	return f.HAProxy && f.QuotaManaged && f.HAProxyRatio > 0
+}
+
 type Config struct {
 	Revision  string    `json:"revision"`
 	Rules     []Forward `json:"rules"`
@@ -294,6 +298,7 @@ type Heartbeat struct {
 	AcceptPortCheck             bool              `json:"acceptPortCheck,omitempty"`
 	AcceptHAProxy               bool              `json:"acceptHAProxy,omitempty"`
 	AcceptHAProxyHandoff        bool              `json:"acceptHAProxyHandoff,omitempty"`
+	AcceptHAProxyQuota          bool              `json:"acceptHAProxyQuota,omitempty"`
 	AcceptPing                  bool              `json:"acceptPing,omitempty"`
 	ActiveRelayMode             string            `json:"activeRelayMode,omitempty"`
 	RelayModeError              string            `json:"relayModeError,omitempty"`

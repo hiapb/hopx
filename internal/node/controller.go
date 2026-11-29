@@ -313,19 +313,14 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 				forward.Protocol = (wire.DeviceGroup{}).RuleNetwork(forward.Rule)
 			}
 		}
-		startup := config
-		if slices.ContainsFunc(config.Rules, meteredProxy) {
-			startup.Rules = slices.DeleteFunc(slices.Clone(config.Rules), meteredProxy)
-			startup.Revision = "waiting-for-traffic-sync"
-		}
-		if e = engine.Apply(dataContext, startup, nil); e != nil {
+		if e = engine.Apply(dataContext, config, nil); e != nil {
 			// A valid cached snapshot may contain a listener the panel has already
 			// changed. Let the candidate request the current snapshot before rollback.
 			upgradeErr = fmt.Errorf("load last applied config: %w", e)
 			slog.Warn("load last applied config", "error", e)
 			_ = atomicFile(filepath.Join(settings.Directory, "apply.error"), []byte(e.Error()), 0600)
 			config = wire.Config{}
-		} else if startup.Revision == config.Revision && config.Revision != "" {
+		} else if config.Revision != "" {
 			_ = os.Remove(filepath.Join(settings.Directory, "apply.error"))
 		}
 	} else if !os.IsNotExist(e) {
@@ -452,6 +447,7 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 		heartbeat.UpdateError = localMessage(settings.Directory, "update.error")
 		heartbeat.AcceptHAProxy = engine.proxy.available()
 		heartbeat.AcceptHAProxyHandoff = true
+		heartbeat.AcceptHAProxyQuota = true
 		heartbeat.AcceptPortCheck = true
 		metrics.TCPConnections += int64(engine.proxy.connections)
 		heartbeat.Metrics = metrics
@@ -541,9 +537,6 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 			}
 			if report != nil && reply.Ack == report.ID {
 				_ = os.Remove(filepath.Join(spool, report.ID+".json"))
-			}
-			if reportErr == nil && (report == nil || reply.Ack == report.ID) {
-				engine.authorizeProxyTraffic(settings.Period)
 			}
 			engine.quota.apply(reply.QuotaGrants, reply.ClosedGrants)
 			if reverseClient != nil {

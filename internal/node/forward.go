@@ -72,6 +72,7 @@ type ruleRuntime struct {
 	targetLoad       []atomic.Int64
 	limit            *rate.Limiter
 	accounting       *counter
+	proxyAccounting  *counter
 	backupAccounting *counter
 	splitAccounting  *counter
 	ruleAdmission    *admission
@@ -177,8 +178,13 @@ type listenerKey struct {
 type listener struct {
 	tcp     net.Listener
 	udp     *net.UDPConn
-	route   atomic.Pointer[ruleRuntime]
+	route   atomic.Pointer[listenerRoute]
 	tcpDone chan struct{}
+}
+
+type listenerRoute struct {
+	*ruleRuntime
+	proxyAddress string
 }
 
 func (l *listener) close() {
@@ -414,38 +420,43 @@ func ensureCounter(old, pending map[countKey]*counter, key countKey) *counter {
 	return pending[key]
 }
 
-// Apply removals before staging listeners so an unrelated bind or reload
-// failure cannot keep a revoked forward or its established sessions alive.
-func (e *Engine) revokeMissingRules(rules []wire.Forward) bool {
+// Enforce revocations before staging so a failed bind or delayed reload
+// cannot keep a revoked forward or an obsolete quota policy alive.
+func (e *Engine) revokeRules(rules []wire.Forward) bool {
 	if len(e.activeRules) == 0 {
 		return false
 	}
-	enabled := make(map[int64]bool, len(rules))
-	for _, rule := range rules {
+	enabled := make(map[int64]*wire.Forward, len(rules))
+	for i := range rules {
+		rule := &rules[i]
 		if rule.Enabled {
-			enabled[rule.ID] = true
+			enabled[rule.ID] = rule
 		}
 	}
-	removed := false
+	revoked := make(map[int64]bool)
 	for id, active := range e.activeRules {
-		if enabled[id] {
+		next := enabled[id]
+		old := active.rule
+		if next != nil && (!next.QuotaManaged || old.QuotaManaged && next.QuotaEpoch == old.QuotaEpoch) &&
+			(!next.HAProxyQuotaManaged() || old.HAProxyQuotaManaged()) &&
+			(next.Expires == 0 || old.Expires > 0 && next.Expires >= old.Expires) {
 			continue
 		}
 		active.cancelLifetime()
 		delete(e.activeRules, id)
-		removed = true
+		revoked[id] = true
 	}
-	if !removed {
+	if len(revoked) == 0 {
 		return false
 	}
 	for key, listener := range e.listeners {
-		if !enabled[listener.route.Load().rule.ID] {
+		if revoked[listener.route.Load().rule.ID] {
 			listener.close()
 			delete(e.listeners, key)
 		}
 	}
 	for _, proxy := range []*proxyProcess{e.proxy.active, e.proxy.draining} {
-		proxy.stopFrontends(func(id int64, _ proxyFrontend) bool { return !enabled[id] })
+		proxy.stopFrontends(func(id int64, _ proxyFrontend) bool { return revoked[id] })
 	}
 	if e.proxy.active.running() {
 		e.proxy.listeners = len(e.proxy.active.frontends) * len(e.bind)
@@ -478,7 +489,7 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 	if save == nil {
 		save = func() error { return nil }
 	}
-	if e.revokeMissingRules(c.Rules) && invalidateCache != nil {
+	if e.revokeRules(c.Rules) && invalidateCache != nil {
 		if err := invalidateCache(); err != nil {
 			return fmt.Errorf("remove revoked rules from cache: %w", err)
 		}
@@ -498,11 +509,12 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 			return fmt.Errorf("rule %d has invalid port", f.ID)
 		}
 		stats := ensureCounter(e.counters, newCounters, billingCounterKey(f, f.Ratio, f.QuotaManaged))
+		var proxyStats *counter
 		if f.HAProxy {
 			if f.Protocol != "tcp" && f.Protocol != "both" {
 				return fmt.Errorf("rule %d has invalid HAProxy network", f.ID)
 			}
-			proxyStats := ensureCounter(e.counters, newCounters, billingCounterKey(f, f.HAProxyRatio, false))
+			proxyStats = ensureCounter(e.counters, newCounters, billingCounterKey(f, f.HAProxyRatio, f.HAProxyQuotaManaged()))
 			proxyRules = append(proxyRules, proxyRule{Forward: f, stats: proxyStats})
 		}
 		backupStats := stats
@@ -537,6 +549,7 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 				return fmt.Errorf("rule %d: %w", f.ID, err)
 			}
 			rr.splitAccounting = splitStats
+			rr.proxyAccounting = proxyStats
 		}
 		candidates[f.ID] = rr
 		if f.TLSSharedPort != 0 {
@@ -607,7 +620,6 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 		if err != nil {
 			return fmt.Errorf("rule %d: listen %s %s: %w", rr.rule.ID, key.network, addr, err)
 		}
-		l.route.Store(rr)
 		newListeners[key] = l
 	}
 	saved := false
@@ -640,10 +652,18 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 			old.cancelLifetime()
 		}
 	}
+	routeFor := func(key listenerKey, rr *ruleRuntime) *listenerRoute {
+		route := &listenerRoute{ruleRuntime: rr}
+		if key.network == "tcp" && rr.rule.HAProxyQuotaManaged() {
+			route.proxyAddress = staged.quotaSockets[rr.rule.ID]
+		}
+		return route
+	}
 	for key, l := range e.listeners {
 		if rr := next[key]; rr != nil {
-			l.route.Store(rr)
-			if key.network == "tcp" && rr.rule.HAProxy {
+			route := routeFor(key, rr)
+			l.route.Store(route)
+			if key.network == "tcp" && rr.rule.HAProxy && route.proxyAddress == "" {
 				l.pauseTCP()
 			}
 		} else {
@@ -653,13 +673,15 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 	}
 	e.commitProxy(staged, proxyConfig, proxyRules, candidates)
 	for key, l := range newListeners {
+		l.route.Store(routeFor(key, next[key]))
 		e.listeners[key] = l
 		if l.udp != nil {
 			e.workers.Go(func() { e.serveUDP(ctx, l) })
 		}
 	}
 	for key, l := range e.listeners {
-		if key.network == "tcp" && !l.route.Load().rule.HAProxy && l.tcpDone == nil {
+		route := l.route.Load()
+		if key.network == "tcp" && (!route.rule.HAProxy || route.proxyAddress != "") && l.tcpDone == nil {
 			_ = l.tcp.(*net.TCPListener).SetDeadline(time.Time{})
 			l.tcpDone = make(chan struct{})
 			done := l.tcpDone
@@ -739,7 +761,7 @@ func (e *Engine) Traffic() []wire.Traffic {
 	activeProxy, drainingProxy := e.proxy.active.running(), e.proxy.draining.running()
 	for k, v := range e.counters {
 		active := e.activeRules[k.id]
-		if (active == nil || (active.accounting != v && active.backupAccounting != v && active.splitAccounting != v)) &&
+		if (active == nil || (active.accounting != v && active.backupAccounting != v && active.splitAccounting != v && active.proxyAccounting != v)) &&
 			(!activeProxy || e.proxy.active.counters[k.id] != v) &&
 			(!drainingProxy || e.proxy.draining.counters[k.id] != v) &&
 			v.writers.CompareAndSwap(0, -1) {
@@ -942,11 +964,21 @@ func (e *Engine) serveTCP(ctx context.Context, l *listener) {
 		}
 		select {
 		case e.slots <- struct{}{}:
-			rr := l.route.Load()
+			route := l.route.Load()
+			// A direct HAProxy takeover can overlap one pending Go accept.
+			if route.rule.HAProxy && route.proxyAddress == "" {
+				<-e.slots
+				conn.Close()
+				continue
+			}
 			e.activeTCP.Add(1)
 			e.workers.Go(func() {
 				defer func() { e.activeTCP.Add(-1); <-e.slots }()
-				rr.serveTCP(ctx, conn)
+				if route.proxyAddress != "" {
+					route.serveQuotaProxy(conn)
+				} else {
+					route.serveTCP(ctx, conn)
+				}
 			})
 		default:
 			conn.Close()

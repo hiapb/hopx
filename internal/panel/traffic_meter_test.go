@@ -2,10 +2,12 @@ package panel
 
 import (
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -107,6 +109,25 @@ func TestTrafficAttributionAndQuota(t *testing.T) {
 	}
 	if err := json.Unmarshal(recorder.Body.Bytes(), &stats); err != nil || stats.TrafficToday != 600 || len(stats.GroupsToday) != 3 {
 		t.Fatalf("dashboard stats: %s (%v)", recorder.Body.String(), err)
+	}
+	var snapshot struct {
+		Usage struct{ Used int64 }
+		Rules map[int64][2]int64
+	}
+	recorder = httptest.NewRecorder()
+	s.ruleTraffic(recorder, httptest.NewRequest("POST", "/api/rules/traffic", strings.NewReader("[1,2]")), User{ID: 1})
+	if err := json.Unmarshal(recorder.Body.Bytes(), &snapshot); err != nil || recorder.Code != 200 ||
+		snapshot.Usage.Used != 1140 || len(snapshot.Rules) != 2 ||
+		snapshot.Rules[1] != [2]int64{100, 500} || snapshot.Rules[2] != [2]int64{} {
+		t.Fatalf("rule traffic snapshot: %s (%v)", recorder.Body.String(), err)
+	}
+	if err := s.addUser("traffic-viewer", "fixture-password", false, sql.NullInt64{}); err != nil {
+		t.Fatal(err)
+	}
+	recorder = httptest.NewRecorder()
+	s.ruleTraffic(recorder, httptest.NewRequest("POST", "/api/rules/traffic", strings.NewReader("[1,2]")), User{ID: 2})
+	if recorder.Code != 200 || !strings.Contains(recorder.Body.String(), `"rules":{}`) {
+		t.Fatalf("rule traffic disclosed to another user: %s", recorder.Body.String())
 	}
 
 	if _, err = s.db.Exec("UPDATE users SET used=0,quota=1200,unlimited_traffic=0,expires=unixepoch()+600 WHERE id=1"); err != nil {

@@ -513,3 +513,64 @@ func TestUDPSmartBindReturnsFromReceivingAddress(t *testing.T) {
 		client.Close()
 	}
 }
+
+func TestUDPStopsAtSubscriptionExpiry(t *testing.T) {
+	target, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		var payload [16]byte
+		for {
+			n, peer, err := target.ReadFrom(payload[:])
+			if err != nil {
+				return
+			}
+			_, _ = target.WriteTo(payload[:n], peer)
+		}
+	}()
+	probe, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := probe.LocalAddr().String()
+	port := probe.LocalAddr().(*net.UDPAddr).Port
+	_ = probe.Close()
+	engine := NewEngine("127.0.0.1", 8, 16)
+	defer engine.Close()
+	expires := time.Now().Add(2 * time.Second).Truncate(time.Second)
+	rule := wire.Forward{Expires: expires.Unix(), Rule: wire.Rule{
+		ID: 1, Enabled: true, Port: port, Protocol: "udp", Targets: []string{target.LocalAddr().String()},
+	}}
+	if err := engine.Apply(context.Background(), wire.Config{Revision: "before-expiry", Rules: []wire.Forward{rule}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	dial := func() net.Conn {
+		t.Helper()
+		conn, err := net.Dial("udp4", address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+	send := func(conn net.Conn) (int, error) {
+		t.Helper()
+		_ = conn.SetDeadline(time.Now().Add(250 * time.Millisecond))
+		if _, err := conn.Write([]byte("x")); err != nil {
+			return 0, err
+		}
+		return conn.Read(make([]byte, 1))
+	}
+	session := dial()
+	if n, err := send(session); n != 1 || err != nil {
+		t.Fatalf("forwarding before expiry: %d, %v", n, err)
+	}
+	time.Sleep(time.Until(expires))
+	for _, conn := range []net.Conn{session, dial()} {
+		if n, err := send(conn); n != 0 || err == nil {
+			t.Fatalf("forwarding after expiry: %d, %v", n, err)
+		}
+	}
+}

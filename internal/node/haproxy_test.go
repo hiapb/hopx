@@ -44,9 +44,8 @@ func TestForwardStopsWhenSubscriptionEnds(t *testing.T) {
 			sibling := rule
 			sibling.ID, sibling.Port, sibling.Expires = 2, port(siblingAddress), time.Now().Add(time.Minute).Unix()
 			if mode == "haproxy-metered" {
-				rule.Expires = sibling.Expires
 				rule.QuotaManaged, rule.HAProxyRatio = true, 1000
-				engine.proxy.reportUntil = time.Now().Add(2 * time.Second)
+				engine.quota.apply([]wire.QuotaGrant{{ID: "fixture", Allocated: 64_000, Expires: sibling.Expires}}, nil)
 			}
 			if err := engine.Apply(ctx, wire.Config{Revision: "paid", Rules: []wire.Forward{rule, sibling}}, nil); err != nil {
 				t.Fatal(err)
@@ -78,7 +77,6 @@ func TestForwardStopsWhenSubscriptionEnds(t *testing.T) {
 			}
 
 			rule.Expires = time.Now().Add(time.Minute).Unix()
-			engine.authorizeProxyTraffic(5 * time.Second)
 			if err := engine.Apply(ctx, wire.Config{Revision: "renewed", Rules: []wire.Forward{rule, sibling}}, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -439,4 +437,98 @@ func TestHAProxyDeleteDuringDrainKeepsSiblingConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	exercise(t, newSibling, 'x')
+}
+
+func TestForwardEnforcesByteQuota(t *testing.T) {
+	for _, mode := range []struct {
+		name, protocol string
+		proxy          bool
+	}{{"builtin", "both", false}, {"haproxy", "tcp", true}, {"haproxy-and-udp", "both", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			engine := NewEngine("127.0.0.1", 8, 64)
+			defer engine.Close()
+			if mode.proxy {
+				engine.proxy.binary, _ = exec.LookPath("haproxy")
+				engine.proxy.stateDir = t.TempDir()
+				if runtime.GOOS != "linux" || !engine.proxy.available() {
+					t.Skip("requires Linux with HAProxy available")
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			target := tcpEcho(t, 'q')
+			udp, err := net.ListenPacket("udp", target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer udp.Close()
+			go func() {
+				var buffer [16]byte
+				for {
+					n, peer, err := udp.ReadFrom(buffer[1:])
+					if err != nil {
+						return
+					}
+					buffer[0] = 'q'
+					_, _ = udp.WriteTo(buffer[:n+1], peer)
+				}
+			}()
+			address := freeTCP(t)
+			_, portText, _ := net.SplitHostPort(address)
+			port, _ := strconv.Atoi(portText)
+			expires := time.Now().Add(time.Minute).Unix()
+			rule := wire.Forward{HAProxy: mode.proxy, HAProxyRatio: 1500, Ratio: 1500, QuotaManaged: true, Expires: expires,
+				Rule: wire.Rule{ID: 1, Owner: 1, Enabled: true, Protocol: mode.protocol, Port: port, Targets: []string{target}}}
+			if err := engine.Apply(ctx, wire.Config{Revision: "metered", Rules: []wire.Forward{rule}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			dial := func(network string) net.Conn {
+				t.Helper()
+				conn, err := net.DialTimeout(network, address, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = conn.Close() })
+				return conn
+			}
+			blocked := func(conn net.Conn) {
+				t.Helper()
+				_ = conn.SetDeadline(time.Now().Add(250 * time.Millisecond))
+				_, _ = conn.Write([]byte("z"))
+				if n, err := conn.Read(make([]byte, 1)); n != 0 || err == nil {
+					t.Fatalf("forwarded data without allowance: %d, %v", n, err)
+				}
+			}
+			blocked(dial("tcp"))
+
+			// Two successful exchanges cost (1 uploaded + 2 downloaded) * 2 * 1.5.
+			engine.quota.apply([]wire.QuotaGrant{{ID: "fixture", Owner: 1, Allocated: 9000, Expires: expires}}, nil)
+			tcp := dial("tcp")
+			exercise(t, tcp, 'q')
+			if mode.protocol == "both" {
+				datagrams := dial("udp")
+				exercise(t, datagrams, 'q')
+				blocked(datagrams)
+			} else {
+				exercise(t, tcp, 'q')
+			}
+			blocked(tcp)
+			blocked(dial("tcp"))
+
+			claims := engine.quota.claims(false)
+			if len(claims) != 1 || claims[0].Spent != 9000 {
+				t.Fatalf("unexpected quota settlement: %+v", claims)
+			}
+			var in, out int64
+			for _, row := range engine.Traffic() {
+				if !row.QuotaManaged {
+					t.Fatalf("traffic would be charged twice: %+v", row)
+				}
+				in, out = in+row.In, out+row.Out
+			}
+			if in != 2 || out != 4 {
+				t.Fatalf("reported traffic: %d in, %d out", in, out)
+			}
+		})
+	}
 }
