@@ -188,7 +188,9 @@ func (s *Server) saveGroup(w http.ResponseWriter, r *http.Request, u User) {
 		if existing.Kind != g.Kind {
 			var entryRole, exitRole bool
 			if e = tx.QueryRow(`SELECT coalesce(max(role='entry'),0),coalesce(max(role<>'entry'),0)
-				FROM overlay_groups WHERE device_group=?`, g.ID).Scan(&entryRole, &exitRole); e != nil {
+				FROM (SELECT role FROM overlay_groups WHERE device_group=?1
+				UNION ALL SELECT m.role FROM devices d JOIN overlay_members m ON m.device=d.id
+				WHERE d.group_id=?1 AND d.token NOT LIKE 'revoked:%')`, g.ID).Scan(&entryRole, &exitRole); e != nil {
 				dbFailure(w, e)
 				return
 			}

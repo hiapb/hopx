@@ -100,6 +100,16 @@ func (s *Server) overlayCatalog(w http.ResponseWriter, r *http.Request, _ User) 
 	}
 	rows.Close()
 
+	boundGroups := make(map[int64]bool)
+	memberDevices := make(map[int64]bool)
+	for _, line := range lines {
+		for _, m := range line.Groups {
+			boundGroups[m.Group] = true
+		}
+		for _, m := range line.Members {
+			memberDevices[m.Device] = true
+		}
+	}
 	devices, err := s.deviceSnapshot(false)
 	if err != nil {
 		dbFailure(w, err)
@@ -115,13 +125,14 @@ func (s *Server) overlayCatalog(w http.ResponseWriter, r *http.Request, _ User) 
 		Name      string `json:"name"`
 		Kind      string `json:"kind"`
 		Nodes     int    `json:"nodes"`
+		Online    int    `json:"online"`
 		Ready     int    `json:"ready"`
 		ExitReady int    `json:"exitReady"`
 	}
 	siteGroups := make(map[int64]*groupOption, len(groups))
 	groupOptions := make([]groupOption, 0, len(groups))
 	for _, g := range groups {
-		if g.Owner == 0 && (overlayGroupRole(g.Kind, "entry") || overlayGroupRole(g.Kind, "primary")) {
+		if g.Owner == 0 && (overlayGroupRole(g.Kind, "entry") || overlayGroupRole(g.Kind, "primary") || boundGroups[g.ID] || g.Kind == "monitor") {
 			groupOptions = append(groupOptions, groupOption{ID: g.ID, Name: g.Name, Kind: g.Kind})
 			siteGroups[g.ID] = &groupOptions[len(groupOptions)-1]
 		}
@@ -140,10 +151,13 @@ func (s *Server) overlayCatalog(w http.ResponseWriter, r *http.Request, _ User) 
 	options := make([]deviceOption, 0, len(devices))
 	for _, d := range devices {
 		group := siteGroups[d.GroupID]
-		if d.Revoked || group == nil {
+		if d.Revoked || group == nil || group.Kind == "monitor" && !boundGroups[group.ID] && !memberDevices[d.ID] {
 			continue
 		}
 		group.Nodes++
+		if d.Online {
+			group.Online++
+		}
 		item := deviceOption{ID: d.ID, Group: d.GroupID, Name: d.Name, Online: d.Online}
 		if d.Overlay != nil {
 			item.Address, item.Tailnet, item.Error = d.Overlay.Address, d.Overlay.Tailnet, d.Overlay.Error
@@ -158,6 +172,9 @@ func (s *Server) overlayCatalog(w http.ResponseWriter, r *http.Request, _ User) 
 		}
 		options = append(options, item)
 	}
+	groupOptions = slices.DeleteFunc(groupOptions, func(g groupOption) bool {
+		return g.Kind == "monitor" && !boundGroups[g.ID] && g.Nodes == 0
+	})
 	respond(w, 200, map[string]any{"lines": lines, "groups": groupOptions, "devices": options})
 }
 
@@ -165,7 +182,7 @@ func overlayGroupRole(kind, role string) bool {
 	if role == "entry" {
 		return kind == "entry" || kind == "both"
 	}
-	return kind == "exit" || kind == "both" || kind == "relay" || kind == "monitor"
+	return kind == "exit" || kind == "both" || kind == "relay"
 }
 
 type overlayQueryer interface {
@@ -278,9 +295,12 @@ func (s *Server) saveOverlayLine(w http.ResponseWriter, r *http.Request, u User)
 	defer tx.Rollback()
 	for _, member := range line.Groups {
 		var kind string
-		err := tx.QueryRow("SELECT kind FROM groups WHERE id=? AND owner=0", member.Group).Scan(&kind)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && !overlayGroupRole(kind, member.Role) {
-			fail(w, 400, "请选择对应类型的站点设备组")
+		var legacy bool
+		err := tx.QueryRow(`SELECT kind,kind='monitor' AND EXISTS(SELECT 1 FROM overlay_groups
+			WHERE line=? AND device_group=g.id AND role=?) FROM groups g WHERE id=? AND owner=0`,
+			line.ID, member.Role, member.Group).Scan(&kind, &legacy)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && !overlayGroupRole(kind, member.Role) && (!legacy || member.Role == "entry") {
+			fail(w, 400, "请选择对应类型的站点设备")
 			return
 		}
 		if err != nil {
@@ -306,10 +326,17 @@ func (s *Server) saveOverlayLine(w http.ResponseWriter, r *http.Request, u User)
 		if len(line.Groups) > 0 {
 			break
 		}
-		var exists bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM devices d JOIN groups g ON g.id=d.group_id
-			WHERE d.id=? AND d.token NOT LIKE 'revoked:%' AND g.owner=0)`, m.Device).Scan(&exists); err != nil || !exists {
-			fail(w, 400, "请选择有效的站点节点")
+		var kind string
+		var legacy bool
+		err := tx.QueryRow(`SELECT g.kind,g.kind='monitor' AND EXISTS(SELECT 1 FROM overlay_members
+			WHERE line=? AND device=d.id AND role=?) FROM devices d JOIN groups g ON g.id=d.group_id
+			WHERE d.id=? AND d.token NOT LIKE 'revoked:%' AND g.owner=0`, line.ID, m.Role, m.Device).Scan(&kind, &legacy)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && !overlayGroupRole(kind, m.Role) && (!legacy || m.Role == "entry") {
+			fail(w, 400, "请选择对应类型的站点节点")
+			return
+		}
+		if err != nil {
+			dbFailure(w, err)
 			return
 		}
 	}

@@ -62,7 +62,7 @@ func TestOverlayLineProjectsSharedNodesAndPreservesBilling(t *testing.T) {
 		UPDATE users SET group_id=1 WHERE id=2;
 		INSERT INTO groups(id,name,kind,first_port,last_port,ratio,user_group,offline_seconds) VALUES
 			(1,'entry-a','entry',10000,65525,1500,0,30),(2,'entry-b','entry',10000,65525,1500,0,30),
-			(3,'exit','monitor',10000,65525,500,0,30),(4,'backup','monitor',10000,65525,750,0,30);
+			(3,'exit','exit',10000,65525,500,0,30),(4,'backup','exit',10000,65525,750,0,30);
 		INSERT INTO devices(id,group_id,token,registration) VALUES
 			(1,1,'one','{"name":"Entry A","ipv4":"8.8.8.8"}'),(2,2,'two','{"name":"Entry B","ipv4":"9.9.9.9"}'),
 			(3,3,'three','{"name":"Exit A"}'),(4,4,'four','{"name":"Exit B"}');
@@ -258,7 +258,9 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 	_, err = s.db.Exec(`
 		INSERT INTO groups(id,name,kind,first_port,last_port,ratio,user_group,offline_seconds,connect_host) VALUES
 		(1,'Ingress','entry',10000,65525,1000,0,30,'ingress.example.org'),
-		(2,'Egress','exit',10000,65525,1000,0,30,'');
+		(2,'Egress','exit',10000,65525,1000,0,30,''),
+		(3,'Other ingress','entry',10000,65525,1000,0,30,''),
+		(4,'Monitor','monitor',10000,65525,1000,0,30,'');
 	`)
 	if err != nil {
 		t.Fatal(err)
@@ -266,6 +268,12 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 	var line, sibling overlayLine
 	input := overlayLine{Name: "Custom route", Ratio: 1500, Enabled: true, Strategy: "fixed",
 		Groups: []overlayGroupMember{{1, "entry", 1}, {2, "primary", 1}}}
+	for _, group := range []int64{3, 4} {
+		invalid := input
+		invalid.Groups = slices.Clone(input.Groups)
+		invalid.Groups[1].Group = group
+		testRequest(t, admin, "POST", base+"/admin/overlay-lines", nil, invalid, 400, nil)
+	}
 	testRequest(t, admin, "POST", base+"/admin/overlay-lines", nil, input, 200, &line)
 	input.Name = "Sibling route"
 	testRequest(t, admin, "POST", base+"/admin/overlay-lines", nil, input, 200, &sibling)
@@ -275,25 +283,70 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 	testRequest(t, admin, "POST", base+"/rules", nil, wire.Rule{Name: "conflict without enrolled nodes", Entry: sibling.ID, Port: 19080, Enabled: true,
 		Targets: []string{"127.0.0.1:81"}}, 400, nil)
 	_, err = s.db.Exec(`INSERT INTO devices(id,group_id,token,registration) VALUES
-		(5,1,'entry','{"name":"localhost"}'),(6,2,'exit','{"name":"localhost"}')`)
+		(5,1,'entry-a','{"name":"localhost"}'),(6,2,'exit-a','{"name":"localhost"}'),
+		(7,1,'entry-b','{"name":"localhost"}'),(8,2,'exit-b','{"name":"localhost"}')`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for id, group := range map[int64]int64{5: 1, 6: 2} {
+	for id, group := range map[int64]int64{5: 1, 6: 2, 7: 1, 8: 2} {
 		address := fmt.Sprintf("100.64.0.%d", id)
 		s.mu.Lock()
 		s.devices[id] = wire.Device{ID: id, GroupID: group, LastSeen: time.Now(),
 			Overlay: &wire.OverlayStatus{Address: address, Tailnet: "test", Hop: &wire.Hop{Addr: address + ":38473"}}}
 		s.mu.Unlock()
 	}
-	for id, role := range map[int64]wire.OverlayRole{5: wire.OverlayEntry, 6: wire.OverlayExit} {
+	for id, role := range map[int64]wire.OverlayRole{5: wire.OverlayEntry, 6: wire.OverlayExit, 7: wire.OverlayEntry, 8: wire.OverlayExit} {
 		if got, err := s.overlayRole(t.Context(), id); err != nil || got != role {
 			t.Fatalf("new member %d: %s, %v", id, got, err)
 		}
 	}
-	config, _, err := s.projectOverlay(s.devices[5], cachedConfig{})
-	if err != nil || len(config.value.Rules) != 1 || len(config.value.Rules[0].Routes) != 1 {
-		t.Fatalf("new member did not receive the line rules: %+v, %v", config.value, err)
+	invalid := input
+	invalid.Groups = nil
+	invalid.Members = []overlayMember{{5, "entry", 1}, {7, "primary", 1}}
+	testRequest(t, admin, "POST", base+"/admin/overlay-lines", nil, invalid, 400, nil)
+	type deviceGroup struct {
+		ID     int64
+		Kind   string
+		Nodes  int
+		Online int
+	}
+	var catalog struct {
+		Lines  []overlayLine
+		Groups []deviceGroup
+	}
+	testRequest(t, admin, "GET", base+"/admin/overlay-lines", nil, nil, 200, &catalog)
+	for _, want := range []deviceGroup{{1, "entry", 2, 2}, {2, "exit", 2, 2}} {
+		if !slices.Contains(catalog.Groups, want) {
+			t.Fatalf("device %d is missing its two online machines: %+v", want.ID, catalog.Groups)
+		}
+	}
+	for _, line := range catalog.Lines {
+		if len(line.Members) != 4 {
+			t.Fatalf("line did not adopt all registered machines: %+v", line)
+		}
+	}
+	permits := make(map[int64][]wire.OverlayAccess)
+	for _, exit := range []int64{6, 8} {
+		_, access, err := s.projectOverlay(s.devices[exit], cachedConfig{})
+		if err != nil || len(access) != 2 {
+			t.Fatalf("exit %d did not authorize both entrances: %+v, %v", exit, access, err)
+		}
+		permits[exit] = access
+	}
+	for _, entry := range []int64{5, 7} {
+		config, _, err := s.projectOverlay(s.devices[entry], cachedConfig{})
+		if err != nil || len(config.value.Rules) != 1 || len(config.value.Rules[0].Routes) != 2 {
+			t.Fatalf("entry %d did not receive both exits: %+v, %v", entry, config.value, err)
+		}
+		for _, exit := range []int64{6, 8} {
+			source := s.devices[entry].Overlay.Address
+			route := config.value.Rules[0].Overlay[s.devices[exit].Overlay.Hop.Addr]
+			if route.Ticket == "" || !slices.ContainsFunc(permits[exit], func(access wire.OverlayAccess) bool {
+				return access.Source == source && access.Ticket == route.Ticket
+			}) {
+				t.Fatalf("missing route authorization from %d to %d", entry, exit)
+			}
+		}
 	}
 	if groups, err := s.overlayGroupInfo(); err != nil || !slices.Contains(groups[line.ID].hosts, "ingress.example.org") {
 		t.Fatalf("public device group address was lost: %+v, %v", groups, err)
@@ -308,7 +361,7 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 		t.Fatalf("last line left an active exit: %s, %v", removed, err)
 	}
 	var devices int
-	if err := s.db.QueryRow("SELECT count(*) FROM devices").Scan(&devices); err != nil || devices != 2 {
+	if err := s.db.QueryRow("SELECT count(*) FROM devices").Scan(&devices); err != nil || devices != 4 {
 		t.Fatalf("deleting lines changed physical devices: %d, %v", devices, err)
 	}
 }
