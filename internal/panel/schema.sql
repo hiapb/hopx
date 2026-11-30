@@ -157,7 +157,7 @@ CREATE TABLE IF NOT EXISTS rule_probe_slots (
  due INTEGER NOT NULL, deadline INTEGER GENERATED ALWAYS AS (at+interval+16) VIRTUAL,
  tries INTEGER NOT NULL DEFAULT 0, last_node INTEGER NOT NULL DEFAULT 0,
  status TEXT NOT NULL DEFAULT 'pending', evidence TEXT NOT NULL DEFAULT '',
- sampled INTEGER NOT NULL DEFAULT 0, links TEXT,
+ sampled INTEGER NOT NULL DEFAULT 0, links TEXT, sampled_by TEXT NOT NULL DEFAULT '',
  PRIMARY KEY(rule,at,interval)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS rule_probe_slots_at ON rule_probe_slots(at);

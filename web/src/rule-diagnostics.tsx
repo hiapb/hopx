@@ -14,7 +14,7 @@ type Trace = { steps: Step[]; target?: string; total?: Step; exit?: number };
 type Link = { network: string; lane: string; measuresTarget: boolean; traces: Trace[] | null };
 type Exit = { id: number; name: string; backup?: boolean };
 type LegacyRoute = { status: string; latencyMs: number; trace?: { reached: number; hops: number } };
-type Entry = { number: number; id?: number; name: string; region?: string; countryCode?: string; online: boolean; status: string; applyError?: string; links?: Link[]; primary?: LegacyRoute; backup?: LegacyRoute;
+type Entry = { number: number; historySource?: string; id?: number; name: string; region?: string; countryCode?: string; online: boolean; status: string; applyError?: string; links?: Link[]; primary?: LegacyRoute; backup?: LegacyRoute;
   recentRoutes?: { network: string; at: number; backup: boolean }[]; exits?: Exit[] };
 type Diagnostic = {
   entry: string;
@@ -83,6 +83,8 @@ const periodLabels: Record<string, string> = {
   not_ready: "入口配置尚未就绪",
   other_cadence: "当时使用另一采样间隔",
   unreported: "没有记录到样本",
+  other_entry: "该时段由其他入口采样",
+  unknown_entry: "旧样本未记录入口",
   mixed: "包含多个采样时段",
   paused: "规则已暂停",
   unsupported: "此规则类型不支持定时采样",
@@ -166,33 +168,40 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   renderPath: (path: number[] | null) => ReactNode;
   onClose: () => void;
 }) {
-  const [snapshot, setSnapshot] = useState<{ page: number; revision: number; data: Diagnostic }>();
-  const [probed, setProbed] = useState<{ number: number; exit?: number; revision: number; data: Diagnostic; at: number }>();
-  const [historyResponse, setHistoryResponse] = useState<{ ruleId: number; range: TimeRange; data: History }>();
+  const [snapshot, setSnapshot] = useState<{ key: string; revision: number; data: Diagnostic }>();
+  const [probed, setProbed] = useState<{ number: number; source?: string; exit?: number; revision: number; data: Diagnostic; at: number }>();
+  const [historyResponse, setHistoryResponse] = useState<{ key: string; data: History }>();
   const [range, setRange] = useState<TimeRange>("live");
+  const [aggregateHistory, setAggregateHistory] = useState(false);
   const [page, setPage] = useState(1);
   const [revision, setRevision] = useState(0);
   const [probeBusy, setProbeBusy] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(true);
   const [liveError, setLiveError] = useState("");
-  const [historyError, setHistoryError] = useState("");
-  const [selectedEntry, setSelectedEntry] = useState<number>();
+  const [historyFailure, setHistoryFailure] = useState<{ key: string; message: string }>();
+  const [selectedEntry, setSelectedEntry] = useState<string>();
   const [selectedExit, setSelectedExit] = useState<number>();
   const [selectedLane, setSelectedLane] = useState<string>();
   const [selectedSegment, setSelectedSegment] = useState<string>();
   const [attempt, setAttempt] = useState(0);
-  const history = historyResponse?.ruleId === rule.id && historyResponse.range === range ? historyResponse.data : undefined;
-  const status = snapshot?.page === page ? snapshot.data : undefined;
-  const selected = status?.nodes.find(node => node.number === selectedEntry) ??
+  const statusKey = `${rule.id}/${rule.entry}/${page}`;
+  const status = snapshot?.key === statusKey ? snapshot.data : undefined;
+  const selected = status?.nodes.find(node => node.historySource === selectedEntry && selectedEntry !== undefined) ??
     status?.nodes.find(node => node.status === "running") ?? status?.nodes[0];
   const selectedNumber = selected?.number;
+  const historySource = selected?.historySource;
+  const historyKey = `${rule.id}/${rule.entry}/${range}/${aggregateHistory ? "all" : historySource ?? ""}`;
+  const history = historyResponse?.key === historyKey ? historyResponse.data : undefined;
+  const historyError = historyFailure?.key === historyKey ? historyFailure.message : "";
+  const historyEnabled = aggregateHistory || !!historySource;
+  const waitingHistory = historyBusy || historyEnabled && !history && !historyError;
   const exit = selected?.exits?.some(item => item.id === selectedExit) ? selectedExit : undefined;
-  const currentProbe = probed && probed.number === selectedNumber && probed.exit === exit && probed.revision === snapshot?.revision &&
+  const currentProbe = probed && probed.number === selectedNumber && probed.source === historySource && probed.exit === exit && probed.revision === snapshot?.revision &&
     probed.data.page === status?.page ? probed : undefined;
   const result = currentProbe?.data ?? status;
   const entry = result?.nodes.find(node => node.number === selectedNumber);
   const checkedAt = currentProbe?.at ?? 0;
-  const statusBusy = (snapshot?.page !== page || snapshot.revision !== revision) && !liveError;
+  const statusBusy = (!status || snapshot?.revision !== revision) && !liveError;
   const liveRange = range === "live";
   const busy = liveRange && (statusBusy || probeBusy);
 
@@ -201,11 +210,13 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
     setLiveError("");
     api<Diagnostic>(`/rules/${rule.id}/diagnose?status=1&page=${page}`, "POST", undefined, request.signal)
       .then(data => {
-        if (!request.signal.aborted) setSnapshot({ page, revision, data });
+        if (!request.signal.aborted) {
+          setSnapshot({ key: statusKey, revision, data });
+        }
       })
       .catch((error: Error) => { if (!request.signal.aborted) setLiveError(error.message); });
     return () => request.abort();
-  }, [rule.id, page, revision]);
+  }, [rule.id, page, revision, statusKey]);
 
   useEffect(() => {
     if (!liveRange || !selectedNumber || selected?.status !== "running" || snapshot?.revision !== revision) {
@@ -215,30 +226,41 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
     const request = new AbortController();
     setProbeBusy(true);
     setLiveError("");
-    api<Diagnostic>(`/rules/${rule.id}/diagnose?detail=1&page=${page}&node=${selectedNumber}${exit ? `&exit=${exit}` : ""}`, "POST", undefined, request.signal)
+    const params = new URLSearchParams({ detail: "1", page: String(status?.page ?? page), node: String(selectedNumber) });
+    if (historySource) params.set("source", historySource);
+    if (exit) params.set("exit", String(exit));
+    api<Diagnostic>(`/rules/${rule.id}/diagnose?${params}`, "POST", undefined, request.signal)
       .then(data => {
-        if (!request.signal.aborted) setProbed({ number: selectedNumber, exit, revision, data, at: Math.floor(Date.now() / 1000) });
+        if (!request.signal.aborted && data.nodes.some(node => node.number === selectedNumber && node.historySource === historySource)) {
+          setProbed({ number: selectedNumber, source: historySource, exit, revision, data, at: Math.floor(Date.now() / 1000) });
+        }
       })
       .catch((error: Error) => { if (!request.signal.aborted) setLiveError(error.message); })
       .finally(() => { if (!request.signal.aborted) setProbeBusy(false); });
     return () => request.abort();
-  }, [rule.id, page, revision, snapshot, selectedNumber, selected?.status, liveRange, exit]);
+  }, [rule.id, page, revision, status?.page, snapshot, selectedNumber, historySource, selected?.status, liveRange, exit]);
 
   useEffect(() => {
+    if (!historyEnabled) {
+      setHistoryBusy(false);
+      return;
+    }
     const request = new AbortController();
+    const params = new URLSearchParams({ range });
+    if (!aggregateHistory && historySource) params.set("source", historySource);
     let timer: number | undefined;
     async function load() {
       let delay = 30_000;
       try {
-        const data = await api<History>(`/rules/${rule.id}/diagnose/history?range=${range}`, "GET", undefined, request.signal);
+        const data = await api<History>(`/rules/${rule.id}/diagnose/history?${params}`, "GET", undefined, request.signal);
         if (request.signal.aborted) return;
-        setHistoryResponse({ ruleId: rule.id, range, data });
-        setHistoryError("");
+        setHistoryResponse({ key: historyKey, data });
+        setHistoryFailure(undefined);
         if (data.points.at(-1)?.status === "awaiting") {
           delay = 6_000;
         }
       } catch (error) {
-        if (!request.signal.aborted) setHistoryError((error as Error).message);
+        if (!request.signal.aborted) setHistoryFailure({ key: historyKey, message: (error as Error).message });
       } finally {
         if (!request.signal.aborted) {
           setHistoryBusy(false);
@@ -247,13 +269,13 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
       }
     }
     setHistoryBusy(true);
-    setHistoryError("");
+    setHistoryFailure(undefined);
     void load();
     return () => {
       request.abort();
       window.clearTimeout(timer);
     };
-  }, [rule.id, range, liveRange ? checkedAt : 0]);
+  }, [rule.id, range, historySource, historyKey, historyEnabled, aggregateHistory, liveRange ? checkedAt : 0]);
 
   const managedLine = entryGroup?.kind === "overlay";
   const liveLinks = (entry?.links ?? []).filter(link => !exit || !!link.traces?.length).map(link => ({ ...link,
@@ -320,7 +342,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
       <div className="diagnostic-toolbar">
         <Segmented<TimeRange> aria-label="诊断时间范围" options={ranges} value={range} onChange={setRange} />
         <div className="diagnostic-sampling">
-          {!!history?.interval && <span><Clock3 size={14} aria-hidden="true" />每 {history.interval / 60} 分钟采样</span>}
+          {!!history?.interval && <span><Clock3 size={14} aria-hidden="true" />{history.interval / 60} 分钟采样间隔</span>}
           {history?.latest ? <span>上次收到样本 {timestamp(history.latest)}</span> : null}
         </div>
       </div>
@@ -328,12 +350,11 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
       {liveError && range === "live" && <Alert type="error" showIcon message={liveError} />}
       {historyError && <Alert type="warning" showIcon message={historyError} />}
 
-      {range === "live" && (
-        <section className="diagnostic-section diagnostic-live" aria-label="实时链路">
+        <section className="diagnostic-section diagnostic-live" aria-label="入口设备">
           <div className="diagnostic-section-head">
-            <h3><RadioTower size={17} />入口与链路</h3>
-            {busy ? <span className="diagnostic-progress" role="status"><Spin size="small" />{statusBusy ? "读取入口状态" : "等待节点回报"}</span>
-              : checkedAt > 0 && <time className="muted" dateTime={new Date(checkedAt * 1000).toISOString()}>最近探测 {clock.format(checkedAt * 1000)}</time>}
+            <h3><RadioTower size={17} />{liveRange ? "入口与链路" : "入口"}</h3>
+            {statusBusy || busy ? <span className="diagnostic-progress" role="status"><Spin size="small" />{statusBusy ? "读取入口状态" : "等待节点回报"}</span>
+              : liveRange && checkedAt > 0 && <time className="muted" dateTime={new Date(checkedAt * 1000).toISOString()}>最近探测 {clock.format(checkedAt * 1000)}</time>}
           </div>
           {!!result?.nodes.length && <div className="diagnostic-entry-list" role="group" aria-label="入口设备">
             {result.nodes.map(node => {
@@ -341,7 +362,8 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
               return result.nodes.length === 1 ? <div key={node.number} className="diagnostic-entry-choice">{identity}</div> :
                 <button key={node.number} type="button" className="diagnostic-entry-choice"
                   aria-pressed={entry?.number === node.number} onClick={() => {
-                    setSelectedEntry(node.number);
+                    setSelectedEntry(node.historySource);
+                    setAggregateHistory(false);
                     setSelectedExit(undefined);
                     setSelectedLane(undefined);
                     setSelectedSegment(undefined);
@@ -353,9 +375,9 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
           </div>}
           {result && result.total > result.pageSize && <div className="diagnostic-entry">
             <Pagination simple size="small" current={result.page} pageSize={result.pageSize}
-              total={result.total} onChange={value => { setPage(value); setSelectedEntry(undefined); setSelectedExit(undefined); setSelectedLane(undefined); setSelectedSegment(undefined); setAttempt(0); }} disabled={busy} />
+              total={result.total} onChange={value => { setPage(value); setSelectedEntry(undefined); setAggregateHistory(false); setSelectedExit(undefined); setSelectedLane(undefined); setSelectedSegment(undefined); setAttempt(0); }} disabled={busy} />
           </div>}
-          {showTransport && !!selected?.exits?.length && <div className="diagnostic-exit-select">
+          {liveRange && showTransport && !!selected?.exits?.length && <div className="diagnostic-exit-select">
             <Select<number> aria-label="选择探测出口" size="small" allowClear showSearch optionFilterProp="label"
               placeholder="自动选择出口" value={exit} disabled={busy}
               options={selected.exits.map(item => ({ value: item.id, label: exitLabel(item) }))} onChange={value => {
@@ -366,24 +388,23 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
               }} />
             {actualExit && !busy && <span className="muted">本次出口 {exitLabel(actualExit)}</span>}
           </div>}
-          {entry && <dl className="diagnostic-link-summary">
+          {liveRange && entry && <dl className="diagnostic-link-summary">
             <div><dt>节点心跳</dt><dd><span className={entry.online ? "diagnostic-dot online" : "diagnostic-dot"} />{entry.online ? "在线" : "离线"}</dd></div>
             {busy || trace || checkedRoute ? <div><dt>{live?.lane === "backup" ? "备用链路" : "链路探测"}</dt><dd>{busy ? "探测中" : routeStatus}</dd></div> : null}
           </dl>}
-          {!!result?.backupPath?.length && entry?.status === "running" && <div className="diagnostic-recent-routes">
+          {liveRange && !!result?.backupPath?.length && entry?.status === "running" && <div className="diagnostic-recent-routes">
             <span>最近实际转发</span>
             {entry.recentRoutes?.length ? entry.recentRoutes.map(route => <Tag key={route.network}>
               {route.network.toUpperCase()} · {route.backup ? "备用链路" : "主链路"} · {timestamp(route.at)}
             </Tag>) : <span className="muted">暂无连接记录</span>}
           </div>}
-          {entry?.applyError && <Alert type="error" showIcon message={entry.applyError} />}
+          {liveRange && entry?.applyError && <Alert type="error" showIcon message={entry.applyError} />}
           {result && !entry && <p className="diagnostic-empty">入口组尚未接入设备</p>}
-          {entry?.status === "running" && !busy && !entry.links?.length && <p className="diagnostic-empty">
+          {liveRange && entry?.status === "running" && !busy && !entry.links?.length && <p className="diagnostic-empty">
             {entry.primary ? <><Status status={entry.primary.status} />{entry.primary.latencyMs} ms · 入口节点更新后可查看逐跳结果</>
               : !rule.enabled ? "启用规则后可探测链路。" : rule.tlsShared ? "共享 TLS 的目标链路在各 SNI 子规则中查看。" : "等待入口发回逐跳探测结果。"}
           </p>}
         </section>
-      )}
 
       <div className="diagnostic-lanes">
         {Array.from(lanes, ([key, lane]) => (
@@ -437,8 +458,15 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
       <section className="diagnostic-section diagnostic-history" aria-label="历史时间线">
         <div className="diagnostic-section-head">
           <h3><Activity size={17} />{range === "live" ? "最近 1 小时" : "历史时间线"}</h3>
-          {historyBusy ? <Spin size="small" /> : !!history?.completeBuckets &&
-            <span className="muted">收到样本 {history.sampledBuckets} / {history.completeBuckets} 个完整时段</span>}
+          <div className="diagnostic-history-scope">
+            {waitingHistory ? <Spin size="small" /> : history && (aggregateHistory || selected) &&
+              <span>{aggregateHistory ? "全部入口" : selected && entryDisplayName(selected)} · {history.sampledBuckets} 个时段已采样</span>}
+            <Button size="small" type={aggregateHistory ? "primary" : "default"} aria-pressed={aggregateHistory} onClick={() => {
+              setAggregateHistory(value => !value);
+              setSelectedLane(undefined);
+              setSelectedSegment(undefined);
+            }}>全部入口</Button>
+          </div>
         </div>
         {liveRange && history?.current && <div className="diagnostic-current">
           <Clock3 size={14} aria-hidden="true" />
@@ -451,7 +479,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
             <div><span>{segment ? "历史单跳均值" : "历史全链路均值"}</span><strong>{average(stats)}</strong></div>
             <div><span>失败 / 探测</span><strong>{stats.failed} / {stats.attempts}</strong></div>
           </div>}
-          <HistoryChart key={range + activeLane + selectedSegment} points={points} range={range}
+          <HistoryChart key={historyKey + activeLane + selectedSegment} points={points} range={range}
             label={segment ? segmentName(segment) : historyLabel} />
           {!!summary?.segments?.length && <div className="diagnostic-segments">
             <button type="button" className="diagnostic-segment" aria-pressed={!segment} onClick={() => setSelectedSegment(undefined)}>
@@ -465,8 +493,10 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
               </button>
             ))}
           </div>}
-        </> : !historyError && <p className="diagnostic-empty">{historyBusy ? "正在读取样本" : "这个时间范围暂无探测样本。"}</p>}
-        <p className="diagnostic-caption">样本保留 7 天。丢包率按有测量结果的探测统计。{exit && "历史按整条线路汇总。"}</p>
+          {!stats && !waitingHistory && <p className="diagnostic-empty">{aggregateHistory ? "这个时间范围暂无探测样本。" : "该入口在这个时间范围暂无可归属的探测样本。"}</p>}
+        </> : !historyError && <p className="diagnostic-empty">{waitingHistory ? "正在读取样本" : "这个时间范围暂无探测样本。"}</p>}
+        <p className="diagnostic-caption">样本保留 7 天。丢包率按有测量结果的探测统计。{(status?.total ?? 0) > 1 && "多入口轮流采样。"}
+          {!aggregateHistory && (selected?.exits?.length ?? 0) > 1 && "历史按入口统计，包含该入口采样时使用的各个出口。"}</p>
       </section>
     </Modal>
   );

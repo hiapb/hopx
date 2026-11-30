@@ -78,7 +78,7 @@ func TestRuleProbeIntervalKeepsExistingHistory(t *testing.T) {
 		}
 	}
 	save := func(rule int64, interval int64) {
-		if err := s.saveManualRuleProbe(context.Background(), probeKey(rule, interval, at), group.ID, links); err != nil {
+		if err := s.saveManualRuleProbe(context.Background(), probeKey(rule, interval, at), group.ID, "", links); err != nil {
 			t.Error(err)
 		}
 	}
@@ -259,6 +259,53 @@ func TestPeriodicProbeRetriesAndKeepsLateReportAfterRestart(t *testing.T) {
 			t.Fatalf("result did not appear in its dispatch slot: %+v", point)
 		}
 	}
+	var diagnostic struct{ Nodes []entryDiagnostic }
+	diagnosticURL := fmt.Sprintf("%s/rules/%d/diagnose", base, rule.ID)
+	testRequest(t, client, "POST", diagnosticURL+"?status=1", nil, nil, 200, &diagnostic)
+	sources := make(map[int64]string)
+	for _, node := range diagnostic.Nodes {
+		sources[node.ID] = node.HistorySource
+	}
+	if len(sources) != 2 || sources[firstNode] == "" || sources[secondNode] == "" || sources[firstNode] == sources[secondNode] {
+		t.Fatalf("entries did not receive distinct history sources: %+v", diagnostic.Nodes)
+	}
+	manual := []wire.LinkProbe{{Network: "tcp", Lane: "primary", MeasuresTarget: true,
+		Traces: []wire.RouteTrace{{Steps: []wire.ProbeStep{{Status: "ok", LatencyMS: 47}}}}}}
+	for _, includeSource := range []bool{true, false} {
+		sampleTime, source := at.Add(-10*time.Minute), ""
+		if includeSource {
+			sampleTime, source = at.Add(-5*time.Minute), sources[firstNode]
+		}
+		if err := panel.saveManualRuleProbe(ctx, probeKey(rule.ID, 300, sampleTime), group.ID, source, manual); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, node := range []int64{firstNode, secondNode} {
+		var scoped struct {
+			Lanes          []probeHistoryLane
+			Points         []probeHistoryPoint
+			SampledBuckets int
+		}
+		testRequest(t, client, "GET", diagnosticURL+"/history?range=live&source="+sources[node], nil, nil, 200, &scoped)
+		if scoped.SampledBuckets != 1 || len(scoped.Lanes) == 0 || scoped.Lanes[0].Attempts != 1 {
+			t.Fatalf("unrelated samples entered the selected node's history: %+v", scoped)
+		}
+		want := probeStats{Attempts: 1, TotalMS: 47, Samples: 1}
+		if node == secondNode {
+			want.TotalMS, want.Failed = 0, 1
+		}
+		if scoped.Lanes[0].probeStats != want {
+			t.Fatalf("unexpected stats for node %d: %+v", node, scoped.Lanes[0].probeStats)
+		}
+		for _, point := range scoped.Points {
+			if point.At == at.Add(-10*time.Minute).Unix() && (point.Status != "unknown_entry" || point.Recorded != 0) {
+				t.Fatalf("old sample was assigned to a node: %+v", point)
+			}
+			if node == firstNode && point.At == at.Unix() && (point.Status != "other_entry" || point.Recorded != 0) {
+				t.Fatalf("sample from another entry was counted: %+v", point)
+			}
+		}
+	}
 
 	history.Lanes = nil
 	testRequest(t, client, "GET", fmt.Sprintf("%s/rules/%d/diagnose/history?range=live", base, unavailable.ID), nil, nil, 200, &history)
@@ -268,6 +315,36 @@ func TestPeriodicProbeRetriesAndKeepsLateReportAfterRestart(t *testing.T) {
 	for _, point := range history.Points {
 		if point.At == at.Unix() && point.Status != "offline" {
 			t.Fatalf("offline slot lost its state: %+v", point)
+		}
+	}
+
+	for range 2 {
+		if err := panel.resetGroupCredentials(ctx, group.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	header := map[string]string{"Authorization": "Bearer " + credentials[secondNode], "X-Node-ID": fmt.Sprint(secondNode)}
+	testRequest(t, client, "POST", base+"/node/sync", header, wire.Heartbeat{AcceptLinkProbe: true}, 401, nil)
+	testRequest(t, client, "POST", diagnosticURL+"?status=1", nil, nil, 200, &diagnostic)
+	for _, node := range diagnostic.Nodes {
+		if node.Status != "revoked" || node.HistorySource != sources[node.ID] {
+			t.Fatalf("credential reset changed an existing registration's sample identity: %+v", node)
+		}
+	}
+	testRequest(t, client, "GET", diagnosticURL+"/history?range=live&source="+sources[secondNode], nil, nil, 200, &history)
+	if history.SampledBuckets != 1 || len(history.Lanes) != 2 || history.Lanes[0].Failed != 1 {
+		t.Fatalf("credential reset hid the prior measurement: %+v", history)
+	}
+	if _, err := panel.db.Exec("UPDATE devices SET token=? WHERE id=?", digest("new-registration"), secondNode); err != nil {
+		t.Fatal(err)
+	}
+	testRequest(t, client, "POST", diagnosticURL+"?status=1", nil, nil, 200, &diagnostic)
+	for _, node := range diagnostic.Nodes {
+		if node.ID == secondNode {
+			if node.HistorySource == "" || node.HistorySource == sources[node.ID] {
+				t.Fatalf("replacement registration inherited another node's sample identity: %+v", node)
+			}
+			testRequest(t, client, "POST", fmt.Sprintf("%s?detail=1&node=%d&source=%s", diagnosticURL, node.Number, sources[node.ID]), nil, nil, 409, nil)
 		}
 	}
 }

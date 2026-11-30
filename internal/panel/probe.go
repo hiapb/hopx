@@ -260,19 +260,20 @@ func (s *Server) probeConnectivity(w http.ResponseWriter, r *http.Request, u Use
 const ruleDiagnosticPageSize = 3
 
 type entryDiagnostic struct {
-	Number       int                   `json:"number"`
-	ID           int64                 `json:"id,omitempty"`
-	Name         string                `json:"name"`
-	Region       string                `json:"region,omitempty"`
-	CountryCode  string                `json:"countryCode,omitempty"`
-	Online       bool                  `json:"online"`
-	Status       string                `json:"status"`
-	ApplyError   string                `json:"applyError,omitempty"`
-	Primary      *wire.RouteDiagnostic `json:"primary,omitempty"`
-	Backup       *wire.RouteDiagnostic `json:"backup,omitempty"`
-	RecentRoutes []wire.RecentRoute    `json:"recentRoutes,omitempty"`
-	Links        []wire.LinkProbe      `json:"links,omitempty"`
-	Exits        []diagnosticExit      `json:"exits,omitempty"`
+	Number        int                   `json:"number"`
+	HistorySource string                `json:"historySource,omitempty"`
+	ID            int64                 `json:"id,omitempty"`
+	Name          string                `json:"name"`
+	Region        string                `json:"region,omitempty"`
+	CountryCode   string                `json:"countryCode,omitempty"`
+	Online        bool                  `json:"online"`
+	Status        string                `json:"status"`
+	ApplyError    string                `json:"applyError,omitempty"`
+	Primary       *wire.RouteDiagnostic `json:"primary,omitempty"`
+	Backup        *wire.RouteDiagnostic `json:"backup,omitempty"`
+	RecentRoutes  []wire.RecentRoute    `json:"recentRoutes,omitempty"`
+	Links         []wire.LinkProbe      `json:"links,omitempty"`
+	Exits         []diagnosticExit      `json:"exits,omitempty"`
 }
 
 type diagnosticExit struct {
@@ -341,7 +342,7 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 			return
 		}
 	}
-	devices, err := s.deviceGroupSnapshot(false, entryID)
+	devices, err := s.deviceGroupSnapshotForRule(false, entryID, id)
 	if err != nil {
 		dbFailure(w, err)
 		return
@@ -373,6 +374,10 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 	query := r.URL.Query()
 	detailed, statusOnly := query.Get("detail") == "1", query.Get("status") == "1"
 	selected, _ := strconv.Atoi(query.Get("node"))
+	if source := query.Get("source"); source != "" && (selected <= start || selected > end || devices[selected-1].ProbeHistorySource != source) {
+		fail(w, 409, "入口已变更，请刷新后重试")
+		return
+	}
 	var selectedExit int64
 	if query.Has("exit") {
 		if !u.Admin {
@@ -395,7 +400,8 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		forward, deviceCompiled := ruleInConfig(deviceConfig, id)
 		number := start + i + 1
 		out := &results[i]
-		*out = entryDiagnostic{Number: number, Name: fmt.Sprintf("入口 %d", number), Online: device.Online && !device.Revoked}
+		*out = entryDiagnostic{Number: number, Name: fmt.Sprintf("入口 %d", number), Online: device.Online && !device.Revoked,
+			HistorySource: device.ProbeHistorySource}
 		if showName {
 			out.Name, out.ID, out.Region = device.Name, device.ID, device.Region
 			out.CountryCode = s.nodeCountry(device.Registration)
@@ -501,7 +507,7 @@ func (s *Server) diagnoseEntry(ctx context.Context, device wire.Device, detailed
 		out.RecentRoutes = result.RecentRoutes
 		out.Links = boundedProbeLinks(result.Links, task.ProbeSamples)
 		if task.ProbeSamples > 0 && exit == 0 && result.RuleStatus == "running" {
-			if err := s.saveManualRuleProbe(ctx, probeKey(ruleID, interval, now), entryID, out.Links); err != nil && ctx.Err() == nil {
+			if err := s.saveManualRuleProbe(ctx, probeKey(ruleID, interval, now), entryID, out.HistorySource, out.Links); err != nil && ctx.Err() == nil {
 				slog.Warn("save manual rule probe", "rule", ruleID, "error", err)
 			}
 		}

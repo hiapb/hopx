@@ -183,14 +183,14 @@ func TestOverlayLineProjectsSharedNodesAndPreservesBilling(t *testing.T) {
 	}}
 	links := []wire.LinkProbe{{Network: "tcp", Lane: "primary", MeasuresTarget: true, Traces: []wire.RouteTrace{trace}}}
 	now := time.Now()
-	if err := s.saveManualRuleProbe(t.Context(), probeKey(memberRule.ID, 300, now.Add(-10*time.Minute)), line.ID, links); err != nil {
+	if err := s.saveManualRuleProbe(t.Context(), probeKey(memberRule.ID, 300, now.Add(-10*time.Minute)), line.ID, "", links); err != nil {
 		t.Fatal(err)
 	}
 	trace.Total = &wire.ProbeStep{Status: "ok", Phase: "forward_connect", LatencyMS: 13}
 	trace.Exit = 3
 	trace.Steps[0].Phase, trace.Steps[1].Phase = "line_rtt", "exit_dial"
 	links[0].Traces[0] = trace
-	if err := s.saveManualRuleProbe(t.Context(), probeKey(memberRule.ID, 300, now.Add(-5*time.Minute)), line.ID, links); err != nil {
+	if err := s.saveManualRuleProbe(t.Context(), probeKey(memberRule.ID, 300, now.Add(-5*time.Minute)), line.ID, "", links); err != nil {
 		t.Fatal(err)
 	}
 	diagnosticURL := fmt.Sprintf("%s/rules/%d/diagnose", base, memberRule.ID)
@@ -239,7 +239,7 @@ func TestOverlayLineProjectsSharedNodesAndPreservesBilling(t *testing.T) {
 			t.Fatalf("missing diagnostic history: %+v", history.Lanes)
 		}
 		segment := history.Lanes[0].Segments[0]
-		if segment.GroupID != want.GroupID || segment.Transport != want.Transport || segment.Attempts < 1 || segment.TotalMS != 4*int64(segment.Attempts) {
+		if segment.GroupID != 0 || segment.Transport != "" || segment.Attempts < 1 || segment.TotalMS != 4*int64(segment.Attempts) {
 			t.Fatalf("wrong historical diagnostic segment: %+v", segment)
 		}
 	}
@@ -450,6 +450,59 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 			}) {
 				t.Fatalf("wrong overlay policy or authorization from %d to %d: %+v", entry, exit, route)
 			}
+		}
+	}
+	diagnosticURL := fmt.Sprintf("%s/rules/%d/diagnose", base, rule.ID)
+	var diagnostic struct{ Nodes []entryDiagnostic }
+	testRequest(t, admin, "POST", diagnosticURL+"?status=1", nil, nil, 200, &diagnostic)
+	if len(diagnostic.Nodes) != 2 || diagnostic.Nodes[0].ID != 5 || diagnostic.Nodes[1].ID != 7 ||
+		diagnostic.Nodes[0].HistorySource == "" || diagnostic.Nodes[1].HistorySource == "" ||
+		diagnostic.Nodes[0].HistorySource == diagnostic.Nodes[1].HistorySource {
+		t.Fatalf("grouped entrances do not have distinct sample sources: %+v", diagnostic.Nodes)
+	}
+	now := time.Now()
+	for i, sample := range []struct {
+		entry int
+		exit  int64
+		steps [3]wire.ProbeStep
+	}{
+		{0, 6, [3]wire.ProbeStep{{Status: "ok", Phase: "line_rtt", LatencyMS: 12, GroupID: 2, Transport: "tls-mux"},
+			{Status: "ok", Phase: "exit_dial", LatencyMS: 21}, {Status: "ok", Phase: "forward_connect", LatencyMS: 40}}},
+		{0, 8, [3]wire.ProbeStep{{Status: "ok", Phase: "line_rtt", LatencyMS: 18},
+			{Status: "ok", Phase: "exit_dial", LatencyMS: 23}, {Status: "ok", Phase: "forward_connect", LatencyMS: 45}}},
+		{1, 6, [3]wire.ProbeStep{{Status: "ok", Phase: "line_rtt", LatencyMS: 80, GroupID: 2, Transport: "tls-mux"},
+			{Status: "failed", Phase: "exit_dial"}, {Status: "failed", Phase: "forward_connect"}}},
+	} {
+		links := []wire.LinkProbe{{Network: "tcp", Lane: "primary", MeasuresTarget: true,
+			Traces: []wire.RouteTrace{{Hops: 1, Steps: sample.steps[:2], Total: &sample.steps[2], Exit: sample.exit}}}}
+		if err := s.saveManualRuleProbe(t.Context(), probeKey(rule.ID, 300, now.Add(-time.Duration(i+1)*5*time.Minute)),
+			line.ID, diagnostic.Nodes[sample.entry].HistorySource, links); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, check := range []struct {
+		source                        string
+		attempts, failures            int
+		total, private, targetLatency int64
+	}{
+		{diagnostic.Nodes[0].HistorySource, 2, 0, 85, 30, 44},
+		{diagnostic.Nodes[1].HistorySource, 1, 1, 0, 80, 0},
+		{"", 3, 1, 85, 110, 44},
+	} {
+		endpoint := diagnosticURL + "/history?range=live"
+		if check.source != "" {
+			endpoint += "&source=" + check.source
+		}
+		var history struct{ Lanes []probeHistoryLane }
+		testRequest(t, admin, "GET", endpoint, nil, nil, 200, &history)
+		if len(history.Lanes) != 1 {
+			t.Fatalf("unexpected history lanes: %+v", history.Lanes)
+		}
+		got := history.Lanes[0]
+		if got.Attempts != check.attempts || got.Failed != check.failures || got.TotalMS != check.total || len(got.Segments) != 2 ||
+			got.Segments[0].TotalMS != check.private || got.Segments[0].Failed != 0 ||
+			got.Segments[1].TotalMS != check.targetLatency || got.Segments[1].Failed != check.failures {
+			t.Fatalf("wrong scoped line or segment measurements: %+v", got)
 		}
 	}
 	input = line

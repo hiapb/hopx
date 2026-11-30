@@ -8,6 +8,8 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"hopx/internal/wire"
@@ -37,7 +39,12 @@ func hasProbeTraces(links []wire.LinkProbe) bool {
 	return slices.ContainsFunc(links, func(link wire.LinkProbe) bool { return len(link.Traces) != 0 })
 }
 
-func (s *Server) saveManualRuleProbe(ctx context.Context, key ruleProbeKey, entry int64, links []wire.LinkProbe) error {
+func ruleProbeSource(rule int64, credential string) string {
+	// Preserve the sample identity when the panel revokes this registration.
+	return digest("rule-probe:" + strconv.FormatInt(rule, 10) + ":" + strings.TrimPrefix(credential, "revoked:"))[:32]
+}
+
+func (s *Server) saveManualRuleProbe(ctx context.Context, key ruleProbeKey, entry int64, source string, links []wire.LinkProbe) error {
 	if !hasProbeTraces(links) {
 		return nil
 	}
@@ -45,12 +52,12 @@ func (s *Server) saveManualRuleProbe(ctx context.Context, key ruleProbeKey, entr
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO rule_probe_slots(rule,at,interval,entry,due,status,sampled,links)
-		SELECT r.id,?,?,r.entry,?,'sampled',unixepoch(),? FROM rules r JOIN users u ON u.id=r.owner
+	_, err = s.db.ExecContext(ctx, `INSERT INTO rule_probe_slots(rule,at,interval,entry,due,status,sampled,links,sampled_by)
+		SELECT r.id,?,?,r.entry,?,'sampled',unixepoch(),?,? FROM rules r JOIN users u ON u.id=r.owner
 		WHERE r.id=? AND r.entry=? AND `+ruleProbeEligibleSQL+`
-		ON CONFLICT(rule,at,interval) DO UPDATE SET status='sampled',sampled=excluded.sampled,links=excluded.links
+		ON CONFLICT(rule,at,interval) DO UPDATE SET status='sampled',sampled=excluded.sampled,links=excluded.links,sampled_by=excluded.sampled_by
 		WHERE rule_probe_slots.sampled=0 AND rule_probe_slots.entry=excluded.entry`,
-		key.at, key.interval, key.at, string(data), key.rule, entry)
+		key.at, key.interval, key.at, string(data), source, key.rule, entry)
 	return err
 }
 
@@ -366,8 +373,8 @@ func (s *Server) receiveRuleProbe(ctx context.Context, node int64, credential st
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE rule_probe_slots SET status='sampled',sampled=?,links=?
-			WHERE rule=? AND at=? AND interval=?`, now.Unix(), string(data), key.rule, key.at, key.interval); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE rule_probe_slots SET status='sampled',sampled=?,links=?,sampled_by=?
+			WHERE rule=? AND at=? AND interval=?`, now.Unix(), string(data), ruleProbeSource(key.rule, credential), key.rule, key.at, key.interval); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM rule_probe_attempts WHERE rule=? AND at=? AND interval=?`,

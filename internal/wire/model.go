@@ -396,6 +396,7 @@ type Sync struct {
 }
 
 type Device struct {
+	ProbeHistorySource   string         `json:"-"`
 	HostKey              string         `json:"-"`
 	Overlay              *OverlayStatus `json:"-"`
 	CountryCode          string         `json:"countryCode,omitempty"`

@@ -130,7 +130,7 @@ func TestRuleSubscriptionLifecycle(t *testing.T) {
 	}
 	links := []wire.LinkProbe{{Network: "tcp", Lane: "primary", MeasuresTarget: true,
 		Traces: []wire.RouteTrace{{Steps: []wire.ProbeStep{{Status: "ok", LatencyMS: 4}}}}}}
-	if err := panel.saveManualRuleProbe(context.Background(), probeKey(saved.ID, 300, time.Now().Add(-5*time.Minute)), entry.ID, links); err != nil {
+	if err := panel.saveManualRuleProbe(context.Background(), probeKey(saved.ID, 300, time.Now().Add(-5*time.Minute)), entry.ID, "", links); err != nil {
 		t.Fatal(err)
 	}
 
@@ -197,7 +197,7 @@ func TestRuleSubscriptionLifecycle(t *testing.T) {
 			if err := panel.probeRuleBatch(context.Background(), now, now.Unix()); err != nil {
 				t.Fatal(err)
 			}
-			if err := panel.saveManualRuleProbe(context.Background(), probeKey(saved.ID, 300, now.Add(time.Hour)), entry.ID, links); err != nil {
+			if err := panel.saveManualRuleProbe(context.Background(), probeKey(saved.ID, 300, now.Add(time.Hour)), entry.ID, "", links); err != nil {
 				t.Fatal(err)
 			}
 			var samples int

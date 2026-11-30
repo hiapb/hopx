@@ -3,6 +3,7 @@ package panel
 import (
 	"cmp"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -144,6 +145,13 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 		return
 	}
 	hideTopology := !u.Admin && group.Kind == "overlay"
+	source := r.URL.Query().Get("source")
+	if r.URL.Query().Has("source") {
+		if _, err := hex.DecodeString(source); err != nil || len(source) != 32 {
+			fail(w, 400, "无效的入口采样来源")
+			return
+		}
+	}
 	duration, resolution := int64(3600), interval
 	switch r.URL.Query().Get("range") {
 	case "", "live":
@@ -160,10 +168,11 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 	now := time.Now().Unix()
 	end := now / interval * interval
 	start := end - duration
-	rows, err := s.db.QueryContext(r.Context(), `SELECT at,interval,sampled,status,evidence,coalesce(links,'') FROM rule_probe_slots
-		WHERE rule=? AND at>=? AND at<=? AND at+interval>?
-		UNION ALL SELECT sampled,0,sampled,'sampled','',links FROM rule_probe_samples
-		WHERE rule=? AND sampled>=? AND sampled<=?`, id, start-300, now, start, id, start, now)
+	rows, err := s.db.QueryContext(r.Context(), `SELECT at,interval,sampled,status,evidence,
+		CASE WHEN ?1='' OR sampled_by=?1 THEN coalesce(links,'') ELSE '' END,sampled_by FROM rule_probe_slots
+		WHERE rule=?2 AND at>=?3 AND at<=?4 AND at+interval>?5 AND (?1='' OR entry=?6)
+		UNION ALL SELECT sampled,0,sampled,'sampled','',CASE WHEN ?1='' THEN links ELSE '' END,'' FROM rule_probe_samples
+		WHERE rule=?2 AND sampled>=?5 AND sampled<=?4`, source, id, start-300, now, start, entry)
 	if err != nil {
 		dbFailure(w, err)
 		return
@@ -172,13 +181,21 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 	type storedSample struct {
 		at, interval, sampled   int64
 		status, evidence, links string
+		source                  string
 	}
 	var samples []storedSample
 	for rows.Next() {
 		var sample storedSample
-		if err = rows.Scan(&sample.at, &sample.interval, &sample.sampled, &sample.status, &sample.evidence, &sample.links); err != nil {
+		if err = rows.Scan(&sample.at, &sample.interval, &sample.sampled, &sample.status, &sample.evidence, &sample.links, &sample.source); err != nil {
 			dbFailure(w, err)
 			return
+		}
+		if source != "" && sample.status == "sampled" && sample.source != source {
+			sample.status = "other_entry"
+			if sample.source == "" {
+				sample.status = "unknown_entry"
+			}
+			sample.sampled = 0
 		}
 		if sample.status == "pending" {
 			switch {
@@ -259,16 +276,19 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 			latest = max(latest, sample.sampled)
 			if sample.at >= end {
 				if current == "pending" {
-					current = "sampled"
+					current = sample.status
 				}
 				continue
 			}
 			at := sample.at / interval * interval
 			if !legacy[at] {
-				addPeriod(at, "sampled")
+				addPeriod(at, sample.status)
 				legacy[at] = true
 			}
-		} else if sample.at < start || sample.at+sample.interval > end || sample.links == "" {
+		} else if sample.at < start || sample.at+sample.interval > end {
+			continue
+		}
+		if sample.links == "" {
 			continue
 		}
 		var links []wire.LinkProbe
@@ -306,7 +326,8 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 				var latency int64
 				for i, step := range trace.Steps {
 					target := i == len(trace.Steps)-1
-					if hideTopology || !u.Admin && (trace.Total != nil || step.OverlayMode != "" || step.Phase == "direct_policy") {
+					// A measured line segment describes its stage, even when successive samples use different exits.
+					if trace.Total != nil || hideTopology || !u.Admin && (step.OverlayMode != "" || step.Phase == "direct_policy") {
 						step.GroupID, step.Transport = 0, ""
 					}
 					groupKey := segmentKey{i, step.GroupID, step.Transport, target}

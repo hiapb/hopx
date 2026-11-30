@@ -230,14 +230,22 @@ func (s *Server) deviceSnapshot(forRouting bool) ([]wire.Device, error) {
 }
 
 func (s *Server) deviceGroupSnapshot(forRouting bool, group int64) ([]wire.Device, error) {
+	return s.deviceGroupSnapshotForRule(forRouting, group, 0)
+}
+
+func (s *Server) deviceGroupSnapshotForRule(forRouting bool, group, rule int64) ([]wire.Device, error) {
 	now := time.Now()
 	lastBucket := "0"
 	if forRouting && now.Before(s.warmUntil) {
 		// Until the first new heartbeats arrive, use recent samples to preserve relay routes.
 		lastBucket = "coalesce((SELECT bucket FROM probe_samples WHERE node=d.id ORDER BY bucket DESC LIMIT 1),0)"
 	}
+	probeCredential := "''"
+	if rule != 0 {
+		probeCredential = "d.token"
+	}
 	query := "SELECT d.id,d.group_id,d.registration,g.offline_seconds,d.last_seen,d.token LIKE 'revoked:%'," + lastBucket +
-		",d.in_bytes,d.out_bytes,d.status_hidden_at FROM devices d JOIN groups g ON g.id=d.group_id"
+		",d.in_bytes,d.out_bytes,d.status_hidden_at," + probeCredential + " FROM devices d JOIN groups g ON g.id=d.group_id"
 	var args []any
 	if group != 0 {
 		query += " WHERE d.id IN(SELECT id FROM devices WHERE group_id=?1 UNION SELECT device FROM overlay_effective_members WHERE line=?1 AND role='entry')"
@@ -253,14 +261,17 @@ func (s *Server) deviceGroupSnapshot(forRouting bool, group int64) ([]wire.Devic
 	defer s.mu.RUnlock()
 	for rows.Next() {
 		var id, group, last, lastSeen, hiddenAt int64
-		var raw string
+		var raw, credential string
 		var timeout int
 		var revoked bool
 		var inbound, outbound sql.NullInt64
-		if e = rows.Scan(&id, &group, &raw, &timeout, &lastSeen, &revoked, &last, &inbound, &outbound, &hiddenAt); e != nil {
+		if e = rows.Scan(&id, &group, &raw, &timeout, &lastSeen, &revoked, &last, &inbound, &outbound, &hiddenAt, &credential); e != nil {
 			return nil, e
 		}
 		d := s.devices[id]
+		if rule != 0 {
+			d.ProbeHistorySource = ruleProbeSource(rule, credential)
+		}
 		if !d.Metrics.HasTotals && inbound.Valid && outbound.Valid {
 			d.Metrics.InBytes, d.Metrics.OutBytes, d.Metrics.HasTotals = inbound.Int64, outbound.Int64, true
 		}

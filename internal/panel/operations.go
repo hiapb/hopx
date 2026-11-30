@@ -278,7 +278,7 @@ func (s *Server) resetGroupCredentials(ctx context.Context, groupID int64) error
 	}
 	// A revoked device keeps its inventory and samples. A new registration
 	// receives a fresh identity and cannot continue the previous relay session.
-	if _, err = tx.ExecContext(ctx, "UPDATE devices SET token='revoked:'||id WHERE group_id=?", groupID); err != nil {
+	if _, err = tx.ExecContext(ctx, "UPDATE devices SET token='revoked:'||token WHERE group_id=? AND token NOT LIKE 'revoked:%'", groupID); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
