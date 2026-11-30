@@ -484,11 +484,15 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
   }
   const historyPeak = history.reduce((peak, point) => Math.max(peak, point.in, point.out), 0);
   const bandwidth = sumBandwidth(visibleNodes);
-  const summary = [
+  const summary: { label: string; value: string | number; total?: number; cumulative?: string; icon: typeof Server }[] = [
     { label: "在线节点", value: onlineNodes.length, total: visibleNodes.length, icon: Server },
     { label: "离线节点", value: visibleNodes.length - onlineNodes.length, icon: Activity },
-    { label: "实时上行", value: speed(bandwidth.outMbps), cumulative: bandwidth.hasTotals ? trafficSize(bandwidth.outBytes) : "—", icon: ArrowUp },
-    { label: "实时下行", value: speed(bandwidth.inMbps), cumulative: bandwidth.hasTotals ? trafficSize(bandwidth.inBytes) : "—", icon: ArrowDown },
+    ...trafficDirections.map(direction => ({
+      label: "实时" + direction.label,
+      value: speed(bandwidth[direction.rate]),
+      cumulative: direction.cumulative + " " + (bandwidth.hasTotals ? trafficSize(bandwidth[direction.total]) : "—"),
+      icon: direction.Icon,
+    })),
   ];
 
   function showDetails(id: number) {
@@ -671,7 +675,7 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
                 {amount}{unit && <> <small>{unit}</small></>}
                 {!loading && received && total !== undefined && <small> / {total}</small>}
               </span>
-              {cumulative !== undefined && !loading && received && <span className="probe-overview-total">网卡累计 {cumulative}</span>}
+              {cumulative !== undefined && !loading && received && <span className="probe-overview-total">{cumulative}</span>}
             </dd>
           </div>;
         })}
