@@ -97,13 +97,17 @@ manage() {
 
 case "${1:-}" in
   list|uninstall) manage "$@"; exit ;;
-  --help|-h) heading '节点管理'; printf '  list                          查看本机实例\n  uninstall [--instance 名称]  卸载节点实例\n  PANEL_URL TOKEN [安装选项]    接入节点\n'; exit ;;
+  --help|-h)
+    heading '节点管理'
+    printf '  list                          查看本机实例\n  uninstall [--instance 名称]  卸载节点实例\n  PANEL_URL TOKEN [安装选项]    接入节点\n\n'
+    printf '  --tailscale                   启用 Tailscale 组网\n  --tailscale-port 端口         私网中继端口，默认 38473\n  --tailscale-auth-file 路径    从本机文件读取 Tailscale 短期密钥\n'
+    exit ;;
 esac
 
 panel=${1:-}
 token=${2:-}
 if [[ $# -lt 2 || ! $panel =~ ^https?://[^[:space:]]+$ || -z $token ]]; then
-  printf '%s\n' '用法: node-install.sh PANEL_URL TOKEN [--instance NAME] [--name NAME] [--bind IP] [--relay-address HOST:PORT | --prompt-relay-address] [--relay-listen :PORT] [--relay-transport tls|tls-mux|ws|wss|wss-mux|http|https]' >&2
+  printf '%s\n' '用法: node-install.sh PANEL_URL TOKEN [--instance NAME] [--name NAME] [--bind IP] [--relay-address HOST:PORT | --prompt-relay-address] [--tailscale] [--tailscale-port PORT] [--tailscale-auth-file PATH]' >&2
   exit 2
 fi
 shift 2
@@ -133,6 +137,8 @@ node_name=''
 relay_address=''
 relay_listen=''
 prompt_relay_address=false
+tailscale_port=''
+tailscale_auth=''
 {
   write_environment HOPX_PANEL "$panel"
   write_environment HOPX_TOKEN "$token"
@@ -141,6 +147,7 @@ prompt_relay_address=false
       --udp-smart-bind) write_environment HOPX_UDP_SMART_BIND true; shift; continue ;;
       --reverse-only) write_environment HOPX_REVERSE_ONLY true; shift; continue ;;
       --prompt-relay-address) prompt_relay_address=true; shift; continue ;;
+      --tailscale) tailscale_port=${tailscale_port:-38473}; shift; continue ;;
     esac
     [[ $# -ge 2 ]] || { echo '节点参数缺少值' >&2; exit 2; }
     case "$1" in
@@ -158,6 +165,8 @@ prompt_relay_address=false
       --relay-listen) relay_listen=$2; shift 2; continue ;;
       --relay-address) relay_address=$2; shift 2; continue ;;
       --relay-transport) key=HOPX_RELAY_TRANSPORT ;;
+      --tailscale-port) tailscale_port=$2; shift 2; continue ;;
+      --tailscale-auth-file) tailscale_auth=$2; tailscale_port=${tailscale_port:-38473}; shift 2; continue ;;
       *) printf '未知参数 %s\n' "$1" >&2; exit 2 ;;
     esac
     write_environment "$key" "$2"
@@ -170,12 +179,45 @@ prompt_relay_address=false
   if [[ -n $node_name ]]; then
     write_environment HOPX_NAME "$node_name"
   fi
+  if [[ -n $tailscale_port ]]; then
+    [[ $tailscale_port =~ ^[0-9]{1,5}$ ]] && (( 10#$tailscale_port > 0 && 10#$tailscale_port <= 65535 )) || die 'Tailscale 私网端口无效。'
+    tailscale_port=$((10#$tailscale_port))
+    write_environment HOPX_TAILSCALE_PORT "$tailscale_port"
+  fi
 } > "$tmp/node.env"
 
 instance_paths
 heading "节点接入 · $instance"
 ok '系统检查' "Linux $arch · systemd"
 lock_instance
+if [[ -n $tailscale_port ]]; then
+  exec 8>/run/hopx-node/tailscale.lock
+  flock -n 8 || die '其他节点实例正在配置 Tailscale，请稍后再试。'
+  for env_file in /etc/hopx-node{,-*}/node.env; do
+    [[ $env_file != "$config/node.env" && -f $env_file ]] || continue
+    if grep -Fxq "HOPX_TAILSCALE_PORT=\"$tailscale_port\"" "$env_file"; then
+      other_instance=${env_file%/node.env}
+      die "Tailscale 私网端口 $tailscale_port 已由 ${other_instance##*/} 使用，请为当前实例选择其他端口。"
+    fi
+  done
+  if ! command -v tailscale >/dev/null; then
+    notice '正在从 Tailscale 官方源安装客户端…'
+    curl --proto '=https' --tlsv1.2 -fsSL https://tailscale.com/install.sh -o "$tmp/tailscale-install.sh"
+    bash "$tmp/tailscale-install.sh"
+  fi
+  systemctl enable --now tailscaled.service >/dev/null
+  if ! tailscale ip -4 >/dev/null 2>&1 && ! tailscale ip -6 >/dev/null 2>&1; then
+    if [[ -n $tailscale_auth ]]; then
+      [[ -f $tailscale_auth && -r $tailscale_auth && $(stat -c '%a:%u' -- "$tailscale_auth") =~ ^(400|600):0$ ]] ||
+        die '认证文件须由 root 持有，权限为 400 或 600。'
+      tailscale up --auth-key="file:$tailscale_auth" --accept-routes=false --accept-dns=false >/dev/null ||
+        die 'Tailscale 接入失败，请检查短期密钥和节点标签。'
+    else
+      notice 'Tailscale 已就绪，执行 sudo tailscale up --accept-routes=false --accept-dns=false 后节点会自动识别。'
+    fi
+  fi
+  ok '组网服务' "仅绑定 Tailscale 私网 · TCP $tailscale_port"
+fi
 group_name=$(printf '%s' "$group_name" | tr -d '[:cntrl:]')
 install -d -m 0755 /usr/local/bin
 manager=$(mktemp /usr/local/bin/.hopx-node-manage.XXXXXX)
@@ -191,6 +233,13 @@ if [[ -f $dir/state/identity.json && ! -f $dir/state/revoked ]]; then
     [[ $group_name == "$existing_group" ]] || notice "此实例已接入 $existing_group。要安装另一个节点，请使用不同的实例名。"
   fi
   already_registered=true
+  if [[ -n $tailscale_port ]] && ! grep -Fxq "HOPX_TAILSCALE_PORT=\"$tailscale_port\"" "$config/node.env"; then
+    node_env=$(mktemp "$config/.node.env.XXXXXX")
+    sed '/^HOPX_TAILSCALE_PORT=/d' "$config/node.env" > "$node_env"
+    write_environment HOPX_TAILSCALE_PORT "$tailscale_port" >> "$node_env"
+    mv -fT -- "$node_env" "$config/node.env"
+    systemctl restart "$service.service"
+  fi
   ok '检查实例' '已注册 · 版本由面板自动管理'
   systemctl enable --now "$service.service" >/dev/null
 fi

@@ -1,0 +1,242 @@
+package panel
+
+import (
+	"crypto/ed25519"
+	"database/sql"
+	"fmt"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"hopx/internal/wire"
+)
+
+func TestNodeSyncDoesNotRevokeIdentityAfterDatabaseFailure(t *testing.T) {
+	s, err := Open(Options{Database: filepath.Join(t.TempDir(), "sync.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRequest := func() *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "/api/node/sync", strings.NewReader("{}"))
+		r.Header.Set("X-Node-ID", "1")
+		r.Header.Set("Authorization", "Bearer fixture-node-token")
+		return r
+	}
+	unknown := httptest.NewRecorder()
+	s.syncNode(unknown, newRequest())
+	if unknown.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown identity received %d", unknown.Code)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	unavailable := httptest.NewRecorder()
+	s.syncNode(unavailable, newRequest())
+	if unavailable.Code != http.StatusInternalServerError {
+		t.Fatalf("database failure received %d", unavailable.Code)
+	}
+}
+
+func TestOverlayLineProjectsSharedNodesAndPreservesBilling(t *testing.T) {
+	s, err := Open(Options{Database: filepath.Join(t.TempDir(), "overlay.db"), AdminPassword: "fixture-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	server := httptest.NewServer(s.Handler())
+	defer server.Close()
+	jar, _ := cookiejar.New(nil)
+	admin := &http.Client{Jar: jar}
+	base := server.URL + "/api"
+	testRequest(t, admin, "POST", base+"/login", nil, map[string]string{"name": "admin", "password": "fixture-password"}, 200, nil)
+	if err := s.addUser("member", "fixture-password", false, sql.NullInt64{}); err != nil {
+		t.Fatal(err)
+	}
+	giveFixtureUsersActivePlan(t, s)
+	_, err = s.db.Exec(`INSERT INTO user_groups(id,name) VALUES(1,'allowed');
+		UPDATE users SET group_id=1 WHERE id=2;
+		INSERT INTO groups(id,name,kind,first_port,last_port,ratio,user_group,offline_seconds) VALUES
+			(1,'entry-a','entry',10000,65525,1500,0,30),(2,'entry-b','entry',10000,65525,1500,0,30),
+			(3,'exit','monitor',10000,65525,500,0,30),(4,'backup','monitor',10000,65525,750,0,30);
+		INSERT INTO devices(id,group_id,token,registration) VALUES
+			(1,1,'one','{"name":"Entry A","ipv4":"8.8.8.8"}'),(2,2,'two','{"name":"Entry B","ipv4":"9.9.9.9"}'),
+			(3,3,'three','{"name":"Exit A"}'),(4,4,'four','{"name":"Exit B"}');
+		INSERT INTO node_hosts(device,host_key) VALUES(1,'same-machine'),(2,'same-machine');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := int64(1); i <= 4; i++ {
+		address := fmt.Sprintf("100.64.0.%d", i)
+		hop := &wire.Hop{Addr: address + ":38473", AdvertisedAddr: "hopx-overlay.invalid:1", Transport: "tls-mux"}
+		s.devices[i] = wire.Device{ID: i, GroupID: i, Online: true, LastSeen: time.Now(),
+			Overlay: &wire.OverlayStatus{Address: address, Tailnet: "test.ts.net", Hop: hop}}
+	}
+	var line, second overlayLine
+	testRequest(t, admin, "POST", base+"/admin/overlay-lines", nil, overlayLine{Name: "Gaming", Enabled: true, Ratio: 2000, Strategy: "failover", UserGroups: []int64{1},
+		Members: []overlayMember{{1, "entry", 1}, {3, "primary", 1}, {4, "backup", 1}}}, 200, &line)
+	testRequest(t, admin, "POST", base+"/admin/overlay-lines", nil, overlayLine{Name: "Other", Enabled: true, Ratio: 1000, Strategy: "fixed",
+		Members: []overlayMember{{2, "entry", 1}, {3, "primary", 1}}}, 200, &second)
+	var first, sibling wire.Rule
+	testRequest(t, admin, "POST", base+"/rules", nil, wire.Rule{Name: "first", Entry: line.ID, Enabled: true, Port: 19080, Targets: []string{"127.0.0.1:80"}}, 200, &first)
+	testRequest(t, admin, "POST", base+"/rules", nil, wire.Rule{Name: "conflict", Entry: second.ID, Enabled: true, Port: 19080, Targets: []string{"127.0.0.1:80"}}, 400, nil)
+	testRequest(t, admin, "POST", base+"/rules", nil, wire.Rule{Name: "sibling", Entry: second.ID, Enabled: true, Port: 19081, Targets: []string{"127.0.0.1:81"}}, 200, &sibling)
+
+	entry, _, err := s.projectOverlay(s.devices[1], cachedConfig{})
+	if err != nil || len(entry.value.Rules) != 1 {
+		t.Fatalf("entry revision: %+v, %v", entry.value, err)
+	}
+	rule := entry.value.Rules[0]
+	primary, backup := rule.Overlay["100.64.0.3:38473"], rule.Overlay["100.64.0.4:38473"]
+	if rule.EntryRatio != 2000 || primary.Ratio != 500 || backup.Ratio != 750 || primary.Ticket == "" ||
+		len(rule.Routes) != 1 || len(rule.Backup) != 1 {
+		t.Fatalf("bad route: %+v", rule)
+	}
+	_, permitted, err := s.projectOverlay(s.devices[3], cachedConfig{})
+	if err != nil || len(permitted) != 2 {
+		t.Fatalf("shared exit access: %+v, %v", permitted, err)
+	}
+	if permitted[0].Source != "100.64.0.1" || permitted[0].Ticket != primary.Ticket || permitted[1].Source != "100.64.0.2" {
+		t.Fatalf("bad permissions: %+v", permitted)
+	}
+	cachedExit, unchanged, err := s.projectOverlay(s.devices[3], cachedConfig{})
+	if err != nil || cachedExit.overlayRevision == "" || len(unchanged) != len(permitted) || &unchanged[0] != &permitted[0] {
+		t.Fatal("identical overlay configuration was rebuilt")
+	}
+	if _, err := s.db.Exec("UPDATE groups SET ratio=1000 WHERE id=3"); err != nil {
+		t.Fatal(err)
+	}
+	projectedExit, changed, err := s.projectOverlay(s.devices[3], cachedConfig{})
+	if err != nil || len(changed) != 2 || projectedExit.overlayRevision == cachedExit.overlayRevision || changed[0].Ticket == primary.Ticket {
+		t.Fatalf("exit ratio change left the old permissions cached: %+v, %v", changed, err)
+	}
+	if _, err := s.db.Exec("UPDATE groups SET ratio=500 WHERE id=3"); err != nil {
+		t.Fatal(err)
+	}
+	device := s.devices[3]
+	newStatus := *device.Overlay
+	newStatus.AcceptMeterV2 = true
+	device.Overlay = &newStatus
+	s.mu.Lock()
+	s.devices[3] = device
+	s.mu.Unlock()
+	_, upgraded, err := s.projectOverlay(device, cachedConfig{})
+	if err != nil || len(upgraded) != len(permitted) || upgraded[0].Ticket == permitted[0].Ticket {
+		t.Fatalf("meter upgrade reused the old permission: %+v, %v", upgraded, err)
+	}
+	key := s.meterKey.Public().(ed25519.PublicKey)
+	oldMeter, oldValid := wire.VerifyExitMeter(key, permitted[0].Meter, device.GroupID)
+	newMeter, newValid := wire.VerifyExitMeter(key, upgraded[0].Meter, device.GroupID)
+	if !oldValid || !newValid || oldMeter.Overlay || !newMeter.Overlay || oldMeter.Ratio != newMeter.Ratio {
+		t.Fatal("meter negotiation changed billing or invalidated the legacy receipt")
+	}
+	report := &wire.Report{ID: "entry-meter", Traffic: []wire.Traffic{{RuleID: first.ID, In: 50, Out: 50, Ratio: rule.EntryRatio}}}
+	if _, err := s.accountTraffic(1, 1, report); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.accountTraffic(3, 3, &wire.Report{ID: "exit-meter", Traffic: []wire.Traffic{{ExitMeter: permitted[0].Meter, In: 50, Out: 50}}}); err != nil {
+		t.Fatal(err)
+	}
+	var total, used int64
+	if err := s.db.QueryRow("SELECT inbound+outbound FROM traffic WHERE rule_id=?", first.ID).Scan(&total); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT used FROM users WHERE id=1").Scan(&used); err != nil {
+		t.Fatal(err)
+	}
+	if total != 100 || used != 250 {
+		t.Fatalf("traffic %d, billing %d", total, used)
+	}
+
+	memberJar, _ := cookiejar.New(nil)
+	member := &http.Client{Jar: memberJar}
+	testRequest(t, member, "POST", base+"/login", nil, map[string]string{"name": "member", "password": "fixture-password"}, 200, nil)
+	testRequest(t, member, "GET", base+"/admin/overlay-lines", nil, nil, 403, nil)
+	var groups []wire.DeviceGroup
+	testRequest(t, member, "GET", base+"/groups", nil, nil, 200, &groups)
+	if len(groups) != 1 || groups[0].ID != line.ID || groups[0].ConnectHost != "8.8.8.8" || groups[0].Ratio != 2000 {
+		t.Fatalf("bad visible line: %+v", groups)
+	}
+	line.Members[0].Device = 2
+	testRequest(t, admin, "PUT", fmt.Sprintf("%s/admin/overlay-lines/%d", base, line.ID), nil, line, 200, nil)
+	if _, err := s.accountTraffic(1, 1, &wire.Report{ID: "spool-after-entry-move", CollectedAt: time.Now().Unix(),
+		Traffic: []wire.Traffic{{RuleID: first.ID, In: 10, Out: 5, Ratio: rule.EntryRatio}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT inbound+outbound FROM traffic WHERE rule_id=?", first.ID).Scan(&total); err != nil || total != 115 {
+		t.Fatalf("previous entry spool dropped: %d, %v", total, err)
+	}
+	_, permitted, err = s.projectOverlay(s.devices[3], cachedConfig{})
+	if err != nil || len(permitted) != 2 || permitted[0].Source != "100.64.0.2" || permitted[0].Ticket == primary.Ticket {
+		t.Fatalf("previous entry kept relay access: %+v, %v", permitted, err)
+	}
+	line.Enabled = false
+	testRequest(t, admin, "PUT", fmt.Sprintf("%s/admin/overlay-lines/%d", base, line.ID), nil, line, 200, nil)
+	s.configMu.Lock()
+	delete(s.configs, line.ID)
+	s.configMu.Unlock()
+	entry, _, err = s.projectOverlay(s.devices[2], cachedConfig{})
+	if err != nil || len(entry.value.Rules) != 1 || entry.value.Rules[0].ID != sibling.ID {
+		t.Fatalf("paused line published: %+v, %v", entry.value, err)
+	}
+}
+
+func TestOverlayQuotaPreservesStandbyHeadroom(t *testing.T) {
+	s, err := Open(Options{Database: filepath.Join(t.TempDir(), "quota.db"), AdminPassword: "fixture-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	giveFixtureUsersActivePlan(t, s)
+	_, err = s.db.Exec(`
+		UPDATE users SET quota=1048576,unlimited_traffic=0 WHERE id=1;
+		INSERT INTO groups(id,name,kind,first_port,last_port,ratio,user_group,offline_seconds)
+			VALUES(1,'physical','both',10000,65525,1000,0,30),(2,'overlay','overlay',10000,65525,2000,0,30);
+		INSERT INTO devices(id,group_id,token,registration) VALUES(1,1,'e','{}'),(2,1,'p','{}'),(3,1,'b','{}');
+		INSERT INTO overlay_lines(group_id,enabled,strategy) VALUES(2,1,'failover');
+		INSERT INTO overlay_members(line,device,role,weight) VALUES(2,1,'entry',1),(2,2,'primary',1),(2,3,'backup',1);
+		INSERT INTO rules(id,owner,entry,port,json) VALUES(1,1,2,10000,'{"enabled":true}');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryRule := wire.Forward{Rule: wire.Rule{ID: 1, Owner: 1}, OverlayLine: true, EntryRatio: 2000, QuotaManaged: true}
+	exitMeter := wire.ExitMeter{Rule: 1, Owner: 1, Group: 1, Ratio: 1000, Managed: true, Overlay: true}.Sign(s.meterKey)
+	allocate := func(node int64, rules []wire.Forward, claim wire.QuotaClaim) wire.QuotaGrant {
+		t.Helper()
+		grants, _, err := s.allocateNodeQuota(node, 1, "0123456789abcdefghijklmnop", rules, []wire.QuotaClaim{claim}, true, map[string]struct{}{exitMeter: {}})
+		if err != nil || len(grants) != 1 {
+			t.Fatalf("node %d did not receive a grant: %+v, %v", node, grants, err)
+		}
+		return grants[0]
+	}
+	claim := wire.QuotaClaim{Owner: 1, Want: true}
+	entry := allocate(1, []wire.Forward{entryRule}, claim)
+	claim.ID = entry.ID
+	for range 20 {
+		entry = allocate(1, []wire.Forward{entryRule}, claim)
+	}
+	claim.ID, claim.ExitMeter = "", exitMeter
+	grants, _, err := s.allocateNodeQuota(3, 1, "0123456789abcdefghijklmnop", nil, []wire.QuotaClaim{claim}, true, nil)
+	if err != nil || len(grants) != 0 {
+		t.Fatalf("an inactive overlay meter received allowance: %+v, %v", grants, err)
+	}
+	primary := allocate(2, nil, claim)
+	backup := allocate(3, nil, claim)
+	const budget = 1048576 * 1000
+	if entry.Allocated+primary.Allocated+backup.Allocated > budget || backup.Allocated < budget/4 {
+		t.Fatalf("unbalanced allowances: entry %d, primary %d, backup %d", entry.Allocated, primary.Allocated, backup.Allocated)
+	}
+	claim.ID, claim.Close, claim.Want, claim.Spent = backup.ID, true, false, 1000
+	grants, closed, err := s.allocateNodeQuota(3, 1, "0123456789abcdefghijklmnop", nil, []wire.QuotaClaim{claim}, true, nil)
+	if err != nil || len(grants) != 0 || len(closed) != 1 || closed[0] != backup.ID {
+		t.Fatalf("revoked exit's final usage did not settle: %+v, %v, %v", grants, closed, err)
+	}
+	var used int64
+	if err := s.db.QueryRow("SELECT used FROM users WHERE id=1").Scan(&used); err != nil || used != 1 {
+		t.Fatalf("final usage %d, %v", used, err)
+	}
+}

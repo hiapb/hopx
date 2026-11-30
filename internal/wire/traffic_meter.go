@@ -11,6 +11,7 @@ import (
 type ExitMeter struct {
 	Rule, Owner, Group, Epoch, Ratio, VirtualGroup int64
 	Managed                                        bool
+	Overlay                                        bool
 }
 
 const meterPayload = 6*8 + 1
@@ -22,6 +23,9 @@ func (m ExitMeter) Sign(key ed25519.PrivateKey) string {
 	}
 	if m.Managed {
 		raw[meterPayload-1] = 1
+	}
+	if m.Overlay {
+		raw[meterPayload-1] |= 2
 	}
 	copy(raw[meterPayload:], ed25519.Sign(key, raw[:meterPayload]))
 	return base64.RawURLEncoding.EncodeToString(raw[:])
@@ -39,9 +43,10 @@ func VerifyExitMeter(key ed25519.PublicKey, ticket string, group int64) (ExitMet
 	m := ExitMeter{
 		Rule: int64(binary.BigEndian.Uint64(raw[0:])), Owner: int64(binary.BigEndian.Uint64(raw[8:])),
 		Group: int64(binary.BigEndian.Uint64(raw[16:])), Epoch: int64(binary.BigEndian.Uint64(raw[24:])),
-		Ratio: int64(binary.BigEndian.Uint64(raw[32:])), VirtualGroup: int64(binary.BigEndian.Uint64(raw[40:])), Managed: raw[meterPayload-1] == 1,
+		Ratio: int64(binary.BigEndian.Uint64(raw[32:])), VirtualGroup: int64(binary.BigEndian.Uint64(raw[40:])),
+		Managed: raw[meterPayload-1]&1 != 0, Overlay: raw[meterPayload-1]&2 != 0,
 	}
-	if m.Group != group || m.Rule <= 0 || m.Owner <= 0 || m.Epoch < 0 || m.Ratio < 0 || m.Ratio > 100000 {
+	if raw[meterPayload-1]&^3 != 0 || m.Group != group || m.Rule <= 0 || m.Owner <= 0 || m.Epoch < 0 || m.Ratio < 0 || m.Ratio > 100000 {
 		return ExitMeter{}, false
 	}
 	return m, ed25519.Verify(key, raw[:meterPayload], raw[meterPayload:])

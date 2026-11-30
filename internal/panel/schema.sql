@@ -42,6 +42,32 @@ CREATE TABLE IF NOT EXISTS devices (
  created INTEGER NOT NULL DEFAULT (unixepoch()), last_seen INTEGER NOT NULL DEFAULT 0,
  status_hidden_at INTEGER NOT NULL DEFAULT 0, in_bytes INTEGER, out_bytes INTEGER
 );
+CREATE INDEX IF NOT EXISTS devices_group ON devices(group_id,id);
+CREATE TABLE IF NOT EXISTS overlay_lines (
+ group_id INTEGER PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+ enabled INTEGER NOT NULL,
+ strategy TEXT NOT NULL,
+ direct_only INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS overlay_members (
+ line INTEGER NOT NULL REFERENCES overlay_lines(group_id) ON DELETE CASCADE,
+ device INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+ role TEXT NOT NULL CHECK(role IN ('entry','primary','backup')),
+ weight INTEGER NOT NULL,
+ PRIMARY KEY(line,device)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS overlay_members_device ON overlay_members(device,role,line);
+CREATE TABLE IF NOT EXISTS overlay_retired_ingress (
+ line INTEGER NOT NULL REFERENCES overlay_lines(group_id) ON DELETE CASCADE,
+ device INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+ retired INTEGER NOT NULL,
+ PRIMARY KEY(line,device)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS node_hosts (
+ device INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+ host_key TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS node_hosts_key ON node_hosts(host_key,device);
 CREATE TABLE IF NOT EXISTS rules (
  id INTEGER PRIMARY KEY, owner INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, entry INTEGER NOT NULL REFERENCES groups(id),
  port INTEGER NOT NULL, json TEXT NOT NULL, UNIQUE(entry,port)

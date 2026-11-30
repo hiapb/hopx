@@ -139,21 +139,21 @@ func TestTrafficAttributionAndQuota(t *testing.T) {
 	entryGeneration, exitGeneration := token(), token()
 	entryClaim := wire.QuotaClaim{Owner: 1, Want: true}
 	exitClaim := wire.QuotaClaim{Owner: 1, Want: true, ExitMeter: exitTicket}
-	ingress, _, err := s.allocateNodeQuota(1, 1, entryGeneration, []wire.Forward{rule}, []wire.QuotaClaim{entryClaim}, true)
+	ingress, _, err := s.allocateNodeQuota(1, 1, entryGeneration, []wire.Forward{rule}, []wire.QuotaClaim{entryClaim}, true, nil)
 	if err != nil || len(ingress) != 1 {
 		t.Fatalf("entry grant: %+v (%v)", ingress, err)
 	}
-	egress, _, err := s.allocateNodeQuota(2, 2, exitGeneration, nil, []wire.QuotaClaim{exitClaim}, true)
+	egress, _, err := s.allocateNodeQuota(2, 2, exitGeneration, nil, []wire.QuotaClaim{exitClaim}, true, nil)
 	if err != nil || len(egress) != 1 || ingress[0].Allocated+egress[0].Allocated > 1200000 {
 		t.Fatalf("exit grant: %+v (%v)", egress, err)
 	}
 	entryClaim.ID, entryClaim.Spent = ingress[0].ID, 600000
 	exitClaim.ID, exitClaim.Spent = egress[0].ID, 240000
 	for range 2 {
-		if _, _, err = s.allocateNodeQuota(1, 1, entryGeneration, []wire.Forward{rule}, []wire.QuotaClaim{entryClaim}, true); err != nil {
+		if _, _, err = s.allocateNodeQuota(1, 1, entryGeneration, []wire.Forward{rule}, []wire.QuotaClaim{entryClaim}, true, nil); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err = s.allocateNodeQuota(2, 2, exitGeneration, nil, []wire.QuotaClaim{exitClaim}, true); err != nil {
+		if _, _, err = s.allocateNodeQuota(2, 2, exitGeneration, nil, []wire.QuotaClaim{exitClaim}, true, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

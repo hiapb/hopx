@@ -103,6 +103,7 @@ export function planExpiryLabel(user: Pick<User, "expires" | "planId" | "service
 }
 
 export type Group = {
+  overlayEnabled?: boolean;
   onlineDevices?: number;
   routing?: { ingressMode?: string; statusVisibility?: string };
   ingress?: {

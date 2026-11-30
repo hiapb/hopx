@@ -61,10 +61,12 @@ type ruleRuntime struct {
 	lifetime         context.Context
 	cancelLifetime   context.CancelFunc
 	quota            *quotaBook
+	overlay          *nodeOverlay
 	rule             wire.Forward
 	cert             *tls.Config
 	shared           map[string]*ruleRuntime
 	primary, backup  []*relay.Session
+	primaryWeights   []int
 	failover         *routeFailover
 	sequence         atomic.Uint64
 	lastTCPRoute     atomic.Int64
@@ -197,6 +199,7 @@ func (l *listener) close() {
 }
 
 type Engine struct {
+	overlay       *nodeOverlay
 	meter         atomic.Pointer[meterVerifier]
 	exitMu        sync.Mutex
 	exitWorkers   sync.WaitGroup
@@ -306,7 +309,15 @@ func compile(f wire.Forward, stats, backupStats *counter, user, rule *admission,
 		}
 		rr.backup = append(rr.backup, s)
 	}
-	if len(f.Path) == 0 {
+	if f.UsesOverlay() && len(rr.primary) > 1 {
+		rr.primaryWeights = make([]int, len(rr.primary))
+		total := 0
+		for i, path := range rr.primary {
+			total += max(1, f.Overlay[path.FirstAddress()].Weight)
+			rr.primaryWeights[i] = total
+		}
+	}
+	if len(f.Path) == 0 && !f.UsesOverlay() {
 		rr.primary = []*relay.Session{{}}
 	}
 	return rr, nil
@@ -522,7 +533,7 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 			backupStats = ensureCounter(e.counters, newCounters, billingCounterKey(f, *f.BackupRatio, f.QuotaManaged))
 		}
 		splitStats := stats
-		if f.ExitMeter != "" || f.BackupExitMeter != "" {
+		if f.ExitMeter != "" || f.BackupExitMeter != "" || len(f.Overlay) > 0 {
 			splitStats = ensureCounter(e.counters, newCounters, billingCounterKey(f, f.EntryRatio, f.QuotaManaged))
 		}
 		rule := e.ruleAdmission[f.ID]
@@ -550,6 +561,7 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 			}
 			rr.splitAccounting = splitStats
 			rr.proxyAccounting = proxyStats
+			rr.overlay = e.overlay
 		}
 		candidates[f.ID] = rr
 		if f.TLSSharedPort != 0 {
@@ -842,7 +854,8 @@ func (rr *ruleRuntime) dial(ctx context.Context, netw, sourceIP string) (net.Con
 func (rr *ruleRuntime) dialForward(ctx context.Context, netw, sourceIP string, meter bool) (net.Conn, bool, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	seq := int(rr.sequence.Add(1)-1) & 0x7fffffff
+	sequence := int(rr.sequence.Add(1)-1) & 0x7fffffff
+	seq := sequence
 	switch rr.rule.Strategy {
 	case "random":
 		seq = rand.IntN(1 << 30)
@@ -874,13 +887,27 @@ func (rr *ruleRuntime) dialForward(ctx context.Context, netw, sourceIP string, m
 		}
 		publicOnly := (route == 0 && rr.rule.PublicTargets) || (route > 0 && rr.rule.PublicBackupTargets)
 		attempts := 0
+		pathStart := seq
+		if route == 0 && len(rr.primaryWeights) > 0 {
+			pick := sequence%rr.primaryWeights[len(rr.primaryWeights)-1] + 1
+			pathStart, _ = slices.BinarySearch(rr.primaryWeights, pick)
+		}
 		for i := 0; i < max(len(group), len(rr.rule.Targets)) && attempts < 4; i++ {
 			if routeContext.Err() != nil {
 				last = routeContext.Err()
 				break
 			}
 			targetIndex := (seq + i) % len(rr.rule.Targets)
-			pathIndex := (seq + i) % len(group)
+			pathIndex := (pathStart + i) % len(group)
+			path := group[pathIndex]
+			address := path.FirstAddress()
+			overlayRoute, overlay := rr.rule.Overlay[address]
+			if rr.rule.OverlayLine && !overlay {
+				continue
+			}
+			if overlay && overlayRoute.DirectOnly && (rr.overlay == nil || !rr.overlay.allowDirect(address)) {
+				continue
+			}
 			candidate := dialCandidate{network: netw, route: route, path: pathIndex, target: targetIndex}
 			if rr.failover != nil && !rr.failover.available(candidate) {
 				continue
@@ -889,13 +916,19 @@ func (rr *ruleRuntime) dialForward(ctx context.Context, netw, sourceIP string, m
 			target := rr.rule.Targets[targetIndex]
 
 			ticket := ""
-			if meter {
+			if overlay {
+				ticket = overlayRoute.Ticket
+			} else if meter {
 				ticket = rr.rule.ExitMeter
 				if route > 0 {
 					ticket = rr.rule.BackupExitMeter
 				}
 			}
-			conn, metered, e := dialRuleTarget(routeContext, group[pathIndex], netw, target, ticket, publicOnly)
+			conn, metered, e := dialRuleTarget(routeContext, path, netw, target, ticket, publicOnly && !overlay)
+			if e == nil && overlay && !metered {
+				conn.Close()
+				e = errors.New("overlay exit did not acknowledge metering")
+			}
 			if rr.failover != nil && !errors.Is(e, context.Canceled) {
 				rr.failover.record(candidate, e == nil)
 			}

@@ -34,10 +34,14 @@ import (
 var schema string
 
 type cachedConfig struct {
-	previous     wire.Config
-	value        wire.Config
-	until        time.Time
-	meterTickets map[wire.ExitMeter]string
+	previous        wire.Config
+	value           wire.Config
+	until           time.Time
+	meterTickets    map[wire.ExitMeter]string
+	overlayKey      [32]byte
+	overlayRevision string
+	overlayAccess   []wire.OverlayAccess
+	overlayMeters   map[string]struct{}
 }
 
 type Server struct {
@@ -683,6 +687,10 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /api/admin/groups/reorder", s.reorderDeviceGroups)
 	admin("DELETE /api/admin/user-groups/{id}", s.userGroups)
 	admin("POST /api/admin/groups", s.saveGroup)
+	admin("GET /api/admin/overlay-lines", s.overlayCatalog)
+	admin("POST /api/admin/overlay-lines", s.saveOverlayLine)
+	admin("PUT /api/admin/overlay-lines/{id}", s.saveOverlayLine)
+	admin("DELETE /api/admin/overlay-lines/{id}", s.deleteOverlayLine)
 	admin("POST /api/admin/groups/clear-traffic", s.clearGroupTraffic)
 	admin("GET /api/admin/groups/folders", s.deviceFolders)
 	admin("PUT /api/admin/groups/folders", s.deviceFolders)
@@ -822,6 +830,7 @@ func (s *Server) Maintenance(ctx context.Context) {
 			s.queueTelegramDeviceStatus()
 			s.pruneDeviceSessions()
 			if _, err := s.db.ExecContext(ctx, `DELETE FROM rule_probe_samples WHERE sampled < unixepoch()-604800;
+				DELETE FROM overlay_retired_ingress WHERE retired < unixepoch()-604830;
 				DELETE FROM rule_probe_slots WHERE at<=unixepoch()-604800 AND at+interval<=unixepoch()-604800`); err != nil && ctx.Err() == nil {
 				slog.Error("expire rule probe history", "error", err)
 			}

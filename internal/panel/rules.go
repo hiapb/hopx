@@ -1,11 +1,13 @@
 package panel
 
 import (
+	"context"
 	"crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"slices"
@@ -117,8 +119,19 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request, u User) {
 		s.mu.RUnlock()
 	}
 	allowed := []groupOption{}
+	overlays, err := s.overlayGroupInfo()
+	if err != nil {
+		dbFailure(w, err)
+		return
+	}
 	for _, g := range groups {
 		if canUse(u, g) {
+			if line, found := overlays[g.ID]; found {
+				g.OverlayEnabled = &line.enabled
+				if g.ConnectHost == "" {
+					g.ConnectHost = strings.Join(line.hosts, "\n")
+				}
+			}
 			visible := g.Routing.StatusVisibility != "none" && (u.Admin || g.Owner == u.ID || (showStatus && !g.HideStatus && g.Routing.StatusVisibility != "admin"))
 			if !u.Admin {
 				g.Chain = nil
@@ -128,13 +141,13 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request, u User) {
 					g.Ingress = &wire.IngressFilter{SiteOutboundOnly: g.Ingress.SiteOutboundOnly,
 						BlockPersonal: g.Ingress.BlockPersonal, DisableUDP: g.Ingress.BlocksUDP()}
 				}
-				if g.Kind != "entry" && g.Kind != "both" {
+				if g.Kind != "entry" && g.Kind != "both" && g.Kind != "overlay" {
 					g.ConnectHost = ""
 				}
 				g.Routing = wire.RelayRouting{IngressMode: g.Routing.IngressMode}
 			}
 			option := groupOption{DeviceGroup: g}
-			if includeOnline && g.Kind != "chain" && visible {
+			if includeOnline && g.Kind != "chain" && g.Kind != "overlay" && visible {
 				count := online[g.ID]
 				option.Online = &count
 			}
@@ -168,7 +181,7 @@ func (s *Server) saveGroup(w http.ResponseWriter, r *http.Request, u User) {
 			fail(w, 404, "设备组不存在")
 			return
 		}
-		if (existing.Kind == "chain") != (g.Kind == "chain") {
+		if existing.Kind == "overlay" || (existing.Kind == "chain") != (g.Kind == "chain") {
 			fail(w, 400, "链式出口与实体设备组不能互相转换")
 			return
 		}
@@ -393,7 +406,7 @@ func (s *Server) deleteGroup(w http.ResponseWriter, r *http.Request, u User) {
 	defer tx.Rollback()
 	id := pathID(r)
 	existing, e := scanGroup(tx.QueryRow(groupSelect+" WHERE id=?", id))
-	if e != nil || (!u.Admin && existing.Owner != u.ID) {
+	if e != nil || existing.Kind == "overlay" || (!u.Admin && existing.Owner != u.ID) {
 		fail(w, 404, "设备组不存在")
 		return
 	}
@@ -836,11 +849,17 @@ func validRule(tx *sql.Tx, u User, rule *wire.Rule) error {
 	if errors.Is(e, sql.ErrNoRows) {
 		return errors.New("入口设备组不存在")
 	}
-	if e != nil || !canUse(u, g) || (g.Kind != "entry" && g.Kind != "both") {
+	if e != nil || !canUse(u, g) || (g.Kind != "entry" && g.Kind != "both" && g.Kind != "overlay") {
 		return errors.New("入口设备组不可用")
 	}
 	if !g.AllowsIngressPath(*rule) {
 		return errors.New("出口选择不符合入口设备组的直出或中转设置")
+	}
+	if g.Kind == "overlay" && rule.Enabled {
+		var enabled bool
+		if err := tx.QueryRow("SELECT enabled FROM overlay_lines WHERE group_id=?", g.ID).Scan(&enabled); err != nil || !enabled {
+			return errors.New("组网线路已暂停")
+		}
 	}
 	if !g.AllowsIngress(*rule) {
 		return errors.New("规则不符合入口设备组的 TLS 入站策略")
@@ -938,7 +957,7 @@ func (s *Server) storeRule(tx *sql.Tx, u User, rule *wire.Rule) error {
 		return e
 	}
 	var occupied bool
-	if e = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM rules WHERE entry=? AND port=? AND id<>?)", rule.Entry, rule.Port, rule.ID).Scan(&occupied); e != nil {
+	if occupied, e = overlayPortConflict(tx, rule.Entry, rule.ID, rule.Port); e != nil {
 		return e
 	}
 	if occupied {
@@ -1000,26 +1019,45 @@ func (s *Server) checkGroupCapacity(tx *sql.Tx, group int64) error {
 	if group == 0 {
 		return nil
 	}
-	var tcp, udp int
-	err := tx.QueryRow(`WITH per_rule AS (
-		SELECT CASE WHEN json_extract(r.json,'$.protocol')='haproxy-both' THEN 'both'
+	rows, err := tx.Query(`WITH nodes AS (
+		SELECT id,group_id FROM devices WHERE group_id=?1 AND token NOT LIKE 'revoked:%'
+		UNION SELECT d.id,d.group_id FROM overlay_members m JOIN devices d ON d.id=m.device
+			WHERE m.line=?1 AND m.role='entry' AND d.token NOT LIKE 'revoked:%'
+	), scopes AS (
+		SELECT 0 AS node, ?1 AS entry UNION SELECT id,group_id FROM nodes
+		UNION SELECT m.device,m.line FROM overlay_members m JOIN nodes n ON n.id=m.device WHERE m.role='entry'
+	), per_rule AS (
+		SELECT r.entry, CASE WHEN json_extract(r.json,'$.protocol')='haproxy-both' THEN 'both'
 			WHEN json_extract(r.json,'$.protocol')='inherit' THEN
 			CASE WHEN json_extract(r.json,'$.proxyIn')=1 OR (json_extract(r.json,'$.proxyOut')=1 AND coalesce(json_extract(r.json,'$.proxyOutVersion'),0)<>2)
 				OR coalesce(json_extract(r.json,'$.tlsCert'),'')<>'' OR json_extract(r.json,'$.tlsShared')=1 THEN 'tcp' ELSE g.default_network END
 			ELSE json_extract(r.json,'$.protocol') END AS network,
 			coalesce(json_extract(g.ingress,'$.disableUDP'),0)=1 OR coalesce(json_array_length(g.ingress,'$.allowedHosts'),0)>0 AS no_udp
-		FROM rules r JOIN groups g ON g.id=r.entry
-		WHERE r.entry=? AND json_extract(r.json,'$.enabled')=1 AND `+ruleRouteReadySQL+` AND coalesce(json_extract(r.json,'$.tlsSharedPort'),0)=0
-		) SELECT coalesce(sum(network<>'udp'),0),coalesce(sum(NOT no_udp AND network IN ('udp','both')),0)
-		FROM per_rule`, group).Scan(&tcp, &udp)
+		FROM rules r JOIN groups g ON g.id=r.entry LEFT JOIN overlay_lines l ON l.group_id=r.entry
+		WHERE r.entry IN (SELECT entry FROM scopes) AND coalesce(l.enabled,1)=1 AND json_extract(r.json,'$.enabled')=1
+			AND `+ruleRouteReadySQL+` AND coalesce(json_extract(r.json,'$.tlsSharedPort'),0)=0
+	), totals AS (
+		SELECT entry,sum(network<>'udp') tcp,sum(NOT no_udp AND network IN ('udp','both')) udp FROM per_rule GROUP BY entry
+	) SELECT scopes.node,coalesce(sum(totals.tcp),0),coalesce(sum(totals.udp),0)
+		FROM scopes LEFT JOIN totals USING(entry) GROUP BY scopes.node ORDER BY scopes.node DESC`, group)
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	hasCapacity := false
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, device := range s.devices {
-		if device.GroupID != group || device.Metrics.ListenerLimit <= 0 {
+	for rows.Next() {
+		var node int64
+		var tcp, udp int
+		if err := rows.Scan(&node, &tcp, &udp); err != nil {
+			return err
+		}
+		device := s.devices[node]
+		if device.Metrics.ListenerLimit <= 0 {
+			if (node != 0 || !hasCapacity) && tcp+udp > 1024 {
+				return fmt.Errorf("入口尚无容量上报，发布需要 %d 个监听，默认上限为 1024", tcp+udp)
+			}
 			continue
 		}
 		hasCapacity = true
@@ -1033,10 +1071,7 @@ func (s *Server) checkGroupCapacity(tx *sql.Tx, group int64) error {
 			return fmt.Errorf("%s 的监听容量为 %d，发布会需要 %d 个监听", device.Name, device.Metrics.ListenerLimit, need)
 		}
 	}
-	if !hasCapacity && tcp+udp > 1024 {
-		return fmt.Errorf("入口组尚无容量上报，发布需要 %d 个监听，默认上限为 1024", tcp+udp)
-	}
-	return nil
+	return rows.Err()
 }
 
 func (s *Server) saveRule(w http.ResponseWriter, r *http.Request, u User) {
@@ -1045,15 +1080,31 @@ func (s *Server) saveRule(w http.ResponseWriter, r *http.Request, u User) {
 		return
 	}
 	rule.ID = pathID(r)
+	id := rule.ID
 	var checked wire.PortCheck
-	if rule.ID == 0 && rule.Enabled && rule.TLSSharedPort == 0 && s.hasPortCheckNode(rule.Entry) {
-		var group wire.DeviceGroup
-		status, err := s.previewRule(r, u, &rule, &group)
-		if err == nil {
-			checked = forwardingPortCheck(rule, group)
-			status, err = s.checkNewRulePort(r.Context(), checked, group, u)
-		}
-		if err != nil {
+	if rule.Enabled && rule.TLSSharedPort == 0 &&
+		((id == 0 && s.hasPortCheckNode(rule.Entry)) || (id != 0 && s.overlayRulePortChanged(rule))) {
+		ctx := r.Context()
+		started := time.Now()
+		minimum := 0
+		for attempt := 0; ; attempt++ {
+			candidate := rule
+			var group wire.DeviceGroup
+			status, err := s.previewRule(r.WithContext(ctx), u, &candidate, &group, minimum)
+			if err == nil {
+				checked = forwardingPortCheck(candidate, group)
+				status, err = s.checkRulePort(ctx, id, checked, group, u)
+			}
+			if err == nil {
+				rule = candidate
+				rule.ID = id
+				break
+			}
+			var occupied occupiedNodePort
+			if rule.Port == 0 && group.Kind == "overlay" && attempt < 7 && time.Since(started) < automaticPortCheckTimeout && errors.As(err, &occupied) {
+				minimum = occupied.port + 1
+				continue
+			}
 			if status == http.StatusInternalServerError {
 				dbFailure(w, err)
 			} else {
@@ -1061,7 +1112,6 @@ func (s *Server) saveRule(w http.ResponseWriter, r *http.Request, u User) {
 			}
 			return
 		}
-		rule.ID = 0
 	}
 	tx, e := s.db.BeginTx(r.Context(), nil)
 	if e != nil {
@@ -1110,16 +1160,18 @@ func (s *Server) deleteRule(w http.ResponseWriter, r *http.Request, u User) {
 	w.WriteHeader(204)
 }
 
+type ruleBatch struct {
+	Action     string
+	IDs        []int64
+	Rules      []wire.Rule
+	Label      string
+	Entry      int64
+	Path       []int64
+	UpdatePath bool
+}
+
 func (s *Server) batchRules(w http.ResponseWriter, r *http.Request, u User) {
-	var input struct {
-		Action     string
-		IDs        []int64
-		Rules      []wire.Rule
-		Label      string
-		Entry      int64
-		Path       []int64
-		UpdatePath bool
-	}
+	var input ruleBatch
 	if !decode(w, r, &input) {
 		return
 	}
@@ -1161,13 +1213,6 @@ func (s *Server) batchRules(w http.ResponseWriter, r *http.Request, u User) {
 			return
 		}
 	}
-	tx, e := s.db.BeginTx(r.Context(), nil)
-	if e != nil {
-		dbFailure(w, e)
-		return
-	}
-	defer tx.Rollback()
-	affected := make(map[int64]bool)
 	if input.Action == "import" {
 		slices.SortStableFunc(input.Rules, func(a, b wire.Rule) int {
 			if a.TLSShared == b.TLSShared {
@@ -1178,86 +1223,174 @@ func (s *Server) batchRules(w http.ResponseWriter, r *http.Request, u User) {
 			}
 			return 1
 		})
-		for i := range input.Rules {
-			input.Rules[i].ID = 0
-			if e = s.storeRule(tx, u, &input.Rules[i]); e != nil {
-				fail(w, 400, "第 "+strconv.Itoa(i+1)+" 条规则："+e.Error())
-				return
+	}
+	var verified map[int64][]wire.RulePortCheck
+	for {
+		batch := input
+		batch.Rules = slices.Clone(input.Rules)
+		next, status, err := s.applyRuleBatch(r.Context(), u, &batch, verified)
+		if err == nil && len(next) == 0 {
+			respond(w, 200, map[string]any{"rules": batch.Rules, "count": len(input.IDs) + len(input.Rules)})
+			return
+		}
+		if err == nil {
+			status, err = s.checkOverlayPortPlan(r.Context(), u, next)
+		}
+		if err != nil {
+			if status == http.StatusInternalServerError {
+				dbFailure(w, err)
+			} else {
+				fail(w, status, err.Error())
 			}
-			if input.Rules[i].Enabled {
-				affected[input.Rules[i].Entry] = true
+			return
+		}
+		verified = next
+	}
+}
+
+func (s *Server) applyRuleBatch(ctx context.Context, u User, input *ruleBatch, verified map[int64][]wire.RulePortCheck) (map[int64][]wire.RulePortCheck, int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, 500, err
+	}
+	defer tx.Rollback()
+	affected := make(map[int64]bool)
+	checks := make(map[int64][]wire.RulePortCheck)
+	groups := make(map[int64]wire.DeviceGroup)
+	loadGroup := func(id int64) (wire.DeviceGroup, error) {
+		if group, exists := groups[id]; exists {
+			return group, nil
+		}
+		group, err := lookupGroup(tx)(id)
+		if err == nil {
+			groups[id] = group
+		}
+		return group, err
+	}
+	preparePort := func(rule wire.Rule, priorID int64) error {
+		if !rule.Enabled || rule.TLSSharedPort > 0 {
+			return nil
+		}
+		group, err := loadGroup(rule.Entry)
+		if err == nil && group.Kind == "overlay" {
+			checks[group.ID] = append(checks[group.ID], wire.RulePortCheck{RuleID: priorID, PortCheck: forwardingPortCheck(rule, group)})
+		}
+		return err
+	}
+	if input.Action == "import" {
+		for i := range input.Rules {
+			rule := &input.Rules[i]
+			rule.ID = 0
+			if err := s.storeRule(tx, u, rule); err != nil {
+				return nil, 400, fmt.Errorf("第 %d 条规则：%w", i+1, err)
+			}
+			if rule.Enabled {
+				affected[rule.Entry] = true
+				if err := preparePort(*rule, 0); err != nil {
+					return nil, 500, err
+				}
 			}
 		}
 	} else {
 		for _, id := range input.IDs {
-			var owner, group int64
+			var owner, entry int64
 			var routeReady bool
-			e = tx.QueryRow("SELECT owner,entry,"+ruleRouteReadySQL+" FROM rules r WHERE id=?", id).Scan(&owner, &group, &routeReady)
-			if errors.Is(e, sql.ErrNoRows) || (e == nil && owner != u.ID && !u.Admin) {
-				fail(w, 404, "规则不存在")
-				return
+			err = tx.QueryRow("SELECT owner,entry,"+ruleRouteReadySQL+" FROM rules r WHERE id=?", id).Scan(&owner, &entry, &routeReady)
+			if errors.Is(err, sql.ErrNoRows) || (err == nil && owner != u.ID && !u.Admin) {
+				return nil, 404, errors.New("规则不存在")
 			}
-			if e != nil {
-				dbFailure(w, e)
-				return
+			if err != nil {
+				return nil, 500, err
 			}
 			switch input.Action {
 			case "reroute":
-				var rule wire.Rule
-				rule, e = s.rerouteRule(tx, u, id, input.Entry, input.Path, input.UpdatePath)
-				if e != nil {
-					fail(w, 400, "规则 #"+strconv.FormatInt(id, 10)+"："+e.Error())
-					return
+				rule, err := s.rerouteRule(tx, u, id, input.Entry, input.Path, input.UpdatePath)
+				if err != nil {
+					return nil, 400, fmt.Errorf("规则 #%d：%w", id, err)
 				}
 				if rule.Enabled {
 					affected[rule.Entry] = true
+					if rule.Entry != entry {
+						if err := preparePort(rule, id); err != nil {
+							return nil, 500, err
+						}
+					}
 				}
 			case "enable", "disable":
 				value := "false"
 				if input.Action == "enable" {
 					if !routeReady {
-						fail(w, 400, ruleRouteRepairMessage)
-						return
+						return nil, 400, errors.New(ruleRouteRepairMessage)
+					}
+					group, err := loadGroup(entry)
+					if err != nil {
+						return nil, 500, err
+					}
+					if group.Kind == "overlay" {
+						var ready bool
+						var raw []byte
+						err = tx.QueryRow(`SELECT l.enabled,r.json FROM rules r JOIN overlay_lines l ON l.group_id=r.entry WHERE r.id=?`, id).Scan(&ready, &raw)
+						if err != nil {
+							return nil, 500, err
+						}
+						if !ready {
+							return nil, 409, errors.New("组网线路已暂停")
+						}
+						var rule wire.Rule
+						if err := json.Unmarshal(raw, &rule); err != nil {
+							return nil, 500, err
+						}
+						if !rule.Enabled {
+							rule.Enabled = true
+							if err := preparePort(rule, id); err != nil {
+								return nil, 500, err
+							}
+						}
 					}
 					value = "true"
-					affected[group] = true
+					affected[entry] = true
 				}
-				_, e = tx.Exec("UPDATE rules SET json=json_set(json,'$.enabled',json(?)) WHERE id=?", value, id)
+				_, err = tx.Exec("UPDATE rules SET json=json_set(json,'$.enabled',json(?)) WHERE id=?", value, id)
 			case "label":
-				_, e = tx.Exec("UPDATE rules SET json=json_set(json,'$.label',?) WHERE id=?", input.Label, id)
+				_, err = tx.Exec("UPDATE rules SET json=json_set(json,'$.label',?) WHERE id=?", input.Label, id)
 			case "clear":
-				_, e = tx.Exec("DELETE FROM traffic WHERE rule_id=?", id)
+				_, err = tx.Exec("DELETE FROM traffic WHERE rule_id=?", id)
 			case "delete":
-				_, e = tx.Exec("DELETE FROM rules WHERE id=?", id)
+				_, err = tx.Exec("DELETE FROM rules WHERE id=?", id)
 			}
-			if e != nil {
-				dbFailure(w, e)
-				return
+			if err != nil {
+				return nil, 500, err
 			}
 		}
 	}
 	for group := range affected {
-		if e = s.checkGroupCapacity(tx, group); e != nil {
-			fail(w, 409, e.Error())
-			return
+		if err := s.checkGroupCapacity(tx, group); err != nil {
+			return nil, 409, err
 		}
 	}
-	if e = tx.Commit(); e != nil {
-		dbFailure(w, e)
-		return
+	if verified == nil && len(checks) > 0 {
+		return checks, 0, nil
 	}
-	respond(w, 200, map[string]any{"rules": input.Rules, "count": len(input.IDs) + len(input.Rules)})
+	if verified != nil && !maps.EqualFunc(verified, checks, slices.Equal[[]wire.RulePortCheck]) {
+		return nil, 409, errors.New("监听端口已变更，请重新提交以检查端口")
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 500, err
+	}
+	return nil, 0, nil
+}
+
+type rulePortUpdate struct {
+	Entry   int64
+	Owner   int64
+	Changes []struct {
+		Port   int
+		Config json.RawMessage
+	}
 }
 
 func (s *Server) updateRulesByPort(w http.ResponseWriter, r *http.Request, u User) {
-	var input struct {
-		Entry   int64
-		Owner   int64
-		Changes []struct {
-			Port   int
-			Config json.RawMessage
-		}
-	}
+	var input rulePortUpdate
 	if !decode(w, r, &input) {
 		return
 	}
@@ -1268,54 +1401,87 @@ func (s *Server) updateRulesByPort(w http.ResponseWriter, r *http.Request, u Use
 	if !u.Admin || input.Owner < 1 {
 		input.Owner = u.ID
 	}
-	tx, err := s.db.BeginTx(r.Context(), nil)
+	var verified []wire.RulePortCheck
+	for {
+		checks, status, err := s.applyPortUpdates(r.Context(), u, input, verified)
+		if err == nil && len(checks) == 0 {
+			respond(w, 200, map[string]int{"count": len(input.Changes)})
+			return
+		}
+		if err == nil {
+			status, err = s.checkOverlayPortPlan(r.Context(), u, map[int64][]wire.RulePortCheck{input.Entry: checks})
+		}
+		if err != nil {
+			if status == http.StatusInternalServerError {
+				dbFailure(w, err)
+			} else {
+				fail(w, status, err.Error())
+			}
+			return
+		}
+		verified = checks
+	}
+}
+
+func (s *Server) applyPortUpdates(ctx context.Context, u User, input rulePortUpdate, verified []wire.RulePortCheck) ([]wire.RulePortCheck, int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		dbFailure(w, err)
-		return
+		return nil, 500, err
 	}
 	defer tx.Rollback()
+	group, groupErr := lookupGroup(tx)(input.Entry)
+	if groupErr != nil && !errors.Is(groupErr, sql.ErrNoRows) {
+		return nil, 500, groupErr
+	}
+	var checks []wire.RulePortCheck
 	seen := make(map[int]bool, len(input.Changes))
 	for i, change := range input.Changes {
-		prefix := fmt.Sprintf("第 %d 条规则：", i+1)
 		if change.Port < 1 || change.Port > 65535 || seen[change.Port] {
-			fail(w, 400, prefix+"监听端口缺失或重复，或未指定修改内容")
-			return
+			return nil, 400, fmt.Errorf("第 %d 条规则：监听端口缺失或重复", i+1)
 		}
 		seen[change.Port] = true
 		var raw []byte
 		var id int64
 		err := tx.QueryRow("SELECT id,json FROM rules WHERE entry=? AND port=? AND owner=?", input.Entry, change.Port, input.Owner).Scan(&id, &raw)
 		if errors.Is(err, sql.ErrNoRows) {
-			fail(w, 404, prefix+"未找到对应端口的规则")
-			return
+			return nil, 404, fmt.Errorf("第 %d 条规则：未找到对应端口的规则", i+1)
 		}
 		var rule wire.Rule
 		if err == nil {
 			err = json.Unmarshal(raw, &rule)
 		}
 		if err != nil {
-			dbFailure(w, err)
-			return
+			return nil, 500, err
 		}
 		rule.ID = id
-		if err = applyRulePortChanges(&rule, change.Config); err != nil {
-			fail(w, 400, prefix+err.Error())
-			return
+		oldBinding := forwardingPortCheck(rule, group)
+		oldShared := rule.TLSSharedPort > 0
+		if err = applyRulePortChanges(&rule, change.Config); err == nil {
+			err = s.storeRule(tx, u, &rule)
 		}
-		if err = s.storeRule(tx, u, &rule); err != nil {
-			fail(w, 400, prefix+err.Error())
-			return
+		if err != nil {
+			return nil, 400, fmt.Errorf("第 %d 条规则：%w", i+1, err)
+		}
+		if group.Kind == "overlay" && rule.Enabled && rule.TLSSharedPort == 0 {
+			binding := forwardingPortCheck(rule, group)
+			if oldShared || oldBinding != binding {
+				checks = append(checks, wire.RulePortCheck{RuleID: id, PortCheck: binding})
+			}
 		}
 	}
 	if err = s.checkGroupCapacity(tx, input.Entry); err != nil {
-		fail(w, 409, err.Error())
-		return
+		return nil, 409, err
+	}
+	if verified == nil && len(checks) > 0 {
+		return checks, 0, nil
+	}
+	if verified != nil && !slices.Equal(verified, checks) {
+		return nil, 409, errors.New("监听端口已变更，请重新提交以检查端口")
 	}
 	if err = tx.Commit(); err != nil {
-		dbFailure(w, err)
-		return
+		return nil, 500, err
 	}
-	respond(w, 200, map[string]int{"count": len(input.Changes)})
+	return nil, 0, nil
 }
 
 func applyRulePortChanges(rule *wire.Rule, raw json.RawMessage) error {

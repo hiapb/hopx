@@ -119,6 +119,13 @@ func (s *Session) DialMetered(ctx context.Context, network, addr, ticket string)
 	return conn, metered, err
 }
 
+func (s *Session) FirstAddress() string {
+	if len(s.groups) == 0 {
+		return ""
+	}
+	return s.groups[0].address
+}
+
 func (s *Session) ProbeTCP(ctx context.Context, addr string) (wire.RouteTrace, error) {
 	trace := wire.RouteTrace{Hops: len(s.groups)}
 	conn, err := s.dial(ctx, "tcp", addr, &trace, "", nil)
@@ -129,6 +136,10 @@ func (s *Session) ProbeTCP(ctx context.Context, addr string) (wire.RouteTrace, e
 }
 
 func (s *Session) Probe(ctx context.Context, network, addr string, udpEcho bool) wire.RouteTrace {
+	return s.ProbeAuthorized(ctx, network, addr, udpEcho, "")
+}
+
+func (s *Session) ProbeAuthorized(ctx context.Context, network, addr string, udpEcho bool, ticket string) wire.RouteTrace {
 	trace := wire.RouteTrace{Hops: len(s.groups), Steps: make([]wire.ProbeStep, len(s.groups)+1), Target: addr}
 	for i, hop := range s.groups {
 		transport := hop.hop.Transport
@@ -145,7 +156,8 @@ func (s *Session) Probe(ctx context.Context, network, addr string, udpEcho bool)
 	target := &trace.Steps[len(s.groups)]
 	target.Status = "skipped"
 	start := time.Now()
-	conn, err := s.dial(ctx, network, addr, &trace, "", nil)
+	var metered bool
+	conn, err := s.dial(ctx, network, addr, &trace, ticket, &metered)
 	if err != nil {
 		if len(s.groups) == 0 {
 			recordProbeStep(target, start, "target_connect", err)
@@ -364,9 +376,13 @@ type connectionHandler interface {
 }
 
 func newHandler(token string, meter MeterTarget) (connectionHandler, error) {
+	return newAuthorizedHandler(token, meter, nil)
+}
+
+func newAuthorizedHandler(token string, meter MeterTarget, authorize AuthorizeTarget) (connectionHandler, error) {
 	var router chain.Router = xchain.NewRouter(chain.TimeoutRouterOption(5*time.Second), chain.LoggerRouterOption(log))
-	if meter != nil {
-		router = meterRouter{Router: router, target: meter}
+	if meter != nil || authorize != nil {
+		router = meterRouter{Router: router, target: meter, authorize: authorize}
 	}
 	h := relayHandler.NewHandler(handler.LoggerOption(log), handler.AutherOption(authentication(token)), handler.RouterOption(router))
 	if err := h.Init(metadata.NewMetadata(map[string]any{"noDelay": true, "readTimeout": "8s"})); err != nil {
@@ -411,15 +427,23 @@ func Listen(ctx context.Context, addr, cert, key, token, transport string, maxCo
 }
 
 func ListenWithSlots(ctx context.Context, addr, cert, key, token, transport string, slots chan struct{}, meters ...MeterTarget) (net.Listener, error) {
-	certPair, err := tls.X509KeyPair([]byte(cert), []byte(key))
-	if err != nil {
-		return nil, err
-	}
 	var meter MeterTarget
 	if len(meters) > 0 {
 		meter = meters[0]
 	}
-	h, err := newHandler(token, meter)
+	return listenWithAuthorization(ctx, addr, cert, key, token, transport, slots, meter, nil)
+}
+
+func ListenOverlay(ctx context.Context, addr, cert, key, token string, slots chan struct{}, meter MeterTarget, authorize AuthorizeTarget) (net.Listener, error) {
+	return listenWithAuthorization(ctx, addr, cert, key, token, "tls-mux", slots, meter, authorize)
+}
+
+func listenWithAuthorization(ctx context.Context, addr, cert, key, token, transport string, slots chan struct{}, meter MeterTarget, authorize AuthorizeTarget) (net.Listener, error) {
+	certPair, err := tls.X509KeyPair([]byte(cert), []byte(key))
+	if err != nil {
+		return nil, err
+	}
+	h, err := newAuthorizedHandler(token, meter, authorize)
 	if err != nil {
 		return nil, err
 	}

@@ -10,14 +10,17 @@ import (
 type quotaKey struct{ owner, epoch int64 }
 
 type quotaBook struct {
-	wake    chan struct{}
-	mu      sync.Mutex
-	rules   map[quotaKey]bool
-	exits   map[quotaKey]map[string]int
-	active  map[quotaKey]*localGrant
-	retired []wire.QuotaClaim
-	changes map[quotaKey]chan struct{}
+	wake      chan struct{}
+	mu        sync.Mutex
+	rules     map[quotaKey]bool
+	exits     map[quotaKey]map[string]int
+	idleExits map[quotaKey]time.Time
+	active    map[quotaKey]*localGrant
+	retired   []wire.QuotaClaim
+	changes   map[quotaKey]chan struct{}
 }
+
+const overlayExitQuotaIdle = 8 * time.Second
 
 type localGrant struct {
 	wire.QuotaGrant
@@ -34,7 +37,7 @@ func (q *quotaBook) updateRules(rules []wire.Forward) {
 	previous := q.rules
 	q.rules = make(map[quotaKey]bool)
 	for _, rule := range rules {
-		if rule.Enabled && rule.QuotaManaged {
+		if rule.Enabled && rule.QuotaManaged && (!rule.UsesOverlay() || rule.EntryRatio > 0) {
 			key := quotaKey{rule.Owner, rule.QuotaEpoch}
 			if !previous[key] && q.active[key] == nil {
 				q.requestSync()
@@ -53,6 +56,7 @@ func (q *quotaBook) attachExit(rule wire.Forward, ticket string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	key := quotaKey{rule.Owner, rule.QuotaEpoch}
+	delete(q.idleExits, key)
 	if q.exits == nil {
 		q.exits = make(map[quotaKey]map[string]int)
 	}
@@ -63,7 +67,7 @@ func (q *quotaBook) attachExit(rule wire.Forward, ticket string) {
 	q.exits[key][ticket]++
 }
 
-func (q *quotaBook) detachExit(rule wire.Forward, ticket string) {
+func (q *quotaBook) detachExit(rule wire.Forward, ticket string, overlay bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	key := quotaKey{rule.Owner, rule.QuotaEpoch}
@@ -75,6 +79,12 @@ func (q *quotaBook) detachExit(rule wire.Forward, ticket string) {
 	}
 	if len(tickets) == 0 {
 		delete(q.exits, key)
+		if overlay && q.active[key] != nil && !q.active[key].closing {
+			if q.idleExits == nil {
+				q.idleExits = make(map[quotaKey]time.Time)
+			}
+			q.idleExits[key] = time.Now().Add(overlayExitQuotaIdle)
+		}
 		if !q.rules[key] {
 			q.signalChange(key)
 		}
@@ -88,8 +98,12 @@ func (q *quotaBook) claims(closeAll bool) []wire.QuotaClaim {
 	clock := time.Now()
 	now := clock.Unix()
 	for key, grant := range q.active {
+		keep := clock.Before(q.idleExits[key])
+		if !keep || closeAll {
+			delete(q.idleExits, key)
+		}
 		want := q.rules[key] || len(q.exits[key]) > 0
-		grant.closing = grant.closing || grant.pending == 0 && (closeAll || !want || grant.Expires <= now)
+		grant.closing = grant.closing || grant.pending == 0 && (closeAll || !want && !keep || grant.Expires <= now)
 		var requested int64
 		if !grant.sample.IsZero() && clock.Sub(grant.sample) >= 500*time.Millisecond {
 			rate := float64(grant.spent-grant.reported) / clock.Sub(grant.sample).Seconds()
@@ -133,6 +147,7 @@ func (q *quotaBook) apply(grants []wire.QuotaGrant, closed []string) {
 		for key, g := range q.active {
 			if g.ID == id {
 				delete(q.active, key)
+				delete(q.idleExits, key)
 				q.signalChange(key)
 			}
 		}

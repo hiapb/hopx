@@ -310,6 +310,12 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		fail(w, 403, "当前账号无权使用此入口")
 		return
 	}
+	if group.Kind == "overlay" && rule.Enabled {
+		if err := s.db.QueryRowContext(r.Context(), "SELECT enabled FROM overlay_lines WHERE group_id=?", entryID).Scan(&rule.Enabled); err != nil {
+			dbFailure(w, err)
+			return
+		}
+	}
 	devices, err := s.deviceGroupSnapshot(false, entryID)
 	if err != nil {
 		dbFailure(w, err)
@@ -342,6 +348,13 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 	detailed, statusOnly := query.Get("detail") == "1", query.Get("status") == "1"
 	selected, _ := strconv.Atoi(query.Get("node"))
 	for i, device := range devices[start:end] {
+		deviceConfig := config
+		if group.Kind == "overlay" || device.Overlay != nil {
+			s.configMu.RLock()
+			deviceConfig = s.publishedDeviceConfig(device)
+			s.configMu.RUnlock()
+		}
+		_, deviceCompiled := ruleInConfig(deviceConfig, id)
 		number := start + i + 1
 		out := &results[i]
 		*out = entryDiagnostic{Number: number, Name: fmt.Sprintf("入口 %d", number), Online: device.Online && !device.Revoked}
@@ -349,13 +362,13 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 			out.Name, out.ID, out.Region = device.Name, device.ID, device.Region
 			out.CountryCode = s.nodeCountry(device.Registration)
 		}
-		out.Status = entryStatus(device, rule.Enabled, compiled, config.Revision)
+		out.Status = entryStatus(device, rule.Enabled, compiled && deviceCompiled, deviceConfig.Revision)
 		if out.Status == "failed" && u.Admin {
 			out.ApplyError = device.ApplyError
 		}
 		if out.Status == "running" && !statusOnly && (!query.Has("node") || selected == number) {
 			checks.Go(func() {
-				s.diagnoseEntry(r.Context(), device, detailed, id, interval, config.Revision, out)
+				s.diagnoseEntry(r.Context(), device, detailed, id, entryID, interval, deviceConfig.Revision, out)
 			})
 		}
 	}
@@ -388,7 +401,7 @@ func entryStatus(device wire.Device, enabled, compiled bool, revision string) st
 	}
 }
 
-func (s *Server) diagnoseEntry(ctx context.Context, device wire.Device, detailed bool, ruleID, interval int64, revision string, out *entryDiagnostic) {
+func (s *Server) diagnoseEntry(ctx context.Context, device wire.Device, detailed bool, ruleID, entryID, interval int64, revision string, out *entryDiagnostic) {
 	now := time.Now()
 	task := wire.DiagnosticTask{ID: token(), RuleID: ruleID, Revision: revision}
 	if detailed && device.AcceptLinkProbe {
@@ -401,7 +414,7 @@ func (s *Server) diagnoseEntry(ctx context.Context, device wire.Device, detailed
 		out.RecentRoutes = result.RecentRoutes
 		out.Links = boundedProbeLinks(result.Links, task.ProbeSamples)
 		if task.ProbeSamples > 0 && result.RuleStatus == "running" {
-			if err := s.saveManualRuleProbe(ctx, probeKey(ruleID, interval, now), device.GroupID, out.Links); err != nil && ctx.Err() == nil {
+			if err := s.saveManualRuleProbe(ctx, probeKey(ruleID, interval, now), entryID, out.Links); err != nil && ctx.Err() == nil {
 				slog.Warn("save manual rule probe", "rule", ruleID, "error", err)
 			}
 		}

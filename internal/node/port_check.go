@@ -11,6 +11,33 @@ import (
 	"hopx/internal/wire"
 )
 
+func (e *Engine) checkPorts(ctx context.Context, task wire.DiagnosticTask) *wire.DiagnosticResult {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	result := &wire.DiagnosticResult{ID: task.ID}
+	if len(task.PortChecks) > 2048 {
+		return result
+	}
+	for _, check := range task.PortChecks {
+		if ctx.Err() != nil {
+			return result
+		}
+		single := e.checkPort(ctx, wire.DiagnosticTask{RuleID: check.RuleID, PortCheck: &check.PortCheck})
+		for _, binding := range single.Bindings {
+			if binding.Status != "available" && binding.Status != "in_use_by_rule" {
+				binding.Port = check.Port
+				result.Bindings = append(result.Bindings, binding)
+				return result
+			}
+		}
+		if len(single.Bindings) == 0 {
+			return result
+		}
+	}
+	result.Bindings = []wire.PortBinding{{Status: "available"}}
+	return result
+}
+
 func (e *Engine) checkPort(ctx context.Context, task wire.DiagnosticTask) *wire.DiagnosticResult {
 	result := &wire.DiagnosticResult{ID: task.ID}
 	check := task.PortCheck

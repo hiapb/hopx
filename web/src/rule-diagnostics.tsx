@@ -9,7 +9,7 @@ import { NodeFlag, nodeDisplayName } from "./node-location";
 import { relayModeLabel } from "./relay-protocols";
 import TrafficRatio from "./traffic-ratio";
 
-type Step = { groupId?: number; transport?: string; status: string; phase?: string; latencyMs: number };
+type Step = { groupId?: number; transport?: string; overlayMode?: string; status: string; phase?: string; latencyMs: number };
 type Trace = { steps: Step[]; target?: string };
 type Link = { network: string; lane: string; measuresTarget: boolean; traces: Trace[] | null };
 type LegacyRoute = { status: string; latencyMs: number; trace?: { reached: number; hops: number } };
@@ -56,6 +56,7 @@ const states: Record<string, [string, string]> = {
 
 const phaseLabels: Record<string, string> = {
   handshake: "传输握手", relay_connect: "连接中继", tcp_connect: "TCPing", target_connect: "打开目标连接", udp_echo: "UDP Echo", target_policy: "目标地址受限",
+  direct_policy: "等待确认直连，探测已跳过",
 };
 
 const laneKey = (link: { network: string; lane: string }) => link.network + "-" + link.lane;
@@ -92,6 +93,7 @@ function pointLabel(point: Point) {
   return (periodLabels[point.status] ?? periodLabels.unreported) + coverage;
 }
 const transportLabel = (transport?: string) => transport === "dtls" ? "DTLS" : transport === "reverse" ? "反向 TLS" : transport ? relayModeLabel(transport) : "";
+const overlayModeLabel: Record<string, string> = { direct: "Tailscale 直连", "peer-relay": "Tailscale Peer Relay", derp: "Tailscale DERP" };
 const entryDisplayName = (node: Entry) => nodeDisplayName(node, `入口 ${node.number}`);
 
 function Status({ status }: { status: string }) {
@@ -366,7 +368,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
               return <li key={index} data-state={step.status}>
                 <span className="diagnostic-step-icon">{target ? <Crosshair size={16} /> : <GitBranch size={16} />}</span>
                 <div><strong>{target && trace.target ? trace.target : nameFor(step, index, target)}</strong>
-                  <small>{[transportLabel(step.transport), phaseLabels[step.phase ?? ""]].filter(Boolean).join(" · ") ||
+                  <small>{[(step.overlayMode && overlayModeLabel[step.overlayMode]) || transportLabel(step.transport), phaseLabels[step.phase ?? ""]].filter(Boolean).join(" · ") ||
                     (step.status === "unknown" ? "未启用 UDP Echo" : "等待上游链路")}</small></div>
                 <span className="diagnostic-step-result">
                   {step.status === "ok" ? step.latencyMs + " ms" : step.status === "failed" ? "失败" : step.status === "unknown" ? "无目标样本" : "未到达"}

@@ -29,6 +29,7 @@ import {
   LogOut,
   Menu,
   Moon,
+  Network,
   Megaphone,
   ReceiptText,
   Settings,
@@ -61,6 +62,7 @@ const Nodes = lazyPage(() => import("./nodes"));
 const Management = lazyPage(() => import("./management"));
 const Profile = lazyPage(() => import("./profile"));
 const SiteSettings = lazyPage(() => import("./settings"));
+const OverlayLines = lazyPage(() => import("./overlay-lines"));
 
 class PageBoundary extends Component<{ children: ReactNode }, { failed: boolean; checkingUpdate: boolean }> {
   state = { failed: false, checkingUpdate: false };
@@ -153,6 +155,7 @@ const administration = [
   ["plans", "套餐管理", ShoppingBag],
   ["redeem", "兑换码管理", Ticket],
   ["groups", "设备组管理", Layers3],
+  ["overlay-lines", "组网线路", Network],
   ["invites", "邀请记录", Gift],
 ] as const;
 
@@ -491,6 +494,8 @@ function Shell({
             <Profile user={user} site={site.value} refresh={session.reload} />
           ) : page === "settings" ? (
             <SiteSettings key={path} refresh={refresh} initialSection={new URLSearchParams(query).get("section")} />
+          ) : page === "overlay-lines" ? (
+            <OverlayLines />
           ) : page === "rules" ? (
             <Rules key={path} user={user} initialQuery={ruleQuery.toString()} refreshUser={session.reload}
               siteProbeInterval={site.value.ruleProbeInterval === "60" ? 60 : 300} showShop={user.admin || !disabledMenus.has("shop")} />

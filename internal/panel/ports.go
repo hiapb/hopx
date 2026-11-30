@@ -58,12 +58,22 @@ func selectRulePort(tx *sql.Tx, g wire.DeviceGroup, rule *wire.Rule) error {
 		}
 		return errors.New("端口不在入口设备组可用范围")
 	}
-	rows, err := tx.Query("SELECT port FROM rules WHERE entry=? AND id<>? ORDER BY port", g.ID, rule.ID)
+	return findRulePort(tx, g, rule, spans, 1)
+}
+
+func findRulePort(tx *sql.Tx, g wire.DeviceGroup, rule *wire.Rule, spans []portSpan, minimum int) error {
+	for len(spans) > 0 && spans[0].last < minimum {
+		spans = spans[1:]
+	}
+	if len(spans) == 0 {
+		return errors.New("入口端口池已满")
+	}
+	rows, err := tx.Query(overlappingOverlayEntries+" SELECT DISTINCT port FROM rules WHERE entry IN(SELECT id FROM entries) AND id<>?2 AND port>=?3 ORDER BY port", g.ID, rule.ID, minimum)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	i, port := 0, spans[0].first
+	i, port := 0, max(spans[0].first, minimum)
 	for rows.Next() {
 		var used int
 		if err := rows.Scan(&used); err != nil {

@@ -436,6 +436,9 @@ export default function Management({ page, user, refresh }: Props) {
   const [nodeInstance, setNodeInstance] = useState("");
   const [planPage, setPlanPage] = useState(1);
   const [udpSmartBind, setUDPSmartBind] = useState(false);
+  const [tailnet, setTailnet] = useState(false);
+  const [tailnetOnly, setTailnetOnly] = useState(false);
+  const [tailnetPort, setTailnetPort] = useState<number | null>(38473);
   const [enrollAdvanced, setEnrollAdvanced] = useState(false);
   const [groupDetail, setGroupDetail] = useState<Group>();
   const [nodes, setNodes] = useState<Node[]>([]);
@@ -480,6 +483,7 @@ export default function Management({ page, user, refresh }: Props) {
   const folderCounts = new Map(deviceFolders.value.map(folder => [folder.name, folder.count]));
   const equipmentQuery = groupQuery.trim().toLowerCase();
   const visibleGroups = isGroupEditor ? list.filter(row => {
+    if (row.kind === "overlay") return false;
     const folderMatches = folderFilter === undefined || (folderFilter !== "" && !folderCounts.has(folderFilter)) || (row.folder || "") === folderFilter;
     const ownershipMatches = !groupOwner || (groupOwner === "personal" ? row.owner > 0 : row.owner === 0);
     const textMatches = !equipmentQuery || [row.id, row.name, row.connectHost, row.note].some(value => value != null && String(value).toLowerCase().includes(equipmentQuery));
@@ -782,6 +786,9 @@ export default function Management({ page, user, refresh }: Props) {
       setNodeInstance("");
       setUDPSmartBind(false);
       setEnrollAdvanced(false);
+      setTailnet(false);
+      setTailnetOnly(false);
+      setTailnetPort(38473);
       setOfflineInstall(false);
       setCustomPanel("");
       setReverseAddress("");
@@ -1651,9 +1658,10 @@ export default function Management({ page, user, refresh }: Props) {
   const validInstance = instance === "" || /^[a-z][a-z0-9-]{0,19}$/.test(instance);
   const customPanelURL = customPanel.trim();
   const panelAddress = panelOrigin(customPanelURL || window.location.origin);
-  const canCopy = !!enroll && validInstance && !!panelAddress;
+  const canCopy = !!enroll && validInstance && !!panelAddress && (!tailnet || tailnetPort !== null);
   const instanceOption = instance ? " --instance " + quote(instance) : "";
-  const relayOptions = reverseOnly ? " --reverse-only" : enroll?.relay
+  const installPublicRelay = enroll?.relay && !(tailnet && tailnetOnly);
+  const relayOptions = reverseOnly ? " --reverse-only" : installPublicRelay
     ? `${relayAddress ? " --relay-address " + quote(relayAddress) : " --prompt-relay-address"} --relay-transport ${quote(relayTransport)}`
     : "";
   const reverseOption=reverseAddress?" --reverse-address "+quote(reverseAddress):"";
@@ -1661,7 +1669,7 @@ export default function Management({ page, user, refresh }: Props) {
   const udpOption = udpSmartBind ? " --udp-smart-bind" : "";
   const groupOption = enroll?.groupName ? " --group-name " + quote(enroll.groupName) : "";
   const commandArgs = canCopy && enroll && panelAddress
-    ? `${quote(panelAddress)} ${quote(enroll.token)}${instanceOption}${groupOption}${relayOptions}${reverseOption}${bindOption}${udpOption}`
+    ? `${quote(panelAddress)} ${quote(enroll.token)}${instanceOption}${groupOption}${relayOptions}${reverseOption}${bindOption}${udpOption}${tailnet ? " --tailscale-port " + tailnetPort : ""}`
     : "";
   const command = commandArgs && panelAddress
     ? offlineInstall
@@ -1923,7 +1931,7 @@ export default function Management({ page, user, refresh }: Props) {
               requestAnimationFrame(() => document.getElementById("enroll-panel-address")?.focus());
             }}>自定义</Button>
           </div>
-          {enroll?.relay && !reverseOnly && <div className="enroll-connection">
+          {installPublicRelay && !reverseOnly && <div className="enroll-connection">
             <label htmlFor="enroll-address">节点连接地址</label>
             <label id="enroll-transport-label">传输协议</label>
             <Input id="enroll-address" value={relayAddress} onChange={event => setRelayAddress(event.target.value.trim())}
@@ -1936,6 +1944,12 @@ export default function Management({ page, user, refresh }: Props) {
             onToggle={event => setEnrollAdvanced(event.currentTarget.open)}>
             <summary><Settings2 size={15} aria-hidden="true" />接入选项<ChevronDown size={15} aria-hidden="true" /></summary>
             <div className="enroll-options-fields">
+              {isGroupEditor && <Space wrap>
+                <Switch size="small" checked={tailnet} aria-label="启用 Tailscale 组网" onChange={setTailnet} />
+                <span>Tailscale 组网</span>
+                {tailnet && <InputNumber aria-label="Tailscale 私网端口" min={1} max={65535} precision={0} value={tailnetPort} onChange={setTailnetPort} />}
+                {tailnet && enroll.relay && !reverseOnly && <Checkbox checked={tailnetOnly} onChange={event => setTailnetOnly(event.target.checked)}>仅启用私网中继</Checkbox>}
+              </Space>}
               <div className="enroll-field">
                 <label htmlFor="enroll-panel-address">自定义面板地址</label>
                 <Input id="enroll-panel-address" type="url" value={customPanel} placeholder={window.location.origin}

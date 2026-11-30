@@ -16,6 +16,7 @@ type RelayRouting struct {
 }
 
 type DeviceGroup struct {
+	OverlayEnabled *bool          `json:"overlayEnabled,omitempty"`
 	Routing        RelayRouting   `json:"routing"`
 	ConnectHost    string         `json:"connectHost,omitempty"`
 	FallbackGroup  int64          `json:"fallbackGroup,omitempty"`
@@ -142,6 +143,9 @@ func (r Rule) UsesHAProxy() bool {
 }
 
 func (g DeviceGroup) AllowsIngressPath(r Rule) bool {
+	if g.Kind == "overlay" {
+		return !r.UsesHAProxy() && len(r.Path)+len(r.BackupPath) == 0
+	}
 	switch g.Routing.IngressMode {
 	case "direct":
 		return len(r.Path) == 0 && len(r.BackupPath) == 0
@@ -183,25 +187,27 @@ func (g DeviceGroup) RuleNetwork(r Rule) string {
 }
 
 type Forward struct {
-	PublicTargets       bool           `json:"publicTargets,omitempty"`
-	PublicBackupTargets bool           `json:"publicBackupTargets,omitempty"`
-	ExitMeter           string         `json:"exitMeter,omitempty"`
-	BackupExitMeter     string         `json:"backupExitMeter,omitempty"`
-	EntryRatio          int64          `json:"entryRatio,omitempty"`
-	HAProxy             bool           `json:"haProxy,omitempty"`
-	HAProxyRatio        int64          `json:"haProxyRatio,omitempty"`
-	MaxFailures         int            `json:"maxFailures,omitempty"`
-	RecoverySeconds     int            `json:"recoverySeconds,omitempty"`
-	Ingress             *IngressFilter `json:"ingress,omitempty"`
-	RoutesRef           int            `json:"routesRef,omitempty"`
-	BackupRef           int            `json:"backupRef,omitempty"`
-	BackupRatio         *int64         `json:"backupRatio,omitempty"`
-	QuotaManaged        bool           `json:"quotaManaged,omitempty"`
-	QuotaEpoch          int64          `json:"quotaEpoch,omitempty"`
-	Expires             int64          `json:"expires,omitempty"`
-	UserRate            int            `json:"userRate,omitempty"`
-	UserIPs             int            `json:"userIPs,omitempty"`
-	UserConnections     int            `json:"userConnections,omitempty"`
+	OverlayLine         bool                    `json:"overlayLine,omitempty"`
+	Overlay             map[string]OverlayRoute `json:"overlay,omitempty"`
+	PublicTargets       bool                    `json:"publicTargets,omitempty"`
+	PublicBackupTargets bool                    `json:"publicBackupTargets,omitempty"`
+	ExitMeter           string                  `json:"exitMeter,omitempty"`
+	BackupExitMeter     string                  `json:"backupExitMeter,omitempty"`
+	EntryRatio          int64                   `json:"entryRatio,omitempty"`
+	HAProxy             bool                    `json:"haProxy,omitempty"`
+	HAProxyRatio        int64                   `json:"haProxyRatio,omitempty"`
+	MaxFailures         int                     `json:"maxFailures,omitempty"`
+	RecoverySeconds     int                     `json:"recoverySeconds,omitempty"`
+	Ingress             *IngressFilter          `json:"ingress,omitempty"`
+	RoutesRef           int                     `json:"routesRef,omitempty"`
+	BackupRef           int                     `json:"backupRef,omitempty"`
+	BackupRatio         *int64                  `json:"backupRatio,omitempty"`
+	QuotaManaged        bool                    `json:"quotaManaged,omitempty"`
+	QuotaEpoch          int64                   `json:"quotaEpoch,omitempty"`
+	Expires             int64                   `json:"expires,omitempty"`
+	UserRate            int                     `json:"userRate,omitempty"`
+	UserIPs             int                     `json:"userIPs,omitempty"`
+	UserConnections     int                     `json:"userConnections,omitempty"`
 	Rule
 	Ratio  int64   `json:"ratio"`
 	Routes [][]Hop `json:"routes,omitempty"`
@@ -290,6 +296,9 @@ type ResourceBytes struct {
 }
 
 type Heartbeat struct {
+	OverlayRevision             string            `json:"overlayRevision,omitempty"`
+	HostKey                     string            `json:"hostKey,omitempty"`
+	Overlay                     *OverlayStatus    `json:"overlay,omitempty"`
 	Addresses                   *NodeAddresses    `json:"addresses,omitempty"`
 	AcceptPublicTargets         bool              `json:"acceptPublicTargets,omitempty"`
 	AcceptScopedReverse         bool              `json:"acceptScopedReverse,omitempty"`
@@ -366,6 +375,8 @@ type Release struct {
 }
 
 type Sync struct {
+	OverlayRevision string            `json:"overlayRevision,omitempty"`
+	OverlayAccess   []OverlayAccess   `json:"overlayAccess,omitempty"`
 	LiveBandwidth   bool              `json:"liveBandwidth,omitempty"`
 	MeterKey        []byte            `json:"meterKey,omitempty"`
 	MeterGroup      int64             `json:"meterGroup,omitempty"`
@@ -382,26 +393,28 @@ type Sync struct {
 }
 
 type Device struct {
-	CountryCode          string `json:"countryCode,omitempty"`
-	AcceptScopedReverse  bool   `json:"-"`
-	AcceptExitMeter      bool   `json:"-"`
-	AcceptPortCheck      bool   `json:"-"`
-	AcceptHAProxy        bool   `json:"acceptHAProxy,omitempty"`
-	AcceptHAProxyHandoff bool   `json:"-"`
-	AcceptPing           bool   `json:"acceptPing,omitempty"`
-	ActiveRelayMode      string `json:"-"`
-	RelayModeError       string `json:"relayModeError,omitempty"`
-	NativeUDPKey         string `json:"-"`
-	NativeUDP            bool   `json:"nativeUDP,omitempty"`
-	NativeUDPError       string `json:"nativeUDPError,omitempty"`
-	AcceptRuleProbe      bool   `json:"-"`
-	AcceptRouteProbe     bool   `json:"-"`
-	AcceptLinkProbe      bool   `json:"-"`
-	TargetVersion        string `json:"targetVersion,omitempty"`
-	OS                   string `json:"os,omitempty"`
-	Arch                 string `json:"arch,omitempty"`
-	ID                   int64  `json:"id"`
-	GroupID              int64  `json:"groupId"`
+	HostKey              string         `json:"-"`
+	Overlay              *OverlayStatus `json:"-"`
+	CountryCode          string         `json:"countryCode,omitempty"`
+	AcceptScopedReverse  bool           `json:"-"`
+	AcceptExitMeter      bool           `json:"-"`
+	AcceptPortCheck      bool           `json:"-"`
+	AcceptHAProxy        bool           `json:"acceptHAProxy,omitempty"`
+	AcceptHAProxyHandoff bool           `json:"-"`
+	AcceptPing           bool           `json:"acceptPing,omitempty"`
+	ActiveRelayMode      string         `json:"-"`
+	RelayModeError       string         `json:"relayModeError,omitempty"`
+	NativeUDPKey         string         `json:"-"`
+	NativeUDP            bool           `json:"nativeUDP,omitempty"`
+	NativeUDPError       string         `json:"nativeUDPError,omitempty"`
+	AcceptRuleProbe      bool           `json:"-"`
+	AcceptRouteProbe     bool           `json:"-"`
+	AcceptLinkProbe      bool           `json:"-"`
+	TargetVersion        string         `json:"targetVersion,omitempty"`
+	OS                   string         `json:"os,omitempty"`
+	Arch                 string         `json:"arch,omitempty"`
+	ID                   int64          `json:"id"`
+	GroupID              int64          `json:"groupId"`
 	Registration
 	Version      string    `json:"version"`
 	Revision     string    `json:"revision"`
@@ -434,15 +447,16 @@ type QuotaGrant struct {
 }
 
 type DiagnosticTask struct {
-	PortCheck    *PortCheck `json:"portCheck,omitempty"`
-	ProbeSamples int        `json:"probeSamples,omitempty"`
-	ProbeOffset  int64      `json:"probeOffset,omitempty"`
-	PingHost     string     `json:"pingHost,omitempty"`
-	PublicOnly   bool       `json:"publicOnly,omitempty"`
-	ID           string     `json:"id"`
-	Address      string     `json:"address,omitempty"`
-	RuleID       int64      `json:"ruleId,omitempty"`
-	Revision     string     `json:"revision,omitempty"`
+	PortCheck    *PortCheck      `json:"portCheck,omitempty"`
+	PortChecks   []RulePortCheck `json:"portChecks,omitempty"`
+	ProbeSamples int             `json:"probeSamples,omitempty"`
+	ProbeOffset  int64           `json:"probeOffset,omitempty"`
+	PingHost     string          `json:"pingHost,omitempty"`
+	PublicOnly   bool            `json:"publicOnly,omitempty"`
+	ID           string          `json:"id"`
+	Address      string          `json:"address,omitempty"`
+	RuleID       int64           `json:"ruleId,omitempty"`
+	Revision     string          `json:"revision,omitempty"`
 }
 
 type DiagnosticResult struct {
@@ -472,7 +486,13 @@ type PortCheck struct {
 	HAProxy bool   `json:"haProxy,omitempty"`
 }
 
+type RulePortCheck struct {
+	RuleID int64 `json:"ruleId,omitempty"`
+	PortCheck
+}
+
 type PortBinding struct {
+	Port    int    `json:"port,omitempty"`
 	Network string `json:"network"`
 	Address string `json:"address"`
 	Status  string `json:"status"`
@@ -499,11 +519,12 @@ type LinkProbe struct {
 }
 
 type ProbeStep struct {
-	GroupID   int64  `json:"groupId,omitempty"`
-	Transport string `json:"transport,omitempty"`
-	Status    string `json:"status"`
-	Phase     string `json:"phase,omitempty"`
-	LatencyMS int64  `json:"latencyMs"`
+	OverlayMode string `json:"overlayMode,omitempty"`
+	GroupID     int64  `json:"groupId,omitempty"`
+	Transport   string `json:"transport,omitempty"`
+	Status      string `json:"status"`
+	Phase       string `json:"phase,omitempty"`
+	LatencyMS   int64  `json:"latencyMs"`
 }
 
 type ReverseEndpoint struct {

@@ -57,7 +57,7 @@ func (e *Engine) meterTarget(ctx context.Context, ticket string, target net.Conn
 	}
 	return conn, func() {
 		if conn.quota != nil {
-			conn.quota.detachExit(conn.billing, ticket)
+			conn.quota.detachExit(conn.billing, ticket, meter.Overlay)
 		}
 		e.exitMu.Lock()
 		traffic.refs--

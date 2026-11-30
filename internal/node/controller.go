@@ -41,6 +41,7 @@ type Settings struct {
 	RelayListen, RelayAddress, RelayTransport, Bind, Interface, Version, PublicKey string
 	Executable                                                                     string
 	MaxListeners, MaxConnections                                                   int
+	TailscalePort                                                                  int
 	Period                                                                         time.Duration
 }
 
@@ -217,7 +218,8 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	if e != nil {
 		return e
 	}
-	maxListeners, maxConnections := fileDescriptorBudget(settings.MaxListeners, settings.MaxConnections, state.Registration.RelayAddress != "" || state.Registration.ReverseID != "")
+	maxListeners, maxConnections := fileDescriptorBudget(settings.MaxListeners, settings.MaxConnections,
+		state.Registration.RelayAddress != "" || state.Registration.ReverseID != "" || settings.TailscalePort > 0)
 	maxConnections = memorySessionLimit(maxConnections)
 	if maxListeners < 1 || maxConnections < 1 {
 		return errors.New("file descriptor limit too low")
@@ -234,6 +236,29 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	dataContext, stopData := context.WithCancel(ctx)
 	defer stopData()
 	defer engine.Close()
+	if settings.TailscalePort < 0 || settings.TailscalePort > 65535 {
+		return errors.New("invalid Tailscale relay port")
+	}
+	var overlay *nodeOverlay
+	var overlayDiscovery sync.WaitGroup
+	if settings.TailscalePort > 0 {
+		overlay, e = openOverlay(dataContext, settings.Directory)
+		if e != nil {
+			return e
+		}
+		engine.overlay = overlay
+		defer func() {
+			stopData()
+			overlayDiscovery.Wait()
+			overlay.update(nil)
+			if overlay.localAPI != nil {
+				overlay.localAPI.CloseIdleConnections()
+			}
+			if overlay.listener != nil {
+				overlay.listener.Close()
+			}
+		}()
+	}
 	var relayBind string
 	var relayListener net.Listener
 	initialRelayMode := state.Registration.RelayTransport
@@ -307,6 +332,10 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 		}
 		config.RouteSets = nil
 		config.HopTable = nil
+		if overlay == nil && slices.ContainsFunc(config.Rules, wire.Forward.UsesOverlay) {
+			config.Rules = slices.DeleteFunc(config.Rules, wire.Forward.UsesOverlay)
+			config.Revision = ""
+		}
 		for i := range config.Rules {
 			forward := &config.Rules[i]
 			if forward.HAProxy {
@@ -387,6 +416,8 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	nativeKey := hex.EncodeToString(key.Sum(nil))
 	addresses := wire.NodeAddresses{IPv4: state.Registration.IPv4, IPv6: state.Registration.IPv6}
 	var nextAddressCheck time.Time
+	hostKey := nodeHostKey()
+	var nextOverlayCheck time.Time
 	addressReportPending := false
 	defer func() {
 		if stopBandwidth != nil {
@@ -448,6 +479,24 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 		heartbeat.AcceptHAProxy = engine.proxy.available()
 		heartbeat.AcceptHAProxyHandoff = true
 		heartbeat.AcceptHAProxyQuota = true
+		heartbeat.HostKey = hostKey
+		var overlayGeneration uint64
+		if overlay != nil {
+			if time.Now().After(nextOverlayCheck) {
+				if nextOverlayCheck.IsZero() {
+					overlay.discover(engine, settings.TailscalePort)
+				} else if overlay.discovering.CompareAndSwap(false, true) {
+					overlayDiscovery.Go(func() {
+						defer overlay.discovering.Store(false)
+						overlay.discover(engine, settings.TailscalePort)
+					})
+				}
+				nextOverlayCheck = time.Now().Add(5 * time.Second)
+			}
+			status, generation, permissionRevision := overlay.snapshot()
+			heartbeat.Overlay = &status
+			overlayGeneration, heartbeat.OverlayRevision = generation, permissionRevision
+		}
 		heartbeat.AcceptPortCheck = true
 		metrics.TCPConnections += int64(engine.proxy.connections)
 		heartbeat.Metrics = metrics
@@ -539,6 +588,9 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 				_ = os.Remove(filepath.Join(spool, report.ID+".json"))
 			}
 			engine.quota.apply(reply.QuotaGrants, reply.ClosedGrants)
+			if overlay != nil {
+				overlay.syncPermissions(overlayGeneration, reply.OverlayRevision, reply.OverlayAccess)
+			}
 			if reverseClient != nil {
 				reverseClient.Update(reply.Reverse)
 			}
@@ -800,6 +852,9 @@ func mergeDelta(previous wire.Config, delta wire.ConfigDelta) (wire.Config, erro
 }
 
 func (e *Engine) checkConnectivity(ctx context.Context, task wire.DiagnosticTask) *wire.DiagnosticResult {
+	if len(task.PortChecks) > 0 {
+		return e.checkPorts(ctx, task)
+	}
 	if task.PortCheck != nil {
 		return e.checkPort(ctx, task)
 	}
@@ -879,6 +934,31 @@ func (e *Engine) checkRuleRoutes(ctx context.Context, task wire.DiagnosticTask) 
 		result.Links = probeRuleLinks(ctx, active, task)
 		return result
 	}
+	if active.rule.UsesOverlay() {
+		task.ProbeSamples = 1
+		for _, lane := range probeRuleLinks(ctx, active, task) {
+			if lane.Network != "tcp" {
+				continue
+			}
+			route := &wire.RouteDiagnostic{Status: "unavailable"}
+			if len(lane.Traces) != 0 {
+				trace := &lane.Traces[0]
+				route.Trace, route.Status = trace, "unreachable"
+				for _, step := range trace.Steps {
+					route.LatencyMS += step.LatencyMS
+				}
+				if trace.Steps[len(trace.Steps)-1].Status == "ok" {
+					route.Status = "connected"
+				}
+			}
+			if lane.Lane == "backup" {
+				result.BackupRoute = route
+			} else {
+				result.PrimaryRoute = route
+			}
+		}
+		return result
+	}
 	if active.rule.HAProxy {
 		result.PrimaryRoute = checkRoute(ctx, []*relay.Session{{}}, active.rule.Targets, false)
 		return result
@@ -931,7 +1011,25 @@ func probeRuleLinks(ctx context.Context, active *ruleRuntime, task wire.Diagnost
 				target := targets[offset%uint64(len(targets))]
 				address := target
 				publicOnly := (lane.Lane == "primary" && active.rule.PublicTargets) || (lane.Lane == "backup" && active.rule.PublicBackupTargets)
-				if publicOnly {
+				overlay := active.rule.Overlay[path.FirstAddress()]
+				var pathMode string
+				if active.overlay != nil && overlay.Ticket != "" {
+					pathMode = active.overlay.pathMode(path.FirstAddress())
+				}
+				if overlay.DirectOnly && pathMode != "direct" {
+					hops := active.rule.Routes
+					if lane.Lane == "backup" {
+						hops = active.rule.Backup
+					}
+					hop := hops[offset%uint64(len(hops))][0]
+					lane.Traces = append(lane.Traces, wire.RouteTrace{Target: target, Hops: 1, Steps: []wire.ProbeStep{
+						{GroupID: hop.GroupID, Transport: hop.Transport, OverlayMode: pathMode, Phase: "direct_policy", Status: "unknown"},
+						{Status: "skipped"},
+					}})
+					done()
+					continue
+				}
+				if publicOnly && overlay.Ticket == "" {
 					var err error
 					address, _, err = resolvePublicTarget(perTry, target)
 					if err != nil {
@@ -943,7 +1041,10 @@ func probeRuleLinks(ctx context.Context, active *ruleRuntime, task wire.Diagnost
 						continue
 					}
 				}
-				trace := path.Probe(perTry, lane.Network, address, active.rule.UDPProbe)
+				trace := path.ProbeAuthorized(perTry, lane.Network, address, active.rule.UDPProbe, overlay.Ticket)
+				if len(trace.Steps) > 1 {
+					trace.Steps[0].OverlayMode = pathMode
+				}
 				trace.Target = target
 				lane.Traces = append(lane.Traces, trace)
 				done()

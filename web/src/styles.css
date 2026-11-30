@@ -1879,3 +1879,32 @@ button.diagnostic-entry-choice:hover { border-color: var(--accent); }
   .probe-interval-choices .ant-radio-wrapper { max-width: none; }
   .diagnostic-point-controls { margin-inline-start: -5px; }
 }
+
+.overlay-page .page-head { flex-wrap: wrap; }
+.overlay-line-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 14px; }
+.overlay-line { display: grid; grid-template-rows: auto 1fr auto; min-width: 0; border: 1px solid var(--line); border-radius: 13px; background: var(--canvas); }
+.overlay-line > header { display: flex; gap: 11px; align-items: center; padding: 14px; border-bottom: 1px solid var(--line); }
+.overlay-line > header > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.overlay-line > header h2 { margin-bottom: 2px; font-size: 16px; font-weight: 680; }
+.overlay-line > header .muted { font-size: 12px; }
+.overlay-line-icon { display: grid; place-items: center; width: 36px; height: 36px; flex: none; color: var(--accent); background: var(--active); border-radius: 9px; }
+.overlay-branches { display: grid; gap: 10px; padding: 13px 14px; margin: 0; }
+.overlay-branches > div { display: grid; grid-template-columns: 76px minmax(0, 1fr); align-items: baseline; gap: 8px; }
+.overlay-branches dt { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; }
+.overlay-branches dd { display: flex; flex-wrap: wrap; gap: 5px; margin: 0; }
+.overlay-line .ant-tag { margin: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.overlay-line footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 7px; padding: 10px 14px; border-top: 1px solid var(--line); font-size: 12px; }
+.overlay-options, .overlay-weight-list { display: flex; flex-wrap: wrap; gap: 5px 14px; align-items: center; }
+.overlay-weight-list { padding-inline: 10px; }
+.overlay-options .ant-form-item { margin-bottom: 0; }
+.overlay-paths { display: grid; gap: 8px; max-height: 320px; max-width: min(345px, 78vw); overflow: auto; }
+.overlay-path { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.overlay-path > span:first-child { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; font-size: 12px; }
+.overlay-path .ant-tag { margin-inline-end: 0; }
+@media (max-width: 600px) {
+  .overlay-page .page-head { align-items: flex-start; gap: 6px; }
+  .overlay-actions .ant-btn { padding-inline: 8px; }
+  .overlay-actions .ant-btn .ant-btn-icon + span:not(.ant-btn-icon) { white-space: nowrap; }
+  .overlay-actions .refresh-button { width: auto; min-width: 0; }
+  .overlay-line footer > .ant-space:last-child { margin-inline-start: auto; }
+}

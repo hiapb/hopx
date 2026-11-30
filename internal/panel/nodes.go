@@ -34,7 +34,7 @@ func (s *Server) enrollment(w http.ResponseWriter, r *http.Request, u User) {
 	}
 	defer tx.Rollback()
 	g, e := scanGroup(tx.QueryRowContext(ctx, groupSelect+" WHERE id=?", id))
-	if errors.Is(e, sql.ErrNoRows) || (e == nil && (g.Kind == "chain" || (!u.Admin && g.Owner != u.ID))) {
+	if errors.Is(e, sql.ErrNoRows) || (e == nil && (g.Kind == "chain" || g.Kind == "overlay" || (!u.Admin && g.Owner != u.ID))) {
 		fail(w, 404, "设备组不存在")
 		return
 	}
@@ -180,7 +180,7 @@ func (s *Server) registerNode(w http.ResponseWriter, r *http.Request) {
 		dbFailure(w, e)
 		return
 	}
-	if g.Kind == "chain" {
+	if g.Kind == "chain" || g.Kind == "overlay" {
 		fail(w, 400, "链式出口无需注册实体节点")
 		return
 	}
@@ -240,7 +240,7 @@ func (s *Server) deviceGroupSnapshot(forRouting bool, group int64) ([]wire.Devic
 		",d.in_bytes,d.out_bytes,d.status_hidden_at FROM devices d JOIN groups g ON g.id=d.group_id"
 	var args []any
 	if group != 0 {
-		query += " WHERE d.group_id=?"
+		query += " WHERE d.id IN(SELECT id FROM devices WHERE group_id=?1 UNION SELECT device FROM overlay_members WHERE line=?1 AND role='entry')"
 		args = append(args, group)
 	}
 	rows, e := s.db.Query(query+" ORDER BY d.id", args...)
@@ -603,6 +603,9 @@ func (s *Server) deleteNode(w http.ResponseWriter, r *http.Request, u User) {
 	delete(s.probeStored, id)
 	delete(s.diagnostics, id)
 	s.mu.Unlock()
+	s.configMu.Lock()
+	delete(s.configs, -id)
+	s.configMu.Unlock()
 	w.WriteHeader(204)
 }
 
@@ -769,8 +772,17 @@ func (s *Server) compileGroupWithTickets(group int64, previous, tickets map[wire
 	}
 	entry := allowedGroups[group]
 	config := wire.Config{Rules: []wire.Forward{}}
-	if entry.Kind != "entry" && entry.Kind != "both" {
+	if entry.Kind != "entry" && entry.Kind != "both" && entry.Kind != "overlay" {
 		return withConfigRevision(config)
+	}
+	if entry.Kind == "overlay" {
+		var enabled bool
+		if err := s.db.QueryRow("SELECT enabled FROM overlay_lines WHERE group_id=?", group).Scan(&enabled); err != nil {
+			return config, err
+		}
+		if !enabled {
+			return withConfigRevision(config)
+		}
 	}
 	rows, e := s.db.Query(`SELECT r.id,r.json,u.id,u.admin,u.group_id,g.ratio,u.expires,u.quota_epoch,u.unlimited_traffic,
 		coalesce(u.rate_override,p.rate_mbps,0),coalesce(u.ips_override,p.max_ips,0),coalesce(u.connections_override,p.max_connections,0)
@@ -868,7 +880,7 @@ func (s *Server) compileGroupWithTickets(group int64, previous, tickets map[wire
 			backupRatio += entryRatio
 			f.BackupRatio = &backupRatio
 		}
-		f.QuotaManaged = !u.UnlimitedTraffic && (f.Ratio > 0 || (f.BackupRatio != nil && *f.BackupRatio > 0))
+		f.QuotaManaged = !u.UnlimitedTraffic && (entry.Kind == "overlay" || f.Ratio > 0 || (f.BackupRatio != nil && *f.BackupRatio > 0))
 		f.MaxFailures, f.RecoverySeconds = entry.Routing.MaxFailures, entry.Routing.RecoverySeconds
 		if len(primary) != 0 || len(backup) != 0 {
 			routed = append(routed, rulePaths{len(config.Rules), primary, backup})
@@ -993,11 +1005,11 @@ func (s *Server) accountTraffic(node, group int64, report *wire.Report) (string,
 			ingress = append(ingress, [3]int64{t.RuleID, t.In, t.Out})
 		}
 	}
-	owners := make(map[int64]int64)
+	owners := make(map[int64]ingressReportScope)
 	if len(ingress) > 8 {
-		owners = make(map[int64]int64, len(ingress))
+		owners = make(map[int64]ingressReportScope, len(ingress))
 	}
-	if e = addIngressTraffic(tx, group, ingress, owners); e != nil {
+	if e = addIngressTraffic(tx, node, group, report.CollectedAt, ingress, owners); e != nil {
 		return "", e
 	}
 	type transfer struct{ in, out int64 }
@@ -1029,12 +1041,15 @@ func (s *Server) accountTraffic(node, group int64, report *wire.Report) (string,
 			}
 			continue
 		}
-		owner, accepted := owners[t.RuleID]
+		scope, accepted := owners[t.RuleID]
 		if !accepted {
 			continue
 		}
-		add(byOwner, owner, t)
+		add(byOwner, scope.owner, t)
 		add(byGroup, group, t)
+		if scope.entry != group {
+			add(byGroup, scope.entry, t)
+		}
 		if !t.QuotaManaged && t.Ratio > 0 {
 			epoch := int64(-1)
 			if t.QuotaEpoch != nil {
@@ -1043,7 +1058,7 @@ func (s *Server) accountTraffic(node, group int64, report *wire.Report) (string,
 					return "", fmt.Errorf("流量计费周期无效")
 				}
 			}
-			if e = debitTraffic(tx, owner, t.In+t.Out, t.Ratio, epoch); e != nil {
+			if e = debitTraffic(tx, scope.owner, t.In+t.Out, t.Ratio, epoch); e != nil {
 				return "", e
 			}
 		}
@@ -1074,24 +1089,31 @@ func (s *Server) accountTraffic(node, group int64, report *wire.Report) (string,
 	return report.ID, nil
 }
 
-func addIngressTraffic(tx *sql.Tx, group int64, batch [][3]int64, owners map[int64]int64) error {
+type ingressReportScope struct{ owner, entry int64 }
+
+func addIngressTraffic(tx *sql.Tx, node, group, collected int64, batch [][3]int64, owners map[int64]ingressReportScope) error {
 	if len(batch) == 0 {
 		return nil
 	}
 	const insert = "INSERT INTO traffic(rule_id,inbound,outbound) "
+	// Accept a recently removed member's spooled samples within its previous lease.
+	const ingress = `(r.entry=?2 OR EXISTS(SELECT 1 FROM overlay_members m WHERE m.line=r.entry AND m.device=?3 AND m.role='entry')
+		OR EXISTS(SELECT 1 FROM overlay_retired_ingress m WHERE m.line=r.entry AND m.device=?3
+			AND ?4 BETWEEN unixepoch()-604800 AND m.retired+30))`
 	const addTotals = ` ON CONFLICT(rule_id) DO UPDATE SET inbound=inbound+excluded.inbound,outbound=outbound+excluded.outbound
-		RETURNING rule_id,(SELECT owner FROM rules WHERE id=traffic.rule_id)`
+		RETURNING rule_id,(SELECT owner FROM rules WHERE id=traffic.rule_id),(SELECT entry FROM rules WHERE id=traffic.rule_id)`
 	if len(batch) == 1 {
 		row := batch[0]
-		var id, owner int64
-		err := tx.QueryRow(insert+"SELECT id,?,? FROM rules WHERE id=? AND entry=?"+addTotals, row[1], row[2], row[0], group).Scan(&id, &owner)
+		var id int64
+		var scope ingressReportScope
+		err := tx.QueryRow(insert+"SELECT r.id,?5,?6 FROM rules r WHERE r.id=?1 AND "+ingress+addTotals, row[0], group, node, collected, row[1], row[2]).Scan(&id, &scope.owner, &scope.entry)
 		if err == sql.ErrNoRows {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		owners[id] = owner
+		owners[id] = scope
 		return nil
 	}
 	raw, err := json.Marshal(batch)
@@ -1101,18 +1123,19 @@ func addIngressTraffic(tx *sql.Tx, group int64, batch [][3]int64, owners map[int
 	// Walk the report once and look up each rule by ID. Joining by group
 	// first makes SQLite rescan the report for every rule in a large group.
 	rows, err := tx.Query(insert+`SELECT r.id,json_extract(item.value,'$[1]'),json_extract(item.value,'$[2]')
-		FROM json_each(?) AS item CROSS JOIN rules r ON r.id=json_extract(item.value,'$[0]') WHERE r.entry=?`+addTotals,
-		string(raw), group)
+		FROM json_each(?1) AS item CROSS JOIN rules r ON r.id=json_extract(item.value,'$[0]') WHERE `+ingress+addTotals,
+		string(raw), group, node, collected)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, owner int64
-		if err = rows.Scan(&id, &owner); err != nil {
+		var id int64
+		var scope ingressReportScope
+		if err = rows.Scan(&id, &scope.owner, &scope.entry); err != nil {
 			return err
 		}
-		owners[id] = owner
+		owners[id] = scope
 	}
 	return rows.Err()
 }
@@ -1212,10 +1235,15 @@ func (s *Server) syncNode(w http.ResponseWriter, r *http.Request) {
 	var raw, mode string
 	var nativeUDP, applyMode bool
 	credentialHash := digest(credential)
-	if s.db.QueryRow(`SELECT d.group_id,d.registration,g.relay_mode,coalesce(json_extract(g.routing,'$.nativeUDP'),0),
+	err := s.db.QueryRowContext(r.Context(), `SELECT d.group_id,d.registration,g.relay_mode,coalesce(json_extract(g.routing,'$.nativeUDP'),0),
 		coalesce(json_extract(g.routing,'$.applyRelayMode'),0),d.status_hidden_at,g.offline_seconds FROM devices d JOIN groups g ON g.id=d.group_id
-		WHERE d.id=? AND d.token=?`, id, credentialHash).Scan(&group, &raw, &mode, &nativeUDP, &applyMode, &hiddenAt, &offlineSeconds) != nil {
+		WHERE d.id=? AND d.token=?`, id, credentialHash).Scan(&group, &raw, &mode, &nativeUDP, &applyMode, &hiddenAt, &offlineSeconds)
+	if errors.Is(err, sql.ErrNoRows) {
 		fail(w, 401, "节点凭据无效")
+		return
+	}
+	if err != nil {
+		dbFailure(w, err)
 		return
 	}
 	var input wire.Heartbeat
@@ -1233,6 +1261,17 @@ func (s *Server) syncNode(w http.ResponseWriter, r *http.Request) {
 	d.AcceptHAProxyHandoff = input.AcceptHAProxyHandoff
 	d.AcceptPortCheck = input.AcceptPortCheck
 	d.AcceptExitMeter = input.AcceptExitMeter
+	if input.Overlay != nil {
+		s.mu.RLock()
+		previous := s.devices[id].Overlay
+		s.mu.RUnlock()
+		d.Overlay = overlayEndpoint(input.Overlay, previous)
+	}
+	if len(input.HostKey) == 64 {
+		if _, err := hex.DecodeString(input.HostKey); err == nil {
+			d.HostKey = input.HostKey
+		}
+	}
 	d.AcceptScopedReverse = input.AcceptScopedReverse
 	if e := json.Unmarshal([]byte(raw), &d.Registration); e != nil {
 		dbFailure(w, e)
@@ -1289,6 +1328,19 @@ func (s *Server) syncNode(w http.ResponseWriter, r *http.Request) {
 		s.probeStored[id] = bucket
 	}
 	s.mu.Unlock()
+	if d.HostKey != "" && d.HostKey != previous.HostKey {
+		if _, err := s.db.ExecContext(r.Context(), `INSERT INTO node_hosts(device,host_key)
+			SELECT id,? FROM devices WHERE id=? AND token=? ON CONFLICT(device) DO UPDATE SET host_key=excluded.host_key`, d.HostKey, id, credentialHash); err != nil {
+			s.mu.Lock()
+			if current := s.devices[id]; current.LastSeen == d.LastSeen {
+				current.HostKey = previous.HostKey
+				s.devices[id] = current
+			}
+			s.mu.Unlock()
+			dbFailure(w, err)
+			return
+		}
+	}
 	// A reconnect can overlap the administrator hiding an offline row, even
 	// when the authentication query read the previous visibility.
 	if hiddenAt > 0 || d.LastSeen.Sub(previous.LastSeen) >= time.Duration(offlineSeconds)*time.Second {
@@ -1335,6 +1387,15 @@ func (s *Server) syncNode(w http.ResponseWriter, r *http.Request) {
 	if e != nil {
 		dbFailure(w, e)
 		return
+	}
+	config, out.OverlayAccess, e = s.projectOverlay(d, config)
+	if e != nil {
+		dbFailure(w, e)
+		return
+	}
+	out.OverlayRevision = config.overlayRevision
+	if out.OverlayRevision == input.OverlayRevision {
+		out.OverlayAccess = nil
 	}
 	if !input.AcceptExitMeter {
 		config.value = legacyTrafficMeter(config.value)
@@ -1418,7 +1479,7 @@ func (s *Server) syncNode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(input.QuotaClaims) > 0 {
-		out.QuotaGrants, out.ClosedGrants, e = s.allocateNodeQuota(id, group, input.QuotaGeneration, config.value.Rules, input.QuotaClaims, input.AcceptExitMeter)
+		out.QuotaGrants, out.ClosedGrants, e = s.allocateNodeQuota(id, group, input.QuotaGeneration, config.value.Rules, input.QuotaClaims, input.AcceptExitMeter, config.overlayMeters)
 		if e != nil {
 			dbFailure(w, e)
 			return

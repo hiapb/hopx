@@ -16,6 +16,7 @@ import (
 
 const portCheckPageSize = 8
 const automaticPortCheckTimeout = 12 * time.Second
+const automaticPortCheckConcurrency = 24
 
 type rulePortCheck struct {
 	Name     string             `json:"name"`
@@ -32,6 +33,9 @@ func forwardingPortCheck(rule wire.Rule, group wire.DeviceGroup) wire.PortCheck 
 }
 
 func (s *Server) hasPortCheckNode(group int64) bool {
+	if s.isOverlayLine(group) {
+		return true
+	}
 	now := time.Now()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -43,26 +47,65 @@ func (s *Server) hasPortCheckNode(group int64) bool {
 	return false
 }
 
-func (s *Server) checkNewRulePort(ctx context.Context, check wire.PortCheck, group wire.DeviceGroup, user User) (int, error) {
+func (s *Server) checkRulePort(ctx context.Context, id int64, check wire.PortCheck, group wire.DeviceGroup, user User) (int, error) {
 	devices, err := s.deviceGroupSnapshot(false, group.ID)
 	if err != nil {
 		return http.StatusInternalServerError, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, automaticPortCheckTimeout)
+	return s.checkDevicePorts(ctx, []wire.RulePortCheck{{RuleID: id, PortCheck: check}}, group, user, devices)
+}
+
+type devicePortPlan struct {
+	device wire.Device
+	group  wire.DeviceGroup
+	checks []wire.RulePortCheck
+}
+
+type occupiedNodePort struct {
+	source, network string
+	port            int
+}
+
+func (e occupiedNodePort) Error() string {
+	return fmt.Sprintf("%s的 %s 端口 %d 已被占用，请更换监听端口", e.source, strings.ToUpper(e.network), e.port)
+}
+
+func (s *Server) checkDevicePorts(ctx context.Context, checks []wire.RulePortCheck, group wire.DeviceGroup, user User, devices []wire.Device) (int, error) {
+	plans := make([]devicePortPlan, 0, len(devices))
+	for _, device := range devices {
+		plans = append(plans, devicePortPlan{device, group, checks})
+	}
+	return s.checkDevicePortPlans(ctx, user, plans)
+}
+
+func (s *Server) checkDevicePortPlans(ctx context.Context, user User, plans []devicePortPlan) (int, error) {
+	eligible := 0
+	for _, plan := range plans {
+		if len(plan.checks) != 0 && plan.device.Online && !plan.device.Revoked && plan.device.AcceptPortCheck {
+			eligible++
+		}
+	}
+	if eligible == 0 {
+		return 0, nil
+	}
+	waves := (eligible - 1) / automaticPortCheckConcurrency
+	timeout := min(45*time.Second, automaticPortCheckTimeout+time.Duration(waves)*6*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	type outcome struct {
 		status int
 		err    error
 	}
-	results := make(chan outcome, portCheckPageSize)
+	results := make(chan outcome, min(eligible, automaticPortCheckConcurrency))
 	var pending int
 	consume := func() outcome {
 		pending--
 		return <-results
 	}
-	for _, device := range devices {
-		if !device.Online || device.Revoked || !device.AcceptPortCheck {
+	for _, plan := range plans {
+		device, group, checks := plan.device, plan.group, plan.checks
+		if len(checks) == 0 || !device.Online || device.Revoked || !device.AcceptPortCheck {
 			continue
 		}
 		if pending == cap(results) {
@@ -75,7 +118,10 @@ func (s *Server) checkNewRulePort(ctx context.Context, check wire.PortCheck, gro
 		}
 		pending++
 		go func() {
-			task := wire.DiagnosticTask{ID: token(), PortCheck: &check}
+			task := wire.DiagnosticTask{ID: token(), PortChecks: checks}
+			if len(checks) == 1 {
+				task.RuleID, task.PortCheck, task.PortChecks = checks[0].RuleID, &checks[0].PortCheck, nil
+			}
 			result, status := s.waitDiagnostic(ctx, device.ID, task)
 			if status != http.StatusOK || len(result.Bindings) == 0 {
 				if status == http.StatusTooManyRequests {
@@ -90,15 +136,19 @@ func (s *Server) checkNewRulePort(ctx context.Context, check wire.PortCheck, gro
 				source = device.Name
 			}
 			for _, binding := range result.Bindings {
+				port := binding.Port
+				if port == 0 {
+					port = checks[0].Port
+				}
 				switch binding.Status {
-				case "available":
+				case "available", "in_use_by_rule":
 					continue
 				case "occupied":
-					results <- outcome{http.StatusConflict, fmt.Errorf("%s的 %s 端口 %d 已被占用，请更换监听端口", source, strings.ToUpper(binding.Network), check.Port)}
+					results <- outcome{http.StatusConflict, occupiedNodePort{source, binding.Network, port}}
 				case "no_haproxy":
 					results <- outcome{http.StatusConflict, fmt.Errorf("%s正在等待支持 HAProxy 的节点版本自动更新", source)}
 				default:
-					results <- outcome{http.StatusConflict, fmt.Errorf("%s 无法监听端口 %d", source, check.Port)}
+					results <- outcome{http.StatusConflict, fmt.Errorf("%s 无法监听端口 %d", source, port)}
 				}
 				return
 			}
@@ -113,6 +163,31 @@ func (s *Server) checkNewRulePort(ctx context.Context, check wire.PortCheck, gro
 	return 0, nil
 }
 
+func (s *Server) checkOverlayPortPlan(ctx context.Context, user User, checks map[int64][]wire.RulePortCheck) (int, error) {
+	plans := make(map[int64]devicePortPlan)
+	for groupID, ports := range checks {
+		group, err := scanGroup(s.db.QueryRowContext(ctx, groupSelect+" WHERE id=?", groupID))
+		if err != nil {
+			return http.StatusInternalServerError, err
+		}
+		devices, err := s.deviceGroupSnapshot(false, groupID)
+		if err != nil {
+			return http.StatusInternalServerError, err
+		}
+		for _, device := range devices {
+			plan := plans[device.ID]
+			plan.device, plan.group = device, group
+			plan.checks = append(plan.checks, ports...)
+			plans[device.ID] = plan
+		}
+	}
+	ordered := make([]devicePortPlan, 0, len(plans))
+	for _, plan := range plans {
+		ordered = append(ordered, plan)
+	}
+	return s.checkDevicePortPlans(ctx, user, ordered)
+}
+
 func (s *Server) preflightRule(w http.ResponseWriter, r *http.Request, u User) {
 	var rule wire.Rule
 	if !decode(w, r, &rule) {
@@ -120,7 +195,7 @@ func (s *Server) preflightRule(w http.ResponseWriter, r *http.Request, u User) {
 	}
 	existingID := rule.ID
 	var group wire.DeviceGroup
-	status, err := s.previewRule(r, u, &rule, &group)
+	status, err := s.previewRule(r, u, &rule, &group, 0)
 	if err != nil {
 		if status == 500 {
 			dbFailure(w, err)
@@ -182,12 +257,25 @@ func (s *Server) preflightRule(w http.ResponseWriter, r *http.Request, u User) {
 		"page": page, "pageSize": portCheckPageSize, "total": len(devices)})
 }
 
-func (s *Server) previewRule(r *http.Request, u User, rule *wire.Rule, group *wire.DeviceGroup) (int, error) {
+func (s *Server) previewRule(r *http.Request, u User, rule *wire.Rule, group *wire.DeviceGroup, minimum int) (int, error) {
 	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		return 500, err
 	}
 	defer tx.Rollback()
+	if minimum > 0 && rule.Port == 0 {
+		g, err := lookupGroup(tx)(rule.Entry)
+		if err != nil {
+			return 400, errors.New("入口设备组不存在")
+		}
+		spans, err := groupPorts(g)
+		if err != nil {
+			return 400, err
+		}
+		if err := findRulePort(tx, g, rule, spans, minimum); err != nil {
+			return 409, err
+		}
+	}
 	if err = s.storeRule(tx, u, rule); err != nil {
 		return 400, err
 	}

@@ -126,6 +126,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
   const [diagnosticRule, setDiagnosticRule] = useState<Rule>();
   const [rerouting, setRerouting] = useState(false);
   const [routeForm] = Form.useForm<{entry?: number; path?: number[]; updatePath?: boolean}>();
+  const routeEntry = Form.useWatch("entry", routeForm);
   const [status, setStatus] = useState("");
   const [sort, setSort] = useState("");
   const [direction, setDirection] = useState<"asc" | "desc">("asc");
@@ -265,10 +266,11 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
   };
   const toOption = (group: Group) => ({
     value: group.id,
+    disabled: group.overlayEnabled === false,
     label: group.name,
     displayLabel: groupLabel(group.id),
     description: [
-      group.kind === "chain" ? "链式出口" : group.owner ? "自有出口" : "",
+      group.kind === "overlay" ? "Tailscale 组网" : group.kind === "chain" ? "链式出口" : group.owner ? "自有出口" : "",
       ["relay", "exit", "both"].includes(group.kind) ? "GOST · " + relayModeLabel(group.relayMode) : "",
       group.onlineDevices === 0 ? "无在线节点" : "",
     ].filter(Boolean).join(" · "),
@@ -281,14 +283,15 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
   );
   const groupSelect = { optionFilterProp: "label", optionLabelProp: "displayLabel", optionRender: renderGroupOption };
   const entries = groups.value
-    .filter((g) => g.kind === "entry" || g.kind === "both")
+    .filter((g) => g.kind === "entry" || g.kind === "both" || g.kind === "overlay")
     .map(toOption);
   const hops = groups.value
-    .filter((g) => g.kind !== "entry" && g.kind !== "monitor")
+    .filter((g) => g.kind !== "entry" && g.kind !== "monitor" && g.kind !== "overlay")
     .map(toOption);
   const chosenEntry = groups.value.find(group => group.id === ruleEntry);
   const chosenBulkEntry = groups.value.find(group => group.id === bulkEntry);
   const chosenImportEntry = groups.value.find(group => group.id === importEntry);
+  const routeUsesOverlay = groupsByID.get(routeEntry ?? 0)?.kind === "overlay";
   const configuredExit = groupsByID.get(rulePath?.at(-1) ?? 0);
   const ingress = chosenEntry?.ingress;
   const restrictions = [
@@ -304,7 +307,8 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
     return group?.kind === "chain" && group.chain?.length ? group.chain : [id];
   }).map(id => groups.value.find(group => group.id === id));
   const requiresExit = (group?: Group) => group?.routing?.ingressMode === "relay" || group?.routing?.ingressMode === "personal";
-  const directEntry = chosenEntry?.routing?.ingressMode === "direct" || pureHAProxy;
+  const overlayEntry = chosenEntry?.kind === "overlay";
+  const directEntry = chosenEntry?.routing?.ingressMode === "direct" || overlayEntry || pureHAProxy;
   const confirmWithoutPrimary = editing?.routeRepair?.path && !sharedTLS && !requiresExit(chosenEntry) && (directEntry || !rulePath?.length);
   const confirmWithoutBackup = editing?.routeRepair?.backupPath && (directEntry || !backupPath?.length);
   function exitOptions(entry: Group | undefined, selected: number[] = []) {
@@ -331,6 +335,9 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
         {groupLabel(id, index === path.length - 1)}
       </span>)}
     </span>;
+  const describeRuleExit = (rule: Rule) => groupsByID.get(rule.entry)?.kind === "overlay"
+    ? <span className="rule-group-label"><Network size={14} aria-hidden="true" />组网出口</span>
+    : pathWithRatio(rule.path, rule.routeRepair?.path);
   const connectionAddresses = (rule: Rule) => {
     if (!rule.entry) return [];
     const raw = groups.value.find(group => group.id === rule.entry)?.connectHost || "";
@@ -409,7 +416,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
     return {
       ...editing,
       ...v,
-      ...(v.protocol === "haproxy-tcp" || chosenEntry?.routing?.ingressMode === "direct" ? { path: [], backupPath: [] } : {}),
+      ...(v.protocol === "haproxy-tcp" || chosenEntry?.routing?.ingressMode === "direct" || overlayEntry ? { path: [], backupPath: [] } : {}),
       ...(v.tlsGenerateFor ? { tlsCert: "", tlsKey: "", tlsGenerateFor: v.tlsGenerateFor.trim() } : {}),
       tlsSharedPort: v.tlsShared ? 0 : v.tlsSharedPort,
       tlsAllowedUsers: v.tlsShared ? v.tlsAllowedUsers?.map(Number) : undefined,
@@ -899,7 +906,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
                   {r.protocol === "haproxy-both" ? <>
                     <span className="data-title">TCP · HAProxy 直出</span>
                     <span className="data-secondary">UDP · {pathWithRatio(r.path, r.routeRepair?.path)}</span>
-                  </> : <span className="data-title">{r.tlsShared ? "按 SNI 分流" : r.protocol === "haproxy-tcp" ? "HAProxy 直出" : pathWithRatio(r.path, r.routeRepair?.path)}</span>}
+                  </> : <span className="data-title">{r.tlsShared ? "按 SNI 分流" : r.protocol === "haproxy-tcp" ? "HAProxy 直出" : describeRuleExit(r)}</span>}
                   {narrow ? <>
                     {targets.slice(0, 2).map((target, index) => <span className="data-secondary mono table-address" key={index}>{target}</span>)}
                     {targets.length > 2 && <button type="button" className="button-link rule-cell-link" onClick={() => setDetailID(r.id)}>
@@ -1038,7 +1045,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
           <Form.Item name="entry" label="入口设备组" rules={[{ required: true }]}>
             <Select {...groupSelect} showSearch options={entries} onChange={() => bulkForm.setFieldValue("path", [])} />
           </Form.Item>
-          {chosenBulkEntry?.routing?.ingressMode !== "direct" && <Form.Item name="path" label="出口路径"
+          {chosenBulkEntry?.routing?.ingressMode !== "direct" && chosenBulkEntry?.kind !== "overlay" && <Form.Item name="path" label="出口路径"
             rules={requiresExit(chosenBulkEntry) ? [{required:true}] : undefined}>
             <MultiSelect {...groupSelect} maxCount={chosenBulkEntry?.routing?.ingressMode === "personal" ? 1 : 8}
               options={exitOptions(chosenBulkEntry)} placeholder={requiresExit(chosenBulkEntry) ? "选择出口设备组" : "入口直出"} />
@@ -1057,8 +1064,10 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
       <Modal open={rerouting} title="批量切换规则" onCancel={() => setRerouting(false)} onOk={() => routeForm.submit()} confirmLoading={busy} okText="切换">
         <Form name="rule-reroute" form={routeForm} layout="vertical" onFinish={switchRoutes}>
           <Form.Item name="entry" label="切换入口"><Select {...groupSelect} allowClear options={entries} placeholder="留空保留现有入口" /></Form.Item>
-          <Form.Item name="updatePath" label="同时切换出口" valuePropName="checked"><Switch /></Form.Item>
-          <Form.Item name="path" label="新出口路径"><MultiSelect {...groupSelect} options={hops} placeholder="切换出口时留空表示直出" /></Form.Item>
+          {!routeUsesOverlay && <>
+            <Form.Item name="updatePath" label="同时切换出口" valuePropName="checked"><Switch /></Form.Item>
+            <Form.Item name="path" label="新出口路径"><MultiSelect {...groupSelect} options={hops} placeholder="切换出口时留空表示直出" /></Form.Item>
+          </>}
           <p className="dialog-note">更换入口时会从目标设备组重新分配端口。</p>
         </Form>
       </Modal>
@@ -1109,7 +1118,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
               {detail.protocol === "haproxy-tcp" || detail.protocol === "haproxy-both" ? <>
                 <dl><dt>TCP 路径</dt><dd>HAProxy 直连目标</dd></dl>
                 {detail.protocol === "haproxy-both" && <dl><dt>UDP 路径</dt><dd>{pathWithRatio(detail.path, detail.routeRepair?.path)}</dd></dl>}
-              </> : <dl><dt>出口</dt><dd>{pathWithRatio(detail.path, detail.routeRepair?.path)}</dd></dl>}
+              </> : <dl><dt>出口</dt><dd>{describeRuleExit(detail)}</dd></dl>}
               {(!!detail.backupPath?.length || detail.routeRepair?.backupPath) && <dl><dt>{detail.protocol === "haproxy-both" ? "UDP 备用路径" : "备用链路"}</dt><dd>{pathWithRatio(detail.backupPath, detail.routeRepair?.backupPath)}</dd></dl>}
               <dl><dt>入站流量</dt><dd>{bytes(traffic?.rules[detail.id]?.[0] ?? detail.in)}</dd></dl>
               <dl><dt>出站流量</dt><dd>{bytes(traffic?.rules[detail.id]?.[1] ?? detail.out)}</dd></dl>
@@ -1180,7 +1189,8 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
               rules={[{ required: true }]}
             >
               <Select {...groupSelect} showSearch options={entries}
-                placeholder="选择入口设备组" onChange={() => {
+                placeholder="选择入口或组网线路" onChange={id => {
+                  if (groupsByID.get(id)?.kind === "overlay" && usesHAProxy) form.setFieldValue("protocol", "inherit");
                   if (!editing?.routeRepair?.entry || ruleEntry) form.setFieldsValue({ path: [], backupPath: [] });
                   form.setFieldValue("confirmRoute", false);
                 }} />
@@ -1201,8 +1211,8 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
                 { value: "udp", label: "UDP" },
                 { value: "both", label: "TCP + UDP" },
                 ...(user.admin ? [
-                  { value: "haproxy-tcp", label: "HAProxy TCP", disabled: requiresExit(chosenEntry) },
-                  { value: "haproxy-both", label: "HAProxy TCP + GOST UDP", disabled: requiresExit(chosenEntry) || chosenEntry?.ingress?.disableUDP || !!chosenEntry?.ingress?.allowedHosts?.length },
+                  { value: "haproxy-tcp", label: "HAProxy TCP", disabled: overlayEntry || requiresExit(chosenEntry) },
+                  { value: "haproxy-both", label: "HAProxy TCP + GOST UDP", disabled: overlayEntry || requiresExit(chosenEntry) || chosenEntry?.ingress?.disableUDP || !!chosenEntry?.ingress?.allowedHosts?.length },
                 ] : []),
               ]} />
             </Form.Item>
@@ -1225,7 +1235,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
                 placeholder={"一行一个 host:port\n例如 example.com:443"}
               />
             </Form.Item>}
-            {!pureHAProxy && chosenEntry && chosenEntry.routing?.ingressMode !== "direct" && <Form.Item name="path" label={mixedHAProxy ? "UDP 出口路径" : "出口路径"}
+            {!pureHAProxy && !overlayEntry && chosenEntry && chosenEntry.routing?.ingressMode !== "direct" && <Form.Item name="path" label={mixedHAProxy ? "UDP 出口路径" : "出口路径"}
               tooltip={mixedHAProxy ? "留空时 UDP 直出。选中出口后，UDP 使用该出口设备组配置的 GOST 传输协议。" :
                 "选择一个出口，或按转发顺序选择多跳。已配置的链式出口可直接选择。"}
               rules={requiresExit(chosenEntry) && !sharedTLS ? [{required:true}] : undefined}>
@@ -1276,7 +1286,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
                 />
               </Form.Item>
             )}
-            {!pureHAProxy && chosenEntry?.routing?.ingressMode !== "direct" && <Form.Item name="backupPath" label={mixedHAProxy ? "UDP 备用路径" : "备用出口路径"}>
+            {!pureHAProxy && !overlayEntry && chosenEntry?.routing?.ingressMode !== "direct" && <Form.Item name="backupPath" label={mixedHAProxy ? "UDP 备用路径" : "备用出口路径"}>
               <MultiSelect {...groupSelect}
                 maxCount={chosenEntry?.routing?.ingressMode === "personal" ? 1 : 8}
                 options={exitOptions(chosenEntry, backupPath)} placeholder="选择备用出口" allowClear />
@@ -1423,7 +1433,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
             <Form.Item name="entry" label="入口设备组" rules={[{ required: true }]}>
               <Select {...groupSelect} showSearch options={entries} onChange={() => importForm.setFieldValue("path", [])} />
             </Form.Item>
-            {importing !== "update" && chosenImportEntry?.routing?.ingressMode !== "direct" && <Form.Item name="path" label="出口路径">
+            {importing !== "update" && chosenImportEntry?.routing?.ingressMode !== "direct" && chosenImportEntry?.kind !== "overlay" && <Form.Item name="path" label="出口路径">
               <MultiSelect {...groupSelect} maxCount={chosenImportEntry?.routing?.ingressMode === "personal" ? 1 : 8}
                 options={exitOptions(chosenImportEntry)} placeholder={requiresExit(chosenImportEntry) ? "选择出口设备组" : "入口直出"} />
             </Form.Item>}

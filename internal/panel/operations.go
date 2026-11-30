@@ -241,8 +241,8 @@ func (s *Server) groupOperations(w http.ResponseWriter, r *http.Request, u User)
 			err = tx.Commit()
 		}
 	case "reset-credentials":
-		if group.Kind == "chain" {
-			fail(w, 400, "链式出口没有接入凭据")
+		if group.Kind == "chain" || group.Kind == "overlay" {
+			fail(w, 400, "此线路没有独立的接入凭据")
 			return
 		}
 		err = s.resetGroupCredentials(r.Context(), id)
@@ -571,6 +571,14 @@ func (s *Server) rerouteRule(tx *sql.Tx, u User, id, entry int64, path []int64, 
 			return rule, errors.New("共享 TLS 规则需要按父子关系切换入口")
 		}
 		rule.Entry, rule.Port = entry, 0
+		group, err := lookupGroup(tx)(entry)
+		if err != nil {
+			return rule, errors.New("新入口不存在")
+		}
+		if group.Kind == "overlay" {
+			rule.Path, rule.BackupPath, updatePath = nil, nil, false
+			rule.ConfirmRoute = true
+		}
 	}
 	if updatePath {
 		rule.Path = path
