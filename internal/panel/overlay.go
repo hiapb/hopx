@@ -612,7 +612,12 @@ func overlayEndpoint(status, previous *wire.OverlayStatus) *wire.OverlayStatus {
 					return status
 				}
 			}
-			status.Hop = &wire.Hop{Addr: hop.Addr, AdvertisedAddr: hop.AdvertisedAddr, Cert: hop.Cert, Token: hop.Token, Transport: hop.Transport}
+			clean := wire.Hop{Addr: hop.Addr, AdvertisedAddr: hop.AdvertisedAddr, Cert: hop.Cert, Token: hop.Token, Transport: hop.Transport}
+			if previous != nil && previous.Hop != nil && *previous.Hop == clean {
+				status.Hop = previous.Hop
+			} else {
+				status.Hop = &clean
+			}
 		}
 	}
 	return status
@@ -625,12 +630,21 @@ type overlayTopology struct {
 }
 
 func (s *Server) overlayTopology(node int64) ([]overlayTopology, error) {
-	rows, err := s.db.Query(`SELECT l.group_id,l.direct_only,m.device,m.role,m.weight,g.ratio
-		FROM overlay_effective_members own JOIN overlay_lines l ON l.group_id=own.line
+	// Expand only the requesting node's lines. Joining the membership view
+	// twice can materialize every line's devices on each heartbeat.
+	rows, err := s.db.Query(`WITH active_lines AS MATERIALIZED (
+		SELECT l.group_id,l.direct_only FROM overlay_effective_members own JOIN overlay_lines l ON l.group_id=own.line
 		JOIN devices requester ON requester.id=own.device AND requester.token NOT LIKE 'revoked:%'
-		JOIN overlay_effective_members m ON m.line=l.group_id JOIN devices d ON d.id=m.device
-		JOIN groups g ON g.id=d.group_id WHERE own.device=? AND l.enabled AND d.token NOT LIKE 'revoked:%'
-		ORDER BY l.group_id,m.device`, node)
+		WHERE own.device=? AND l.enabled
+	), members AS (
+		SELECT l.group_id,l.direct_only,d.id,m.role,m.weight,g.ratio
+		FROM active_lines l CROSS JOIN overlay_members m ON m.line=l.group_id
+		JOIN devices d ON d.id=m.device JOIN groups g ON g.id=d.group_id WHERE d.token NOT LIKE 'revoked:%'
+		UNION ALL
+		SELECT l.group_id,l.direct_only,d.id,m.role,m.weight,g.ratio
+		FROM active_lines l CROSS JOIN overlay_groups m ON m.line=l.group_id JOIN groups g ON g.id=m.device_group
+		JOIN devices d ON d.group_id=g.id WHERE d.token NOT LIKE 'revoked:%'
+	) SELECT * FROM members ORDER BY group_id,role='backup',id`, node)
 	if err != nil {
 		return nil, err
 	}
@@ -652,6 +666,32 @@ func (s *Server) overlayTopology(node int64) ([]overlayTopology, error) {
 		lines[n-1].ratios[m.Device] = ratio
 	}
 	return lines, rows.Err()
+}
+
+// Collapse repeated registrations of the same private endpoint in a consistent
+// order on both sides, so a published hop always uses its own credentials.
+func deduplicateOverlayMembers(members []overlayMember, devices map[int64]wire.Device) []overlayMember {
+	entries := make(map[string]bool)
+	exits := make(map[string]bool)
+	return slices.DeleteFunc(members, func(member overlayMember) bool {
+		device := devices[member.Device]
+		if device.Overlay == nil {
+			return true
+		}
+		if member.Role == "entry" {
+			address := device.Overlay.Address
+			duplicate := entries[address]
+			entries[address] = true
+			return duplicate
+		}
+		if device.Overlay.Hop == nil {
+			return true
+		}
+		address := device.Overlay.Hop.Addr
+		duplicate := exits[address]
+		exits[address] = true
+		return duplicate
+	})
 }
 
 func (s *Server) overlayMeter(rule wire.Forward, exit wire.Device, ratio int64) string {
@@ -726,7 +766,10 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 		Lines                  []projectionLine
 	}{Base: base.value.Revision, Address: node.Overlay.Address, Tailnet: node.Overlay.Tailnet}
 	lineConfigs := make(map[int64]wire.Config, len(lines))
-	for _, line := range lines {
+	for i := range lines {
+		line := &lines[i]
+		line.members = deduplicateOverlayMembers(line.members, devices)
+		// Compile the virtual entrance. Physical routing policies apply to ordinary forwarding only.
 		compiled, err := s.nodeConfig(line.line.ID)
 		if err != nil {
 			return base, nil, err
@@ -735,12 +778,10 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 		item := projectionLine{ID: line.line.ID, DirectOnly: line.line.DirectOnly, Revision: compiled.value.Revision}
 		for _, member := range line.members {
 			d := devices[member.Device]
-			if d.Overlay != nil {
-				item.Endpoints = append(item.Endpoints, endpoint{
-					overlayMember: member, Group: d.GroupID, Ratio: line.ratios[member.Device], Address: d.Overlay.Address,
-					Hop: d.Overlay.Hop, MeterV2: d.Overlay.AcceptMeterV2,
-				})
-			}
+			item.Endpoints = append(item.Endpoints, endpoint{
+				overlayMember: member, Group: d.GroupID, Ratio: line.ratios[member.Device], Address: d.Overlay.Address,
+				Hop: d.Overlay.Hop, MeterV2: d.Overlay.AcceptMeterV2,
+			})
 		}
 		key.Lines = append(key.Lines, item)
 	}
@@ -773,6 +814,27 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 				exits = append(exits, member)
 			}
 		}
+		if role == "" {
+			continue
+		}
+		var routes, backup [][]wire.Hop
+		// The hop lists are shared by all rules on the line. Tickets remain scoped to each rule.
+		if role == "entry" {
+			exits = slices.DeleteFunc(exits, func(exit overlayMember) bool {
+				return devices[exit.Device].Overlay.Address == node.Overlay.Address
+			})
+			for _, exit := range exits {
+				d := devices[exit.Device]
+				// Use the private listener reported by this machine, independently of its ordinary relay address.
+				hop := *d.Overlay.Hop
+				hop.GroupID = d.GroupID
+				if exit.Role == "primary" {
+					routes = append(routes, []wire.Hop{hop})
+				} else {
+					backup = append(backup, []wire.Hop{hop})
+				}
+			}
+		}
 		for _, rule := range lineConfigs[line.ID].Rules {
 			if rule.TLSShared {
 				if role == "entry" {
@@ -784,24 +846,19 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 			if role == "entry" {
 				rule.OverlayLine = true
 				rule.Path = []int64{line.ID}
-				rule.Overlay = make(map[string]wire.OverlayRoute)
+				rule.Routes, rule.Backup = routes, backup
+				if len(backup) != 0 {
+					rule.BackupPath = rule.Path
+				}
+				if len(exits) != 0 {
+					rule.Overlay = make(map[string]wire.OverlayRoute, len(exits))
+				}
 				rule.EntryRatio = rule.Ratio
 				for _, exit := range exits {
 					d := devices[exit.Device]
-					if d.ID == 0 || d.Overlay.Hop == nil || d.Overlay.Address == node.Overlay.Address {
-						continue
-					}
-					hop := *d.Overlay.Hop
-					hop.GroupID = d.GroupID
 					ratio := ratios[d.ID]
 					permit := s.overlayAccess(rule, node, d, ratio)
-					rule.Overlay[hop.Addr] = wire.OverlayRoute{Ticket: permit.Ticket, Ratio: ratio, Weight: exit.Weight, DirectOnly: line.DirectOnly}
-					if exit.Role == "primary" {
-						rule.Routes = append(rule.Routes, []wire.Hop{hop})
-					} else {
-						rule.BackupPath = []int64{line.ID}
-						rule.Backup = append(rule.Backup, []wire.Hop{hop})
-					}
+					rule.Overlay[d.Overlay.Hop.Addr] = wire.OverlayRoute{Ticket: permit.Ticket, Device: d.ID, Ratio: ratio, Weight: exit.Weight, DirectOnly: line.DirectOnly}
 				}
 				rule.MaxFailures, rule.RecoverySeconds = 2, 15
 				config.Rules = append(config.Rules, rule)
@@ -810,7 +867,7 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 				var meter string
 				for _, entry := range entries {
 					d := devices[entry.Device]
-					if d.ID != 0 && d.Overlay.Address != node.Overlay.Address {
+					if d.Overlay.Address != node.Overlay.Address {
 						if meter == "" {
 							meter = s.overlayMeter(rule, node, ratio)
 						}

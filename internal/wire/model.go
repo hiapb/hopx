@@ -297,6 +297,7 @@ type ResourceBytes struct {
 
 type Heartbeat struct {
 	AcceptOverlayRole           bool              `json:"acceptOverlayRole,omitempty"`
+	AcceptOverlayProbe          bool              `json:"acceptOverlayProbe,omitempty"`
 	OverlayRevision             string            `json:"overlayRevision,omitempty"`
 	HostKey                     string            `json:"hostKey,omitempty"`
 	Overlay                     *OverlayStatus    `json:"overlay,omitempty"`
@@ -412,6 +413,7 @@ type Device struct {
 	AcceptRuleProbe      bool           `json:"-"`
 	AcceptRouteProbe     bool           `json:"-"`
 	AcceptLinkProbe      bool           `json:"-"`
+	AcceptOverlayProbe   bool           `json:"-"`
 	TargetVersion        string         `json:"targetVersion,omitempty"`
 	OS                   string         `json:"os,omitempty"`
 	Arch                 string         `json:"arch,omitempty"`
@@ -453,6 +455,7 @@ type DiagnosticTask struct {
 	PortChecks   []RulePortCheck `json:"portChecks,omitempty"`
 	ProbeSamples int             `json:"probeSamples,omitempty"`
 	ProbeOffset  int64           `json:"probeOffset,omitempty"`
+	ProbeExit    int64           `json:"probeExit,omitempty"`
 	PingHost     string          `json:"pingHost,omitempty"`
 	PublicOnly   bool            `json:"publicOnly,omitempty"`
 	ID           string          `json:"id"`
@@ -511,6 +514,8 @@ type RouteTrace struct {
 	Hops    int         `json:"hops"`
 	Steps   []ProbeStep `json:"steps,omitempty"`
 	Target  string      `json:"target,omitempty"`
+	Total   *ProbeStep  `json:"total,omitempty"`
+	Exit    int64       `json:"exit,omitempty"`
 }
 
 type LinkProbe struct {

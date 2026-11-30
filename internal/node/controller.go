@@ -473,43 +473,34 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 		heartbeat.AcceptHAProxyQuota = true
 		heartbeat.HostKey = hostKey
 		heartbeat.AcceptOverlayRole = true
+		heartbeat.AcceptOverlayProbe = true
 		var overlayGeneration uint64
 		if role != wire.OverlayOff {
-			if overlay == nil && time.Now().After(nextOverlayCheck) {
-				manager, err := openOverlay(dataContext, settings.Directory)
-				if err != nil {
-					nextOverlayCheck = time.Now().Add(5 * time.Second)
-					slog.Warn("prepare Tailscale relay", "error", err)
-				} else {
-					overlay = manager
-					engine.mu.Lock()
-					engine.overlay = manager
-					engine.mu.Unlock()
-				}
-			}
 			if overlay == nil {
-				heartbeat.Overlay = &wire.OverlayStatus{Error: "无法准备私网配置"}
-			} else {
-				if time.Now().After(nextOverlayCheck) {
-					port := 0
-					if role == wire.OverlayBoth || role == wire.OverlayExit {
-						port = settings.TailscalePort
-						if port == 0 {
-							port = wire.DefaultOverlayPort
-						}
-					}
-					if overlay.discovering.CompareAndSwap(false, true) {
-						overlayDiscovery.Go(func() {
-							defer overlay.discovering.Store(false)
-							overlay.discover(engine, port)
-						})
-					}
-					nextOverlayCheck = time.Now().Add(5 * time.Second)
-				}
-				status, generation, permissionRevision := overlay.snapshot()
-				heartbeat.Overlay = &status
-				overlayGeneration, heartbeat.OverlayRevision = generation, permissionRevision
+				overlay = openOverlay(dataContext, settings.Directory)
+				engine.mu.Lock()
+				engine.overlay = overlay
+				engine.mu.Unlock()
 			}
+			if time.Now().After(nextOverlayCheck) {
+				port := 0
+				if role == wire.OverlayBoth || role == wire.OverlayExit {
+					port = settings.TailscalePort
+					if port == 0 {
+						port = wire.DefaultOverlayPort
+					}
+				}
+				if overlay.discovering.CompareAndSwap(false, true) {
+					overlayDiscovery.Go(func() {
+						defer overlay.discovering.Store(false)
+						overlay.discover(engine, port)
+					})
+				}
+				nextOverlayCheck = time.Now().Add(5 * time.Second)
+			}
+			status, generation, permissionRevision := overlay.snapshot()
+			heartbeat.Overlay = &status
+			overlayGeneration, heartbeat.OverlayRevision = generation, permissionRevision
 		}
 		heartbeat.AcceptPortCheck = true
 		metrics.TCPConnections += int64(engine.proxy.connections)
@@ -605,12 +596,17 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 			if nextRole := reply.OverlayRole; nextRole != "" && nextRole != role {
 				role, nextOverlayCheck = nextRole, time.Time{}
 				overlayDiscovery.Wait()
-				if overlay != nil && (role == wire.OverlayOff || role == wire.OverlayEntry) {
-					overlay.deactivate()
+				if overlay != nil {
+					switch role {
+					case wire.OverlayOff:
+						overlay.deactivate()
+					case wire.OverlayEntry:
+						overlay.stopExit()
+					}
 				}
 				delay = min(delay, time.Second)
 			}
-			if overlay != nil {
+			if overlay != nil && (role == wire.OverlayBoth || role == wire.OverlayExit) {
 				overlay.syncPermissions(overlayGeneration, reply.OverlayRevision, reply.OverlayAccess)
 			}
 			if reverseClient != nil {
@@ -966,10 +962,15 @@ func (e *Engine) checkRuleRoutes(ctx context.Context, task wire.DiagnosticTask) 
 			if len(lane.Traces) != 0 {
 				trace := &lane.Traces[0]
 				route.Trace, route.Status = trace, "unreachable"
-				for _, step := range trace.Steps {
-					route.LatencyMS += step.LatencyMS
+				last := trace.Steps[len(trace.Steps)-1].Status
+				if trace.Total != nil {
+					route.LatencyMS, last = trace.Total.LatencyMS, trace.Total.Status
+				} else {
+					for _, step := range trace.Steps {
+						route.LatencyMS += step.LatencyMS
+					}
 				}
-				if trace.Steps[len(trace.Steps)-1].Status == "ok" {
+				if last == "ok" {
 					route.Status = "connected"
 				}
 			}
@@ -1022,32 +1023,41 @@ func probeRuleLinks(ctx context.Context, active *ruleRuntime, task wire.Diagnost
 	var checks sync.WaitGroup
 	for i := range lanes {
 		lane := &lanes[i]
+		if task.ProbeExit > 0 && active.rule.UsesOverlay() {
+			lane.paths = slices.DeleteFunc(slices.Clone(lane.paths), func(path *relay.Session) bool {
+				return active.rule.Overlay[path.FirstAddress()].Device != task.ProbeExit
+			})
+		}
 		if len(lane.paths) == 0 {
 			continue
 		}
 		checks.Go(func() {
 			for attempt := 0; attempt < samples && ctx.Err() == nil; attempt++ {
 				offset := uint64(max(0, task.ProbeOffset)) + uint64(attempt)
-				perTry, done := context.WithTimeout(ctx, 1100*time.Millisecond)
 				path := lane.paths[offset%uint64(len(lane.paths))]
-				target := targets[offset%uint64(len(targets))]
+				targetOffset, timeout := offset, 1100*time.Millisecond
+				overlay := active.rule.Overlay[path.FirstAddress()]
+				if overlay.Ticket != "" {
+					targetOffset, timeout = offset/uint64(len(lane.paths)), 2*time.Second
+				}
+				perTry, done := context.WithTimeout(ctx, timeout)
+				target := targets[targetOffset%uint64(len(targets))]
 				address := target
 				publicOnly := (lane.Lane == "primary" && active.rule.PublicTargets) || (lane.Lane == "backup" && active.rule.PublicBackupTargets)
-				overlay := active.rule.Overlay[path.FirstAddress()]
 				var pathMode string
 				if active.overlay != nil && overlay.Ticket != "" {
 					pathMode = active.overlay.pathMode(path.FirstAddress())
 				}
 				if overlay.DirectOnly && pathMode != "direct" {
-					hops := active.rule.Routes
-					if lane.Lane == "backup" {
-						hops = active.rule.Backup
+					targetPhase, totalPhase := "exit_dial", "forward_connect"
+					if lane.Network == "udp" {
+						targetPhase, totalPhase = "exit_echo", "forward_echo"
 					}
-					hop := hops[offset%uint64(len(hops))][0]
-					lane.Traces = append(lane.Traces, wire.RouteTrace{Target: target, Hops: 1, Steps: []wire.ProbeStep{
-						{GroupID: hop.GroupID, Transport: hop.Transport, OverlayMode: pathMode, Phase: "direct_policy", Status: "unknown"},
-						{Status: "skipped"},
-					}})
+					lane.Traces = append(lane.Traces, wire.RouteTrace{Target: target, Hops: 1, Exit: overlay.Device,
+						Total: &wire.ProbeStep{Phase: totalPhase, Status: "skipped"}, Steps: []wire.ProbeStep{
+							{OverlayMode: pathMode, Phase: "direct_policy", Status: "unknown"},
+							{Phase: targetPhase, Status: "skipped"},
+						}})
 					done()
 					continue
 				}
@@ -1064,6 +1074,7 @@ func probeRuleLinks(ctx context.Context, active *ruleRuntime, task wire.Diagnost
 					}
 				}
 				trace := path.ProbeAuthorized(perTry, lane.Network, address, active.rule.UDPProbe, overlay.Ticket)
+				trace.Exit = overlay.Device
 				if len(trace.Steps) > 1 {
 					trace.Steps[0].OverlayMode = pathMode
 				}

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,8 +49,11 @@ type overlayPeer struct {
 	directOnly bool
 }
 
+type overlayIdentity struct{ Cert, Key, Token string }
+
 type nodeOverlay struct {
 	ctx           context.Context
+	directory     string
 	localAPI      *http.Client
 	mu            sync.RWMutex
 	active        map[string]overlayPermission
@@ -61,6 +65,7 @@ type nodeOverlay struct {
 	paths         map[string]string
 	seen          time.Time
 	pinging       atomic.Bool
+	stopPing      context.CancelFunc
 	discovering   atomic.Bool
 	routeRevision string
 	routePeers    []overlayPeer
@@ -68,11 +73,11 @@ type nodeOverlay struct {
 	listener      net.Listener
 	stopListener  context.CancelFunc
 	status        wire.OverlayStatus
-	identity      struct{ Cert, Key, Token string }
+	identity      overlayIdentity
 }
 
-func openOverlay(ctx context.Context, directory string) (*nodeOverlay, error) {
-	o := &nodeOverlay{ctx: ctx}
+func openOverlay(ctx context.Context, directory string) *nodeOverlay {
+	o := &nodeOverlay{ctx: ctx, directory: directory}
 	if runtime.GOOS == "linux" {
 		transport := &http.Transport{IdleConnTimeout: 15 * time.Second,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -82,23 +87,36 @@ func openOverlay(ctx context.Context, directory string) (*nodeOverlay, error) {
 			return http.ErrUseLastResponse
 		}}
 	}
-	path := filepath.Join(directory, "tailscale-relay.json")
-	err := fromFile(path, &o.identity)
-	if err == nil {
-		return o, nil
+	return o
+}
+
+func (o *nodeOverlay) loadIdentity() error {
+	if o.identity.Token != "" {
+		return nil
 	}
-	if !os.IsNotExist(err) {
-		return nil, err
+	path := filepath.Join(o.directory, "tailscale-relay.json")
+	var identity overlayIdentity
+	if err := fromFile(path, &identity); !os.IsNotExist(err) {
+		if err != nil {
+			return err
+		}
+		if len(identity.Token) != 52 || identity.Cert == "" || identity.Key == "" {
+			return errors.New("invalid relay identity")
+		}
+		o.identity = identity
+		return nil
 	}
-	o.identity.Cert, o.identity.Key, err = certificate.SelfSigned("hopx-overlay.invalid:1")
+	var err error
+	identity.Cert, identity.Key, err = certificate.SelfSigned("hopx-overlay.invalid:1")
 	if err != nil {
-		return nil, err
+		return err
 	}
-	o.identity.Token = rand.Text() + rand.Text()
-	if err = toFile(path, &o.identity); err != nil {
-		return nil, err
+	identity.Token = rand.Text() + rand.Text()
+	if err = toFile(path, &identity); err != nil {
+		return err
 	}
-	return o, nil
+	o.identity = identity
+	return nil
 }
 
 type tailscaleStatus struct {
@@ -112,15 +130,23 @@ type tailscaleStatus struct {
 	}
 }
 
-func (o *nodeOverlay) readStatus(ctx context.Context, status *tailscaleStatus) error {
+func (o *nodeOverlay) readStatus(ctx context.Context, status *tailscaleStatus, peers bool) error {
 	if o.localAPI == nil {
-		raw, err := exec.CommandContext(ctx, "tailscale", "status", "--json").Output()
+		args := []string{"status", "--json"}
+		if !peers {
+			args = append(args, "--peers=false")
+		}
+		raw, err := exec.CommandContext(ctx, "tailscale", args...).Output()
 		if err != nil {
 			return err
 		}
 		return json.Unmarshal(raw, status)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://local-tailscaled.sock/localapi/v0/status", nil)
+	endpoint := "http://local-tailscaled.sock/localapi/v0/status"
+	if !peers {
+		endpoint += "?peers=false"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
 	}
@@ -135,16 +161,55 @@ func (o *nodeOverlay) readStatus(ctx context.Context, status *tailscaleStatus) e
 	return json.NewDecoder(io.LimitReader(reply.Body, 16<<20)).Decode(status)
 }
 
+func (o *nodeOverlay) ping(ctx context.Context, address string) {
+	if o.localAPI == nil {
+		_ = exec.CommandContext(ctx, "tailscale", "ping", "--c=1", "--timeout=1s", address).Run()
+		return
+	}
+	query := url.Values{"ip": {address}, "type": {"disco"}, "size": {"0"}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://local-tailscaled.sock/localapi/v0/ping?"+query.Encode(), nil)
+	if err != nil {
+		return
+	}
+	if reply, err := o.localAPI.Do(req); err == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(reply.Body, 4096))
+		reply.Body.Close()
+	}
+}
+
+func (o *nodeOverlay) refreshRoutePeers(engine *Engine) {
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if o.routeRevision != engine.applied {
+		o.routeRevision = engine.applied
+		peers := make(map[string]bool)
+		for _, active := range engine.activeRules {
+			for addr, route := range active.rule.Overlay {
+				host, _, err := net.SplitHostPort(addr)
+				if err == nil && wire.TailscaleAddress(host) {
+					peers[host] = peers[host] || route.DirectOnly
+				}
+			}
+		}
+		o.routePeers = make([]overlayPeer, 0, len(peers))
+		for host, direct := range peers {
+			o.routePeers = append(o.routePeers, overlayPeer{host, direct})
+		}
+		slices.SortFunc(o.routePeers, func(a, b overlayPeer) int { return strings.Compare(a.address, b.address) })
+	}
+}
+
 func (o *nodeOverlay) discover(engine *Engine, port int) {
 	ctx, cancel := context.WithTimeout(o.ctx, 2*time.Second)
 	defer cancel()
+	o.refreshRoutePeers(engine)
 	var status tailscaleStatus
-	err := o.readStatus(ctx, &status)
+	err := o.readStatus(ctx, &status, len(o.routePeers) > 0)
 	o.mu.RLock()
 	previous, seen := o.status, o.seen
 	o.mu.RUnlock()
 	next := wire.OverlayStatus{AcceptMeterV2: true}
-	paths := map[string]string{}
+	var paths map[string]string
 	switch {
 	case err != nil:
 		if o.ctx.Err() == nil && previous.Address != "" && time.Since(seen) < 20*time.Second && ownsTailscaleAddress(previous.Address) {
@@ -164,53 +229,49 @@ func (o *nodeOverlay) discover(engine *Engine, port int) {
 				break
 			}
 		}
-		for _, peer := range status.Peer {
-			mode := ""
-			switch {
-			case peer.CurAddr != "":
-				mode = "direct"
-			case peer.PeerRelay != "":
-				mode = "peer-relay"
-			case peer.Active && peer.Relay != "":
-				mode = "derp"
-			}
-			for _, addr := range peer.TailscaleIPs {
-				if address, err := netip.ParseAddr(addr); err == nil && mode != "" {
-					paths[address.String()] = mode
-				}
-			}
-		}
 		if next.Address == "" {
 			next.Error = "等待系统 Tailscale 私网地址"
+		} else if len(o.routePeers) != 0 {
+			paths = make(map[string]string)
+			for _, peer := range status.Peer {
+				mode := ""
+				switch {
+				case peer.CurAddr != "":
+					mode = "direct"
+				case peer.PeerRelay != "":
+					mode = "peer-relay"
+				case peer.Active && peer.Relay != "":
+					mode = "derp"
+				default:
+					continue
+				}
+				for _, addr := range peer.TailscaleIPs {
+					address, err := netip.ParseAddr(addr)
+					if err != nil {
+						continue
+					}
+					host := address.String()
+					if _, found := slices.BinarySearchFunc(o.routePeers, host, func(peer overlayPeer, host string) int {
+						return strings.Compare(peer.address, host)
+					}); found {
+						paths[host] = mode
+					}
+				}
+			}
 		}
 	}
 	identityChanged := previous.Address != next.Address || previous.Tailnet != next.Tailnet
-	next.Peers = make(map[string]string)
-	engine.mu.Lock()
-	if o.routeRevision != engine.applied {
-		o.routeRevision = engine.applied
-		peers := make(map[string]bool)
-		for _, active := range engine.activeRules {
-			for addr, route := range active.rule.Overlay {
-				host, _, err := net.SplitHostPort(addr)
-				if err == nil && wire.TailscaleAddress(host) {
-					peers[host] = peers[host] || route.DirectOnly
-				}
-			}
-		}
-		o.routePeers = o.routePeers[:0]
-		for host, direct := range peers {
-			o.routePeers = append(o.routePeers, overlayPeer{host, direct})
-		}
-		slices.SortFunc(o.routePeers, func(a, b overlayPeer) int { return strings.Compare(a.address, b.address) })
+	if len(paths) <= 128 {
+		next.Peers = paths
+	} else {
+		next.Peers = make(map[string]string, 128)
 	}
-	engine.mu.Unlock()
-	pending := make([]string, 0)
+	var pending []string
 	for _, peer := range o.routePeers {
-		if len(next.Peers) < 128 && paths[peer.address] != "" {
+		if len(paths) > 128 && len(next.Peers) < 128 && paths[peer.address] != "" {
 			next.Peers[peer.address] = paths[peer.address]
 		}
-		if peer.directOnly && paths[peer.address] != "direct" {
+		if next.Address != "" && peer.directOnly && paths[peer.address] != "direct" {
 			pending = append(pending, peer.address)
 		}
 	}
@@ -218,6 +279,10 @@ func (o *nodeOverlay) discover(engine *Engine, port int) {
 	if identityChanged {
 		o.generation++
 		o.applyPermissions(time.Now(), "", nil)
+		if o.stopPing != nil {
+			o.stopPing()
+			o.stopPing = nil
+		}
 	}
 	// Keep the listener attached to the private address even on a dual-role host.
 	if o.listener != nil && (identityChanged || port == 0) {
@@ -225,18 +290,26 @@ func (o *nodeOverlay) discover(engine *Engine, port int) {
 	}
 	if next.Address != "" && port != 0 {
 		if o.listener == nil {
-			address := net.JoinHostPort(next.Address, strconv.Itoa(port))
-			listenerContext, stop := context.WithCancel(o.ctx)
-			o.listener, err = relay.ListenOverlay(listenerContext, address, o.identity.Cert, o.identity.Key, o.identity.Token, engine.slots, engine.meterTarget, o.authorize)
-			if err != nil {
-				stop()
-				next.Error = "私网端口监听失败，请检查端口是否被占用"
+			if err := o.loadIdentity(); err != nil {
+				next.Error = "无法准备私网中继证书"
 			} else {
-				o.stopListener = stop
+				address := net.JoinHostPort(next.Address, strconv.Itoa(port))
+				listenerContext, stop := context.WithCancel(o.ctx)
+				o.listener, err = relay.ListenOverlay(listenerContext, address, o.identity.Cert, o.identity.Key, o.identity.Token, engine.slots, engine.meterTarget, o.authorize)
+				if err != nil {
+					stop()
+					next.Error = "私网监听启动失败，请检查端口和证书"
+				} else {
+					o.stopListener = stop
+				}
 			}
 		}
 		if o.listener != nil {
-			next.Hop = &wire.Hop{Addr: o.listener.Addr().String(), AdvertisedAddr: "hopx-overlay.invalid:1", Cert: o.identity.Cert, Token: o.identity.Token, Transport: "tls-mux"}
+			if !identityChanged && previous.Hop != nil {
+				next.Hop = previous.Hop
+			} else {
+				next.Hop = &wire.Hop{Addr: o.listener.Addr().String(), AdvertisedAddr: "hopx-overlay.invalid:1", Cert: o.identity.Cert, Token: o.identity.Token, Transport: "tls-mux"}
+			}
 		}
 	}
 	if !identityChanged && (previous.Hop == nil) != (next.Hop == nil) {
@@ -244,20 +317,28 @@ func (o *nodeOverlay) discover(engine *Engine, port int) {
 		o.applyPermissions(time.Now(), "", nil)
 	}
 	o.paths, o.seen, o.status = paths, time.Now(), next
-	o.mu.Unlock()
 	if len(pending) > 0 && o.pinging.CompareAndSwap(false, true) {
 		start := o.probeCursor % len(pending)
 		count := min(4, len(pending))
 		o.probeCursor = (start + count) % len(pending)
+		probeCtx, stop := context.WithCancel(o.ctx)
+		o.stopPing = stop
 		go func() {
-			defer o.pinging.Store(false)
-			for i := 0; i < count; i++ {
-				ctx, cancel := context.WithTimeout(o.ctx, 1500*time.Millisecond)
-				_ = exec.CommandContext(ctx, "tailscale", "ping", "--c=1", "--timeout=1s", pending[(start+i)%len(pending)]).Run()
+			defer func() {
+				stop()
+				o.mu.Lock()
+				o.stopPing = nil
+				o.pinging.Store(false)
+				o.mu.Unlock()
+			}()
+			for i := 0; i < count && probeCtx.Err() == nil; i++ {
+				ctx, cancel := context.WithTimeout(probeCtx, 1500*time.Millisecond)
+				o.ping(ctx, pending[(start+i)%len(pending)])
 				cancel()
 			}
 		}()
 	}
+	o.mu.Unlock()
 }
 
 func (o *nodeOverlay) closeListener() {
@@ -272,15 +353,31 @@ func (o *nodeOverlay) closeListener() {
 func (o *nodeOverlay) deactivate() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.generation++
-	o.applyPermissions(time.Now(), "", nil)
-	o.closeListener()
+	o.stopExitLocked()
+	if o.stopPing != nil {
+		o.stopPing()
+		o.stopPing = nil
+	}
 	if o.localAPI != nil {
 		o.localAPI.CloseIdleConnections()
 	}
 	o.status = wire.OverlayStatus{}
 	o.paths, o.seen = nil, time.Time{}
 	o.routePeers, o.routeRevision = nil, ""
+}
+
+func (o *nodeOverlay) stopExit() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.stopExitLocked()
+}
+
+func (o *nodeOverlay) stopExitLocked() {
+	o.generation++
+	o.applyPermissions(time.Now(), "", nil)
+	o.closeListener()
+	o.status.Hop = nil
+	o.identity = overlayIdentity{}
 }
 
 func ownsTailscaleAddress(address string) bool {
@@ -346,18 +443,17 @@ func (o *nodeOverlay) applyPermissions(now time.Time, revision string, access []
 	}
 	o.lease = now.Add(30 * time.Second)
 	o.revision = revision
-	if o.timer != nil {
-		o.timer.Stop()
-	}
 	if unchanged {
+		// The existing timer wakes no later than the renewed lease and rechecks both deadlines.
 		if !now.Before(o.nextExpiry) {
 			o.expirePermissions(now)
-		} else {
-			o.scheduleExpiry()
 		}
 		return
 	}
-	next := make(map[string]overlayPermission, len(access))
+	var next map[string]overlayPermission
+	if len(access) > 0 {
+		next = make(map[string]overlayPermission, len(access))
+	}
 	for _, current := range access {
 		if current.Expires <= now.Unix() {
 			continue
@@ -397,23 +493,29 @@ func (o *nodeOverlay) expirePermissions(now time.Time) {
 }
 
 func (o *nodeOverlay) scheduleExpiry() {
+	if o.timer != nil {
+		o.timer.Stop()
+		o.timer = nil
+	}
 	if len(o.active) > 0 {
-		lease := o.lease
-		deadline := lease
+		deadline := o.lease
 		if o.nextExpiry.Before(deadline) {
 			deadline = o.nextExpiry
 		}
-		o.timer = time.AfterFunc(time.Until(deadline), func() {
+		var timer *time.Timer
+		timer = time.AfterFunc(time.Until(deadline), func() {
 			o.mu.Lock()
 			defer o.mu.Unlock()
-			if o.lease == lease {
+			if o.timer == timer {
+				o.timer = nil
 				o.expirePermissions(time.Now())
 			}
 		})
+		o.timer = timer
 	}
 }
 
-func (o *nodeOverlay) authorize(ctx context.Context, source net.Addr, ticket, network, address string) (relay.AuthorizedTarget, error) {
+func (o *nodeOverlay) authorize(ctx context.Context, source net.Addr, ticket, network, address string, onAuthorized func() error) (relay.AuthorizedTarget, error) {
 	if source == nil {
 		return relay.AuthorizedTarget{}, errors.New("overlay source unavailable")
 	}
@@ -428,6 +530,11 @@ func (o *nodeOverlay) authorize(ctx context.Context, source net.Addr, ticket, ne
 	if !valid || err != nil || ip.Unmap().String() != permission.Source ||
 		(permission.Network != "both" && permission.Network != network) || !slices.Contains(permission.Targets, address) {
 		return relay.AuthorizedTarget{}, errors.New("overlay target authorization denied")
+	}
+	if onAuthorized != nil {
+		if err := onAuthorized(); err != nil {
+			return relay.AuthorizedTarget{}, err
+		}
 	}
 	route := relay.AuthorizedTarget{Address: address, Meter: permission.Meter, Lifetime: permission.Context}
 	if permission.PublicOnly {

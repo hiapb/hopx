@@ -221,11 +221,12 @@ func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSinc
 	for _, item := range pending {
 		devices := nodes[item.entry]
 		var node int64
-		compiled := false
+		compiled, overlay := false, false
 		offset := item.at / item.interval
 		for index := range devices {
 			candidate := devices[(int(offset%int64(len(devices)))+index)%len(devices)].ID
-			if _, found := ruleInConfig(configs[candidate], item.rule); !found {
+			forward, found := ruleInConfig(configs[candidate], item.rule)
+			if !found {
 				continue
 			}
 			compiled = true
@@ -233,6 +234,7 @@ func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSinc
 				continue
 			}
 			node = candidate
+			overlay = forward.UsesOverlay()
 			if candidate != item.lastNode {
 				break
 			}
@@ -245,6 +247,10 @@ func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSinc
 		}
 		if node == 0 {
 			continue
+		}
+		if overlay {
+			// Advance the exit/target index after cycling through the entrances.
+			offset /= int64(len(devices))
 		}
 		task := wire.DiagnosticTask{ID: token(), RuleID: item.rule, Revision: configs[node].Revision, ProbeSamples: 1, ProbeOffset: offset}
 		issued, err := s.issueRuleProbe(ctx, item, node, task, now)

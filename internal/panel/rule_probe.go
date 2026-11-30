@@ -29,20 +29,28 @@ func boundedProbeLinks(links []wire.LinkProbe, attempts int) []wire.LinkProbe {
 		}
 		seen[key] = true
 		for _, trace := range link.Traces {
-			if trace.Hops < 0 || trace.Hops > 8 || len(trace.Steps) != trace.Hops+1 || len(trace.Target) > 300 {
+			if trace.Hops < 0 || trace.Hops > 8 || trace.Exit < 0 || len(trace.Steps) != trace.Hops+1 || len(trace.Target) > 300 {
 				return nil
 			}
 			for _, step := range trace.Steps {
-				if step.GroupID < 0 || step.LatencyMS < 0 || step.LatencyMS > 6000 ||
-					len(step.Transport) > 12 || len(step.Phase) > 20 ||
-					!slices.Contains([]string{"", "direct", "peer-relay", "derp"}, step.OverlayMode) ||
-					!slices.Contains([]string{"ok", "failed", "skipped", "unknown"}, step.Status) {
+				if !validProbeStep(step) {
 					return nil
 				}
+			}
+			if total := trace.Total; total != nil && (trace.Hops != 1 || !validProbeStep(*total) || total.GroupID != 0 ||
+				total.OverlayMode != "" || total.Transport != "" ||
+				(total.Phase != "forward_connect" && total.Phase != "forward_echo")) {
+				return nil
 			}
 		}
 	}
 	return links
+}
+
+func validProbeStep(step wire.ProbeStep) bool {
+	return step.GroupID >= 0 && step.LatencyMS >= 0 && step.LatencyMS <= 6000 && len(step.Transport) <= 12 && len(step.Phase) <= 20 &&
+		slices.Contains([]string{"", "direct", "peer-relay", "derp"}, step.OverlayMode) &&
+		slices.Contains([]string{"ok", "failed", "skipped", "unknown"}, step.Status)
 }
 
 type probeStats struct {
@@ -97,10 +105,11 @@ type probeHistorySegment struct {
 }
 
 type probeHistoryLane struct {
-	Network  string                `json:"network"`
-	Lane     string                `json:"lane"`
-	Points   []probeHistoryPoint   `json:"points"`
-	Segments []probeHistorySegment `json:"segments"`
+	Network     string                `json:"network"`
+	Lane        string                `json:"lane"`
+	Measurement string                `json:"measurement,omitempty"`
+	Points      []probeHistoryPoint   `json:"points"`
+	Segments    []probeHistorySegment `json:"segments"`
 	probeStats
 }
 
@@ -134,6 +143,7 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 		fail(w, 403, "当前账号无权使用此入口")
 		return
 	}
+	hideTopology := !u.Admin && group.Kind == "overlay"
 	duration, resolution := int64(3600), interval
 	switch r.URL.Query().Get("range") {
 	case "", "live":
@@ -238,7 +248,7 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 		points   map[int64]*probeStats
 		segments map[segmentKey]*segmentHistory
 	}
-	lanes := make(map[[2]string]*history)
+	lanes := make(map[[3]string]*history)
 	for _, sample := range samples {
 		if sample.interval == 0 {
 			// Imported history only has a receipt time. Keep it unless a fixed
@@ -267,10 +277,16 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 			return
 		}
 		for _, link := range links {
-			key := [2]string{link.Network, link.Lane}
+			measurement := ""
+			if slices.ContainsFunc(link.Traces, func(trace wire.RouteTrace) bool { return trace.Total != nil }) {
+				measurement = "line"
+			} else if group.Kind == "overlay" {
+				measurement = "legacy"
+			}
+			key := [3]string{link.Network, link.Lane, measurement}
 			lane := lanes[key]
 			if lane == nil {
-				lane = &history{probeHistoryLane: probeHistoryLane{Network: key[0], Lane: key[1]},
+				lane = &history{probeHistoryLane: probeHistoryLane{Network: key[0], Lane: key[1], Measurement: measurement},
 					points: make(map[int64]*probeStats), segments: make(map[segmentKey]*segmentHistory)}
 				lanes[key] = lane
 			}
@@ -290,6 +306,9 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 				var latency int64
 				for i, step := range trace.Steps {
 					target := i == len(trace.Steps)-1
+					if hideTopology || !u.Admin && (trace.Total != nil || step.OverlayMode != "" || step.Phase == "direct_policy") {
+						step.GroupID, step.Transport = 0, ""
+					}
 					groupKey := segmentKey{i, step.GroupID, step.Transport, target}
 					stats := lane.segments[groupKey]
 					if stats == nil {
@@ -319,6 +338,9 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 					}
 				}
 				if link.MeasuresTarget {
+					if trace.Total != nil {
+						status, latency = trace.Total.Status, trace.Total.LatencyMS
+					}
 					lane.add(status, latency)
 					point.add(status, latency)
 				}
@@ -355,21 +377,23 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 	}
 	for _, network := range []string{"tcp", "udp"} {
 		for _, name := range []string{"primary", "backup"} {
-			lane := lanes[[2]string{network, name}]
-			if lane == nil {
-				continue
-			}
-			lane.Points = series(lane.points)
-			for key, value := range lane.segments {
-				lane.Segments = append(lane.Segments, probeHistorySegment{
-					Index: key.index, GroupID: key.groupID, Transport: key.transport, Target: key.target,
-					Points: series(value.points), probeStats: value.probeStats,
+			for _, measurement := range []string{"line", "", "legacy"} {
+				lane := lanes[[3]string{network, name, measurement}]
+				if lane == nil {
+					continue
+				}
+				lane.Points = series(lane.points)
+				for key, value := range lane.segments {
+					lane.Segments = append(lane.Segments, probeHistorySegment{
+						Index: key.index, GroupID: key.groupID, Transport: key.transport, Target: key.target,
+						Points: series(value.points), probeStats: value.probeStats,
+					})
+				}
+				slices.SortFunc(lane.Segments, func(a, b probeHistorySegment) int {
+					return cmp.Or(cmp.Compare(a.Index, b.Index), cmp.Compare(a.GroupID, b.GroupID), cmp.Compare(a.Transport, b.Transport))
 				})
+				result = append(result, lane.probeHistoryLane)
 			}
-			slices.SortFunc(lane.Segments, func(a, b probeHistorySegment) int {
-				return cmp.Or(cmp.Compare(a.Index, b.Index), cmp.Compare(a.GroupID, b.GroupID), cmp.Compare(a.Transport, b.Transport))
-			})
-			result = append(result, lane.probeHistoryLane)
 		}
 	}
 	respond(w, 200, map[string]any{"lanes": result, "latest": latest, "start": start, "end": end, "interval": interval,

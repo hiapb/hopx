@@ -272,7 +272,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
     description: [
       group.kind === "chain" ? "链式出口" : group.owner ? "自有出口" : "",
       ["relay", "exit", "both"].includes(group.kind) ? "GOST · " + relayModeLabel(group.relayMode) : "",
-      group.onlineDevices === 0 ? "无在线节点" : "",
+      group.overlayEnabled === false ? "线路已暂停" : group.onlineDevices === 0 ? "无在线节点" : "",
     ].filter(Boolean).join(" · "),
   });
   const renderGroupOption = ({ data }: { data: { label: string; displayLabel?: ReactNode; description?: string } }) => (
@@ -335,9 +335,11 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
         {groupLabel(id, index === path.length - 1)}
       </span>)}
     </span>;
-  const describeRuleExit = (rule: Rule) => groupsByID.get(rule.entry)?.kind === "overlay"
-    ? <span className="rule-group-label">自动分配</span>
-    : pathWithRatio(rule.path, rule.routeRepair?.path);
+  const describeRuleExit = (rule: Rule) => {
+    const entry = groupsByID.get(rule.entry);
+    if (entry?.kind === "overlay") return user.admin ? "自动分配" : null;
+    return pathWithRatio(rule.path, rule.routeRepair?.path);
+  };
   const connectionAddresses = (rule: Rule) => {
     if (!rule.entry) return [];
     const raw = groups.value.find(group => group.id === rule.entry)?.connectHost || "";
@@ -355,6 +357,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
         : rule.protocol === "haproxy-both" ? "HAProxy TCP + UDP"
         : (rule.effectiveNetwork || rule.protocol).replace("both", "TCP + UDP").toUpperCase();
   const detail = list.value.find((rule) => rule.id === detailID);
+  const detailExit = detail && describeRuleExit(detail);
 
   function resetPage() {
     setBefore("");
@@ -902,11 +905,12 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
               width: narrow ? 220 : undefined,
               render: (_, r) => {
                 const targets = r.targets ?? [];
+                const exit = r.tlsShared ? "按 SNI 分流" : r.protocol === "haproxy-tcp" ? "HAProxy 直出" : describeRuleExit(r);
                 return <div className="rule-cell">
                   {r.protocol === "haproxy-both" ? <>
                     <span className="data-title">TCP · HAProxy 直出</span>
                     <span className="data-secondary">UDP · {pathWithRatio(r.path, r.routeRepair?.path)}</span>
-                  </> : <span className="data-title">{r.tlsShared ? "按 SNI 分流" : r.protocol === "haproxy-tcp" ? "HAProxy 直出" : describeRuleExit(r)}</span>}
+                  </> : exit && <span className="data-title">{exit}</span>}
                   {narrow ? <>
                     {targets.slice(0, 2).map((target, index) => <span className="data-secondary mono table-address" key={index}>{target}</span>)}
                     {targets.length > 2 && <button type="button" className="button-link rule-cell-link" onClick={() => setDetailID(r.id)}>
@@ -1118,7 +1122,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
               {detail.protocol === "haproxy-tcp" || detail.protocol === "haproxy-both" ? <>
                 <dl><dt>TCP 路径</dt><dd>HAProxy 直连目标</dd></dl>
                 {detail.protocol === "haproxy-both" && <dl><dt>UDP 路径</dt><dd>{pathWithRatio(detail.path, detail.routeRepair?.path)}</dd></dl>}
-              </> : <dl><dt>出口</dt><dd>{describeRuleExit(detail)}</dd></dl>}
+              </> : detailExit && <dl><dt>出口</dt><dd>{detailExit}</dd></dl>}
               {(!!detail.backupPath?.length || detail.routeRepair?.backupPath) && <dl><dt>{detail.protocol === "haproxy-both" ? "UDP 备用路径" : "备用链路"}</dt><dd>{pathWithRatio(detail.backupPath, detail.routeRepair?.backupPath)}</dd></dl>}
               <dl><dt>入站流量</dt><dd>{bytes(traffic?.rules[detail.id]?.[0] ?? detail.in)}</dd></dl>
               <dl><dt>出站流量</dt><dd>{bytes(traffic?.rules[detail.id]?.[1] ?? detail.out)}</dd></dl>
@@ -1269,7 +1273,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
               </div>}
           </div>}
           {chosenEntry && (confirmWithoutPrimary || confirmWithoutBackup) && <Form.Item name="confirmRoute" valuePropName="checked" preserve={false}>
-            <Checkbox>确认{[confirmWithoutPrimary && "由入口直出", confirmWithoutBackup && "取消备用出口"].filter(Boolean).join("并")}</Checkbox>
+            <Checkbox>确认{overlayEntry ? "按所选线路转发" : [confirmWithoutPrimary && "由入口直出", confirmWithoutBackup && "取消备用出口"].filter(Boolean).join("并")}</Checkbox>
           </Form.Item>}
           <Button className="editor-disclosure" type="text"
             icon={<ChevronDown size={15} className={advanced ? "rotate" : undefined} />}

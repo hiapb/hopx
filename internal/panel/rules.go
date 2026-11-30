@@ -881,7 +881,7 @@ func validRule(tx *sql.Tx, u User, rule *wire.Rule) error {
 	if g.Kind == "overlay" && rule.Enabled {
 		var enabled bool
 		if err := tx.QueryRow("SELECT enabled FROM overlay_lines WHERE group_id=?", g.ID).Scan(&enabled); err != nil || !enabled {
-			return errors.New("组网线路已暂停")
+			return errors.New("入口线路已暂停")
 		}
 	}
 	if !g.AllowsIngress(*rule) {
@@ -1363,7 +1363,7 @@ func (s *Server) applyRuleBatch(ctx context.Context, u User, input *ruleBatch, v
 							return nil, 500, err
 						}
 						if !ready {
-							return nil, 409, errors.New("组网线路已暂停")
+							return nil, 409, errors.New("入口线路已暂停")
 						}
 						var rule wire.Rule
 						if err := json.Unmarshal(raw, &rule); err != nil {

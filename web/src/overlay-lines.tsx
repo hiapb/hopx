@@ -94,12 +94,18 @@ export default function OverlayLines() {
       {entry === undefined || !exits.length ? <span className="muted">等待配置入口和出口</span> : exits.map(({ device: exit }) => {
         const from = devices.get(entry);
         const to = devices.get(exit);
-        const mode = from?.online && to?.online && to.address ? from.peers?.[to.address] : undefined;
+        const online = from?.online && to?.online;
+        const differentTailnet = from?.tailnet && to?.tailnet && from.tailnet !== to.tailnet;
+        const sameAddress = from?.address && from.address === to?.address;
+        const ready = from?.address && to?.address && to.exitReady;
+        const mode = online && ready && to.address && !differentTailnet && !sameAddress ? from.peers?.[to.address] : undefined;
+        const status = !online ? "离线" : differentTailnet ? "私网不同" : sameAddress ? "同一私网地址"
+          : !ready ? "待准备" : mode ? pathLabels[mode] : "待采样";
         return <div className="overlay-path" key={entry + "/" + exit}>
           <span>{name(entry)} <ArrowRight size={13} /> {name(exit)}</span>
-          <Tag color={mode === "direct" ? "success" : mode ? "processing" : "default"}>
-            {mode ? pathLabels[mode] : !from?.online || !to?.online ? "离线" : !from.address || !to.exitReady ? "待准备" : "待采样"}
-          </Tag>
+          <Tooltip title={status === "待准备" ? from?.error || to?.error : undefined}>
+            <Tag color={mode === "direct" ? "success" : mode ? "processing" : "default"}>{status}</Tag>
+          </Tooltip>
         </div>;
       })}
     </div>;
@@ -186,7 +192,7 @@ export default function OverlayLines() {
         <footer>
           <Space wrap size={6}>
             <TrafficRatio ratio={line.ratio} />
-            <span className="muted">{line.directOnly ? "仅直连" : "允许中继"} · {line.userGroups.length ? line.userGroups.map(id => groups.value.find(group => group.id === id)?.name ?? "用户组 " + id).join("、") : "仅管理员"}</span>
+            <span className="muted">{line.directOnly ? "Tailscale 仅直连" : "Tailscale 允许中继"} · {line.userGroups.length ? line.userGroups.map(id => groups.value.find(group => group.id === id)?.name ?? "用户组 " + id).join("、") : "仅管理员"}</span>
           </Space>
           <Space size={6}>
             <Popover content={() => linePaths(line)} title="组网链路" trigger="click" destroyOnHidden>
@@ -263,7 +269,7 @@ export default function OverlayLines() {
                 options={options("backup", [...entries, ...exits])} placeholder="选择备用出口" notFoundContent="暂无可选出口" />
             </Form.Item>}
             <Form.Item name="connectHost" label="统一接入地址"><Input allowClear placeholder="可选，填写已有的公网接入域名" /></Form.Item>
-            <Form.Item name="directOnly" valuePropName="checked"><Checkbox>新连接仅选已确认直连的出口</Checkbox></Form.Item>
+            <Form.Item name="directOnly" valuePropName="checked"><Checkbox>Tailscale 仅使用已确认直连的出口</Checkbox></Form.Item>
           </div>
         </details>
         <div className="overlay-options"><Form.Item name="enabled" label="启用线路" valuePropName="checked"><Switch /></Form.Item></div>

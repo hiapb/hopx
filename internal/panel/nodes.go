@@ -1257,6 +1257,7 @@ func (s *Server) syncNode(w http.ResponseWriter, r *http.Request) {
 	d := wire.Device{ID: id, GroupID: group, Version: input.Version, OS: input.OS, Arch: input.Arch, Revision: input.Revision, ApplyError: input.ApplyError, UpdateError: input.UpdateError, LastSeen: time.Now(), Online: true, Metrics: input.Metrics, AcceptRuleProbe: input.AcceptRuleProbe, AcceptPing: input.AcceptPing}
 	d.AcceptRouteProbe = input.AcceptRouteProbe
 	d.AcceptLinkProbe = input.AcceptLinkProbe
+	d.AcceptOverlayProbe = input.AcceptOverlayProbe
 	d.AcceptHAProxy = input.AcceptHAProxy
 	d.AcceptHAProxyHandoff = input.AcceptHAProxyHandoff
 	d.AcceptPortCheck = input.AcceptPortCheck

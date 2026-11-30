@@ -161,6 +161,88 @@ func TestOverlayLineProjectsSharedNodesAndPreservesBilling(t *testing.T) {
 	if len(groups) != 1 || groups[0].ID != line.ID || groups[0].ConnectHost != "8.8.8.8" || groups[0].Ratio != 2000 {
 		t.Fatalf("bad visible line: %+v", groups)
 	}
+	var memberRule wire.Rule
+	testRequest(t, member, "POST", base+"/rules", nil, wire.Rule{Name: "Member forwarding", Entry: line.ID, Port: 19082,
+		Enabled: true, Targets: []string{"8.8.8.8:80"}}, 200, &memberRule)
+	s.configMu.Lock()
+	delete(s.configs, line.ID)
+	s.configMu.Unlock()
+	entryDevice := s.devices[1]
+	entry, _, err = s.projectOverlay(entryDevice, cachedConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	entryDevice.Revision, entryDevice.AcceptRouteProbe, entryDevice.AcceptLinkProbe = entry.value.Revision, true, true
+	entryDevice.AcceptOverlayProbe = true
+	s.devices[1] = entryDevice
+	s.mu.Unlock()
+	trace := wire.RouteTrace{Target: memberRule.Targets[0], Hops: 1, Reached: 2, Steps: []wire.ProbeStep{
+		{GroupID: 3, Transport: "tls-mux", OverlayMode: "derp", Status: "ok", Phase: "relay_connect", LatencyMS: 4},
+		{Status: "ok", Phase: "tcp_connect", LatencyMS: 5},
+	}}
+	links := []wire.LinkProbe{{Network: "tcp", Lane: "primary", MeasuresTarget: true, Traces: []wire.RouteTrace{trace}}}
+	now := time.Now()
+	if err := s.saveManualRuleProbe(t.Context(), probeKey(memberRule.ID, 300, now.Add(-10*time.Minute)), line.ID, links); err != nil {
+		t.Fatal(err)
+	}
+	trace.Total = &wire.ProbeStep{Status: "ok", Phase: "forward_connect", LatencyMS: 13}
+	trace.Exit = 3
+	trace.Steps[0].Phase, trace.Steps[1].Phase = "line_rtt", "exit_dial"
+	links[0].Traces[0] = trace
+	if err := s.saveManualRuleProbe(t.Context(), probeKey(memberRule.ID, 300, now.Add(-5*time.Minute)), line.ID, links); err != nil {
+		t.Fatal(err)
+	}
+	diagnosticURL := fmt.Sprintf("%s/rules/%d/diagnose", base, memberRule.ID)
+	testRequest(t, member, "POST", diagnosticURL+"?detail=1&node=1&exit=3", nil, nil, 403, nil)
+	for _, client := range []*http.Client{member, admin} {
+		probeURL, selected := diagnosticURL+"?detail=1", int64(0)
+		if client == admin {
+			probeURL, selected = probeURL+"&node=1&exit=3", 3
+		}
+		go func() {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) && t.Context().Err() == nil {
+				if task := s.pollDiagnostic(1, nil); task != nil && task.RuleID == memberRule.ID && task.ProbeSamples > 0 {
+					if task.ProbeExit != selected {
+						t.Errorf("wrong exit in the node task: %d, want %d", task.ProbeExit, selected)
+					}
+					s.pollDiagnostic(1, &wire.DiagnosticResult{ID: task.ID, RuleStatus: "running", Links: links})
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+		var live struct{ Nodes []entryDiagnostic }
+		testRequest(t, client, "POST", probeURL, nil, nil, 200, &live)
+		if len(live.Nodes) != 1 || len(live.Nodes[0].Links) != 1 || len(live.Nodes[0].Links[0].Traces) != 1 {
+			t.Fatalf("missing live diagnostic: %+v", live.Nodes)
+		}
+		got := live.Nodes[0].Links[0].Traces[0]
+		steps := got.Steps
+		want := trace.Steps[0]
+		if client == member {
+			want = wire.ProbeStep{Status: "ok", Phase: "line_rtt", LatencyMS: 4}
+			if live.Nodes[0].Name != "入口 1" || live.Nodes[0].ID != 0 || len(live.Nodes[0].Exits) != 0 || got.Exit != 0 {
+				t.Fatalf("physical node exposed: %+v", live.Nodes[0])
+			}
+		} else if got.Exit != 3 || len(live.Nodes[0].Exits) != 2 {
+			t.Fatalf("administrator did not receive the selected exit and candidates: %+v", live.Nodes[0])
+		}
+		if len(steps) != 2 || steps[0] != want || steps[1] != trace.Steps[1] || got.Total == nil || got.Total.LatencyMS != 13 {
+			t.Fatalf("wrong live diagnostic steps: %+v", steps)
+		}
+		var history struct{ Lanes []probeHistoryLane }
+		testRequest(t, client, "GET", diagnosticURL+"/history", nil, nil, 200, &history)
+		if len(history.Lanes) != 2 || history.Lanes[0].Measurement != "line" || history.Lanes[1].Measurement != "legacy" ||
+			len(history.Lanes[0].Segments) != 2 || history.Lanes[0].TotalMS != 13*int64(history.Lanes[0].Attempts) || history.Lanes[1].TotalMS != 9 {
+			t.Fatalf("missing diagnostic history: %+v", history.Lanes)
+		}
+		segment := history.Lanes[0].Segments[0]
+		if segment.GroupID != want.GroupID || segment.Transport != want.Transport || segment.Attempts < 1 || segment.TotalMS != 4*int64(segment.Attempts) {
+			t.Fatalf("wrong historical diagnostic segment: %+v", segment)
+		}
+	}
 	line.Members[0].Device = 2
 	testRequest(t, admin, "PUT", fmt.Sprintf("%s/admin/overlay-lines/%d", base, line.ID), nil, line, 200, nil)
 	if _, err := s.accountTraffic(1, 1, &wire.Report{ID: "spool-after-entry-move", CollectedAt: time.Now().Unix(),
@@ -171,11 +253,22 @@ func TestOverlayLineProjectsSharedNodesAndPreservesBilling(t *testing.T) {
 		t.Fatalf("previous entry spool dropped: %d, %v", total, err)
 	}
 	_, permitted, err = s.projectOverlay(s.devices[3], cachedConfig{})
-	if err != nil || len(permitted) != 2 || permitted[0].Source != "100.64.0.2" || permitted[0].Ticket == primary.Ticket {
+	if err != nil || len(permitted) != 3 || slices.ContainsFunc(permitted, func(permit wire.OverlayAccess) bool {
+		return permit.Source != "100.64.0.2" || permit.Ticket == primary.Ticket
+	}) {
 		t.Fatalf("previous entry kept relay access: %+v, %v", permitted, err)
 	}
 	line.Enabled = false
 	testRequest(t, admin, "PUT", fmt.Sprintf("%s/admin/overlay-lines/%d", base, line.ID), nil, line, 200, nil)
+	var paused struct{ Error string }
+	testRequest(t, member, "PUT", fmt.Sprintf("%s/rules/%d", base, memberRule.ID), nil, memberRule, 400, &paused)
+	if paused.Error != "入口线路已暂停" {
+		t.Fatalf("unexpected pause message: %s", paused.Error)
+	}
+	testRequest(t, member, "POST", base+"/rules/batch", nil, map[string]any{"action": "enable", "ids": []int64{memberRule.ID}}, 409, &paused)
+	if paused.Error != "入口线路已暂停" {
+		t.Fatalf("unexpected batch pause message: %s", paused.Error)
+	}
 	s.configMu.Lock()
 	delete(s.configs, line.ID)
 	s.configMu.Unlock()
@@ -260,7 +353,10 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 		(1,'Ingress','entry',10000,65525,1000,0,30,'ingress.example.org'),
 		(2,'Egress','exit',10000,65525,1000,0,30,''),
 		(3,'Other ingress','entry',10000,65525,1000,0,30,''),
-		(4,'Monitor','monitor',10000,65525,1000,0,30,'');
+		(4,'Monitor','monitor',10000,65525,1000,0,30,''),
+		(5,'Other egress','exit',10000,65525,1000,0,30,'');
+		UPDATE groups SET allowed_to='[5]',routing='{"ingressMode":"direct"}' WHERE id=1;
+		UPDATE groups SET allowed_from='[3]',routing='{"addressMode":"static","staticAddress":"ordinary.example.org:2443"}' WHERE id=2;
 	`)
 	if err != nil {
 		t.Fatal(err)
@@ -282,6 +378,8 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 		Targets: []string{"127.0.0.1:80"}}, 200, &rule)
 	testRequest(t, admin, "POST", base+"/rules", nil, wire.Rule{Name: "conflict without enrolled nodes", Entry: sibling.ID, Port: 19080, Enabled: true,
 		Targets: []string{"127.0.0.1:81"}}, 400, nil)
+	testRequest(t, admin, "POST", base+"/rules", nil, wire.Rule{Name: "ordinary ingress requires direct forwarding", Entry: 1, Port: 19081, Enabled: true,
+		Path: []int64{2}, Targets: []string{"127.0.0.1:80"}}, 400, nil)
 	_, err = s.db.Exec(`INSERT INTO devices(id,group_id,token,registration) VALUES
 		(5,1,'entry-a','{"name":"localhost"}'),(6,2,'exit-a','{"name":"localhost"}'),
 		(7,1,'entry-b','{"name":"localhost"}'),(8,2,'exit-b','{"name":"localhost"}')`)
@@ -340,13 +438,75 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 		}
 		for _, exit := range []int64{6, 8} {
 			source := s.devices[entry].Overlay.Address
-			route := config.value.Rules[0].Overlay[s.devices[exit].Overlay.Hop.Addr]
-			if route.Ticket == "" || !slices.ContainsFunc(permits[exit], func(access wire.OverlayAccess) bool {
+			privateAddress := s.devices[exit].Overlay.Hop.Addr
+			if !slices.ContainsFunc(config.value.Rules[0].Routes, func(hops []wire.Hop) bool {
+				return len(hops) == 1 && hops[0].Addr == privateAddress
+			}) {
+				t.Fatalf("missing private route from %d to %d: %+v", entry, exit, config.value.Rules[0].Routes)
+			}
+			route := config.value.Rules[0].Overlay[privateAddress]
+			if route.DirectOnly || route.Ticket == "" || !slices.ContainsFunc(permits[exit], func(access wire.OverlayAccess) bool {
 				return access.Source == source && access.Ticket == route.Ticket
 			}) {
-				t.Fatalf("missing route authorization from %d to %d", entry, exit)
+				t.Fatalf("wrong overlay policy or authorization from %d to %d: %+v", entry, exit, route)
 			}
 		}
+	}
+	input = line
+	input.DirectOnly = true
+	testRequest(t, admin, "PUT", fmt.Sprintf("%s/admin/overlay-lines/%d", base, line.ID), nil, input, 200, nil)
+	for _, mode := range []string{"relay", "personal"} {
+		ingress := wire.DeviceGroup{Name: "Ingress", Kind: "entry", FirstPort: 10000, LastPort: 65525,
+			Ratio: 1000, OfflineSeconds: 30, ConnectHost: "ingress.example.org", AllowedTo: []int64{5}, Routing: wire.RelayRouting{IngressMode: mode}}
+		testRequest(t, admin, "PUT", base+"/admin/groups/1", nil, ingress, 200, nil)
+		if mode == "relay" {
+			var rejected struct{ Error string }
+			testRequest(t, admin, "POST", base+"/rules", nil, wire.Rule{Name: "ordinary link is still restricted", Entry: 1, Port: 19081,
+				Enabled: true, Path: []int64{2}, Targets: []string{"127.0.0.1:80"}}, 400, &rejected)
+			if rejected.Error != "相邻设备组之间不允许转发" {
+				t.Fatalf("ordinary route failed for an unexpected reason: %s", rejected.Error)
+			}
+		}
+		config, _, err := s.projectOverlay(s.devices[5], cachedConfig{})
+		if err != nil || len(config.value.Rules) != 1 || len(config.value.Rules[0].Overlay) != 2 {
+			t.Fatalf("physical ingress mode %q affected the overlay configuration: %+v, %v", mode, config.value, err)
+		}
+		for _, route := range config.value.Rules[0].Overlay {
+			if !route.DirectOnly {
+				t.Fatal("the line's own Tailscale direct-only setting was lost")
+			}
+		}
+	}
+	_, err = s.db.Exec(`INSERT INTO devices(id,group_id,token,registration) VALUES
+		(9,2,'duplicate-exit','{}'),(10,1,'duplicate-entry','{}')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	duplicateExit := s.devices[6]
+	duplicateExit.ID = 9
+	duplicateHop := *duplicateExit.Overlay.Hop
+	duplicateHop.Token = "different credentials"
+	duplicateStatus := *duplicateExit.Overlay
+	duplicateStatus.Hop = &duplicateHop
+	duplicateExit.Overlay = &duplicateStatus
+	s.devices[9] = duplicateExit
+	duplicateEntry := s.devices[5]
+	duplicateEntry.ID = 10
+	s.devices[10] = duplicateEntry
+	s.mu.Unlock()
+	config, _, err := s.projectOverlay(s.devices[5], cachedConfig{})
+	if err != nil || len(config.value.Rules) != 1 || len(config.value.Rules[0].Routes) != 2 ||
+		config.value.Rules[0].Overlay[duplicateHop.Addr].Ticket != permits[6][0].Ticket {
+		t.Fatalf("re-enrollment replaced the established exit credentials: %+v, %v", config.value, err)
+	}
+	_, access, err := s.projectOverlay(duplicateExit, cachedConfig{})
+	if err != nil || len(access) != 0 {
+		t.Fatalf("duplicate exit unexpectedly received permits: %+v, %v", access, err)
+	}
+	config, _, err = s.projectOverlay(duplicateEntry, cachedConfig{})
+	if err != nil || len(config.value.Rules) != 0 {
+		t.Fatalf("duplicate entry would bind the same listener: %+v, %v", config.value, err)
 	}
 	if groups, err := s.overlayGroupInfo(); err != nil || !slices.Contains(groups[line.ID].hosts, "ingress.example.org") {
 		t.Fatalf("public device group address was lost: %+v, %v", groups, err)
@@ -361,7 +521,7 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 		t.Fatalf("last line left an active exit: %s, %v", removed, err)
 	}
 	var devices int
-	if err := s.db.QueryRow("SELECT count(*) FROM devices").Scan(&devices); err != nil || devices != 4 {
+	if err := s.db.QueryRow("SELECT count(*) FROM devices").Scan(&devices); err != nil || devices != 6 {
 		t.Fatalf("deleting lines changed physical devices: %d, %v", devices, err)
 	}
 }

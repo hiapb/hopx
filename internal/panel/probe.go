@@ -272,6 +272,31 @@ type entryDiagnostic struct {
 	Backup       *wire.RouteDiagnostic `json:"backup,omitempty"`
 	RecentRoutes []wire.RecentRoute    `json:"recentRoutes,omitempty"`
 	Links        []wire.LinkProbe      `json:"links,omitempty"`
+	Exits        []diagnosticExit      `json:"exits,omitempty"`
+}
+
+type diagnosticExit struct {
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Backup bool   `json:"backup,omitempty"`
+}
+
+func (s *Server) diagnosticExits(rule wire.Forward) []diagnosticExit {
+	var exits []diagnosticExit
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i, lane := range [][][]wire.Hop{rule.Routes, rule.Backup} {
+		for _, hops := range lane {
+			if len(hops) != 1 {
+				continue
+			}
+			id := rule.Overlay[hops[0].Addr].Device
+			if id > 0 {
+				exits = append(exits, diagnosticExit{ID: id, Name: s.devices[id].Name, Backup: i == 1})
+			}
+		}
+	}
+	return exits
 }
 
 func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
@@ -341,12 +366,25 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 	start := (page - 1) * ruleDiagnosticPageSize
 	end := min(start+ruleDiagnosticPageSize, len(devices))
 	results := make([]entryDiagnostic, end-start)
-	showName := group.Routing.StatusVisibility != "none" && (u.Admin || group.Owner == u.ID ||
+	showTopology := u.Admin || group.Kind != "overlay"
+	showName := showTopology && group.Routing.StatusVisibility != "none" && (u.Admin || group.Owner == u.ID ||
 		(!group.HideStatus && group.Routing.StatusVisibility != "admin" && s.setting("showNodeStatus", "true") != "false"))
 	var checks sync.WaitGroup
 	query := r.URL.Query()
 	detailed, statusOnly := query.Get("detail") == "1", query.Get("status") == "1"
 	selected, _ := strconv.Atoi(query.Get("node"))
+	var selectedExit int64
+	if query.Has("exit") {
+		if !u.Admin {
+			fail(w, 403, "当前账号无权选择出口")
+			return
+		}
+		selectedExit, err = strconv.ParseInt(query.Get("exit"), 10, 64)
+		if err != nil || selectedExit <= 0 || selected <= start || selected > end || group.Kind != "overlay" || !detailed || statusOnly {
+			fail(w, 400, "请选择该入口可用的出口")
+			return
+		}
+	}
 	for i, device := range devices[start:end] {
 		deviceConfig := config
 		if group.Kind == "overlay" || device.Overlay != nil {
@@ -354,7 +392,7 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 			deviceConfig = s.publishedDeviceConfig(device)
 			s.configMu.RUnlock()
 		}
-		_, deviceCompiled := ruleInConfig(deviceConfig, id)
+		forward, deviceCompiled := ruleInConfig(deviceConfig, id)
 		number := start + i + 1
 		out := &results[i]
 		*out = entryDiagnostic{Number: number, Name: fmt.Sprintf("入口 %d", number), Online: device.Online && !device.Revoked}
@@ -363,21 +401,69 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 			out.CountryCode = s.nodeCountry(device.Registration)
 		}
 		out.Status = entryStatus(device, rule.Enabled, compiled && deviceCompiled, deviceConfig.Revision)
+		if u.Admin && group.Kind == "overlay" && device.AcceptOverlayProbe && out.Status == "running" {
+			out.Exits = s.diagnosticExits(forward)
+		}
+		if number == selected && selectedExit != 0 && !slices.ContainsFunc(out.Exits, func(exit diagnosticExit) bool { return exit.ID == selectedExit }) {
+			fail(w, 400, "所选出口当前不可用，请刷新后重试")
+			return
+		}
 		if out.Status == "failed" && u.Admin {
 			out.ApplyError = device.ApplyError
 		}
 		if out.Status == "running" && !statusOnly && (!query.Has("node") || selected == number) {
 			checks.Go(func() {
-				s.diagnoseEntry(r.Context(), device, detailed, id, entryID, interval, deviceConfig.Revision, out)
+				s.diagnoseEntry(r.Context(), device, detailed, id, entryID, interval, deviceConfig.Revision, selectedExit, out)
 			})
 		}
 	}
 	checks.Wait()
+	if !showTopology {
+		for i := range results {
+			out := &results[i]
+			out.Links = slices.Clone(out.Links)
+			for j := range out.Links {
+				link := &out.Links[j]
+				link.Traces = slices.Clone(link.Traces)
+				for k, trace := range link.Traces {
+					link.Traces[k] = customerLineTrace(trace)
+				}
+			}
+			out.Primary = customerLineRoute(out.Primary)
+			out.Backup = customerLineRoute(out.Backup)
+		}
+	}
 	respond(w, 200, map[string]any{
 		"entry": group.Name, "nodes": results, "total": len(devices), "page": page, "pageSize": ruleDiagnosticPageSize,
 		"enabled": rule.Enabled, "compiled": compiled, "primaryPath": rule.Path, "backupPath": rule.BackupPath,
 		"tcp": group.RuleNetwork(rule) != "udp" && !rule.TLSShared,
 	})
+}
+
+func customerLineRoute(route *wire.RouteDiagnostic) *wire.RouteDiagnostic {
+	if route == nil || route.Trace == nil {
+		return route
+	}
+	result := *route
+	trace := customerLineTrace(*route.Trace)
+	result.Trace = &trace
+	return &result
+}
+
+func customerLineTrace(trace wire.RouteTrace) wire.RouteTrace {
+	trace.Exit = 0
+	trace.Steps = slices.Clone(trace.Steps)
+	for i := range trace.Steps {
+		step := &trace.Steps[i]
+		step.GroupID, step.Transport, step.OverlayMode = 0, "", ""
+		switch step.Phase {
+		case "direct_policy":
+			step.Phase = "route_unavailable"
+		case "relay_connect":
+			step.Phase = "exit_connect"
+		}
+	}
+	return trace
 }
 
 func entryStatus(device wire.Device, enabled, compiled bool, revision string) string {
@@ -401,11 +487,12 @@ func entryStatus(device wire.Device, enabled, compiled bool, revision string) st
 	}
 }
 
-func (s *Server) diagnoseEntry(ctx context.Context, device wire.Device, detailed bool, ruleID, entryID, interval int64, revision string, out *entryDiagnostic) {
+func (s *Server) diagnoseEntry(ctx context.Context, device wire.Device, detailed bool, ruleID, entryID, interval int64, revision string, exit int64, out *entryDiagnostic) {
 	now := time.Now()
 	task := wire.DiagnosticTask{ID: token(), RuleID: ruleID, Revision: revision}
 	if detailed && device.AcceptLinkProbe {
 		task.ProbeSamples, task.ProbeOffset = 1, now.Unix()
+		task.ProbeExit = exit
 	}
 	result, status := s.waitDiagnostic(ctx, device.ID, task)
 	switch status {
@@ -413,7 +500,7 @@ func (s *Server) diagnoseEntry(ctx context.Context, device wire.Device, detailed
 		out.Status, out.Primary, out.Backup = result.RuleStatus, result.PrimaryRoute, result.BackupRoute
 		out.RecentRoutes = result.RecentRoutes
 		out.Links = boundedProbeLinks(result.Links, task.ProbeSamples)
-		if task.ProbeSamples > 0 && result.RuleStatus == "running" {
+		if task.ProbeSamples > 0 && exit == 0 && result.RuleStatus == "running" {
 			if err := s.saveManualRuleProbe(ctx, probeKey(ruleID, interval, now), entryID, out.Links); err != nil && ctx.Err() == nil {
 				slog.Warn("save manual rule probe", "rule", ruleID, "error", err)
 			}

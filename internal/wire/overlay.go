@@ -32,6 +32,7 @@ type OverlayStatus struct {
 
 type OverlayRoute struct {
 	Ticket     string `json:"ticket"`
+	Device     int64  `json:"device,omitempty"`
 	Ratio      int64  `json:"ratio"`
 	Weight     int    `json:"weight"`
 	DirectOnly bool   `json:"directOnly,omitempty"`

@@ -1721,6 +1721,8 @@ textarea.dialog-code.ant-input:hover, textarea.dialog-code.ant-input:focus { bor
 .diagnostic-section-head > .muted { font-size: 12px; overflow-wrap: anywhere; }
 .diagnostic-tag.ant-tag { margin-inline-end: 0; }
 .diagnostic-entry, .diagnostic-lanes, .diagnostic-attempts { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.diagnostic-exit-select { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 10px 0; font-size: 12px; }
+.diagnostic-exit-select .ant-select { width: min(100%, 260px); }
 .diagnostic-entry-list { display: grid; gap: 6px; margin-block: 8px; }
 .diagnostic-entry-choice {
   display: grid;
@@ -1792,6 +1794,10 @@ button.diagnostic-entry-choice:hover { border-color: var(--accent); }
 .diagnostic-metrics div + div { border-inline-start: 1px solid var(--line); }
 .diagnostic-metrics span, .diagnostic-caption { color: var(--muted); font-size: 11px; }
 .diagnostic-metrics strong { font-size: clamp(15px, 3vw, 23px); font-weight: 660; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.diagnostic-line-metrics small { color: var(--muted); font-size: 11px; }
+.diagnostic-line-metrics [data-state="failed"] strong { color: var(--error); }
+.diagnostic-line-metrics [data-state="skipped"] strong, .diagnostic-line-metrics [data-state="unknown"] strong { color: var(--muted); }
+.diagnostic-target { margin-bottom: 0; overflow-wrap: anywhere; }
 .diagnostic-chart { border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; }
 .diagnostic-chart-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 3px 8px; font-size: 12px; margin-bottom: 7px; }
 .diagnostic-chart-head > span, .diagnostic-axis { color: var(--muted); font-size: 10px; }

@@ -21,22 +21,38 @@ func TestOverlayRenewsLeaseWithoutReplacingScopedPermission(t *testing.T) {
 	source := &net.TCPAddr{IP: net.ParseIP("100.64.0.1"), Port: 1234}
 	access := wire.OverlayAccess{Ticket: "scoped", Source: "100.64.0.1", Network: "tcp", Targets: []string{"example.org:443"}, Expires: time.Now().Add(time.Minute).Unix()}
 	overlay.syncPermissions(0, "current", []wire.OverlayAccess{access})
-	route, err := overlay.authorize(ctx, source, access.Ticket, access.Network, access.Targets[0])
+	route, err := overlay.authorize(ctx, source, access.Ticket, access.Network, access.Targets[0], nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	leaseTimer := overlay.timer
 	overlay.syncPermissions(0, "current", nil)
 	_, _, revision := overlay.snapshot()
-	if route.Lifetime.Err() != nil || revision != "current" {
-		t.Fatal("renewal closed an authorized stream or lost the permission revision")
+	if route.Lifetime.Err() != nil || revision != "current" || overlay.timer != leaseTimer {
+		t.Fatal("renewal replaced an active permission or its expiry timer")
 	}
 	access.Expires = time.Now().Add(-time.Second).Unix()
 	overlay.syncPermissions(0, "expired", []wire.OverlayAccess{access})
 	if route.Lifetime.Err() == nil {
 		t.Fatal("expired permission remained active")
 	}
-	if _, err := overlay.authorize(ctx, source, access.Ticket, access.Network, access.Targets[0]); err == nil {
+	if _, err := overlay.authorize(ctx, source, access.Ticket, access.Network, access.Targets[0], nil); err == nil {
 		t.Fatal("expired permission was accepted")
+	}
+}
+
+func TestOverlayStopsExitWithoutClearingEntryPaths(t *testing.T) {
+	overlay := &nodeOverlay{ctx: t.Context(), seen: time.Now(), paths: map[string]string{"100.64.0.2": "direct"}}
+	overlay.status = wire.OverlayStatus{Address: "100.64.0.1", Hop: &wire.Hop{Addr: "100.64.0.1:38473"}}
+	overlay.syncPermissions(0, "current", []wire.OverlayAccess{{Ticket: "scoped", Expires: time.Now().Add(time.Minute).Unix()}})
+	permission := overlay.active["scoped"]
+	overlay.stopExit()
+	status, generation, revision := overlay.snapshot()
+	if permission.Err() == nil || generation != 1 || revision != "" || status.Hop != nil {
+		t.Fatal("exit permissions or listener survived role removal")
+	}
+	if status.Address != "100.64.0.1" || !overlay.allowDirect("100.64.0.2:38473") {
+		t.Fatal("removing the exit role disabled a surviving direct entry route")
 	}
 }
 
@@ -166,5 +182,82 @@ func TestOverlayRelayEnforcesAuthorizationAndMetering(t *testing.T) {
 		t.Fatal("revoked connection remained open")
 	} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
 		t.Fatal("revoked connection did not close")
+	}
+}
+
+func TestOverlayProbeMeasuresPrivateLinkAndTargetIndependently(t *testing.T) {
+	ctx := t.Context()
+	exit := NewEngine("127.0.0.1", 8, 32)
+	defer exit.Close()
+	public, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exit.meter.Store(&meterVerifier{key: public, group: 7})
+	overlay := &nodeOverlay{ctx: ctx}
+	defer overlay.update(nil)
+	cert, key, err := certificate.SelfSigned("hopx-overlay.invalid:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := relay.ListenOverlay(ctx, "127.0.0.1:0", cert, key, "line-probe-token", exit.slots, exit.meterTarget, overlay.authorize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	var pool relay.MuxPool
+	defer pool.Close()
+	session, err := relay.PrepareWithMux([]wire.Hop{{Addr: socket.Addr().String(), AdvertisedAddr: "hopx-overlay.invalid:1",
+		Cert: cert, Token: "line-probe-token", Transport: "tls-mux", GroupID: 7}}, nil, &pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	go func() {
+		var payload [128]byte
+		for {
+			n, addr, err := udp.ReadFrom(payload[:])
+			if err != nil {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+			_, _ = udp.WriteTo(payload[:n], addr)
+		}
+	}()
+	silent, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	tcp, closed := tcpEcho(t, 'a'), freeTCP(t)
+	meter := wire.ExitMeter{Rule: 1, Owner: 1, Group: 7, Ratio: 1000}.Sign(private)
+	overlay.update([]wire.OverlayAccess{{Ticket: "probe-scope", Meter: meter, Source: "127.0.0.1", Network: "both",
+		Targets: []string{tcp, closed, udp.LocalAddr().String(), silent.LocalAddr().String()}, Expires: time.Now().Add(time.Minute).Unix()}})
+	for _, tc := range []struct {
+		network, address, status string
+		echo                     bool
+	}{
+		{"tcp", tcp, "ok", false}, {"tcp", closed, "failed", false},
+		{"udp", udp.LocalAddr().String(), "ok", true}, {"udp", silent.LocalAddr().String(), "failed", true},
+		{"udp", udp.LocalAddr().String(), "unknown", false},
+	} {
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		trace := session.ProbeAuthorized(probeCtx, tc.network, tc.address, tc.echo, "probe-scope")
+		cancel()
+		if trace.Total == nil || trace.Total.Status != tc.status || trace.Steps[0].Status != "ok" ||
+			trace.Steps[0].Phase != "line_rtt" || trace.Steps[1].Status != tc.status {
+			t.Fatalf("%s to %s: steps %+v total %+v", tc.network, tc.address, trace.Steps, trace.Total)
+		}
+		if tc.echo && tc.status == "ok" && (trace.Steps[1].LatencyMS < 10 || trace.Total.LatencyMS < trace.Steps[1].LatencyMS) {
+			t.Fatalf("exit echo time and total are wrong: steps %+v total %+v", trace.Steps, trace.Total)
+		}
+	}
+	denied := session.ProbeAuthorized(ctx, "tcp", tcp, false, "wrong-ticket")
+	if denied.Steps[0].Status == "ok" || denied.Steps[1].Status == "ok" || denied.Total == nil || denied.Total.Status != "failed" {
+		t.Fatalf("an unauthorized request received a probe measurement: %+v", denied)
 	}
 }

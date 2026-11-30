@@ -110,12 +110,12 @@ func PrepareWithMux(path []wire.Hop, reverse *ReverseHub, pool *MuxPool) (*Sessi
 }
 
 func (s *Session) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
-	return s.dial(ctx, network, addr, nil, "", nil)
+	return s.dial(ctx, network, addr, nil, "", nil, nil)
 }
 
 func (s *Session) DialMetered(ctx context.Context, network, addr, ticket string) (net.Conn, bool, error) {
 	var metered bool
-	conn, err := s.dial(ctx, network, addr, nil, ticket, &metered)
+	conn, err := s.dial(ctx, network, addr, nil, ticket, &metered, nil)
 	return conn, metered, err
 }
 
@@ -128,7 +128,7 @@ func (s *Session) FirstAddress() string {
 
 func (s *Session) ProbeTCP(ctx context.Context, addr string) (wire.RouteTrace, error) {
 	trace := wire.RouteTrace{Hops: len(s.groups)}
-	conn, err := s.dial(ctx, "tcp", addr, &trace, "", nil)
+	conn, err := s.dial(ctx, "tcp", addr, &trace, "", nil, nil)
 	if err == nil {
 		_ = conn.Close()
 	}
@@ -155,9 +155,20 @@ func (s *Session) ProbeAuthorized(ctx context.Context, network, addr string, udp
 	}
 	target := &trace.Steps[len(s.groups)]
 	target.Status = "skipped"
+	var timing *lineTiming
+	if len(s.groups) == 1 && ticket != "" {
+		timing = newLineTiming(network, udpEcho)
+	}
 	start := time.Now()
 	var metered bool
-	conn, err := s.dial(ctx, network, addr, &trace, ticket, &metered)
+	conn, err := s.dial(ctx, network, addr, &trace, ticket, &metered, timing)
+	if timing != nil {
+		if conn != nil {
+			defer conn.Close()
+		}
+		timing.apply(ctx, &trace, conn, start, err, metered)
+		return trace
+	}
 	if err != nil {
 		if len(s.groups) == 0 {
 			recordProbeStep(target, start, "target_connect", err)
@@ -177,19 +188,8 @@ func (s *Session) ProbeAuthorized(ctx context.Context, network, addr string, udp
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	}
-	payload := []byte("hopx-probe:" + rand.Text())
 	started := time.Now()
-	if _, err = conn.Write(payload); err == nil {
-		reply := make([]byte, len(payload)+1)
-		var n int
-		n, err = conn.Read(reply)
-		if err == nil && (n != len(payload) || subtle.ConstantTimeCompare(reply[:n], payload) != 1) {
-			err = errors.New("UDP echo reply did not match")
-		}
-	}
+	err = echoProbe(ctx, conn, []byte(echoPrefix+rand.Text()))
 	recordProbeStep(target, started, "udp_echo", err)
 	return trace
 }
@@ -202,7 +202,7 @@ func recordProbeStep(step *wire.ProbeStep, started time.Time, phase string, err 
 	step.Phase, step.LatencyMS = phase, max(0, time.Since(started).Milliseconds())
 }
 
-func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.RouteTrace, ticket string, metered *bool) (net.Conn, error) {
+func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.RouteTrace, ticket string, metered *bool, timing *lineTiming) (net.Conn, error) {
 	dialer := net.Dialer{Timeout: 5 * time.Second}
 	if len(s.groups) == 0 {
 		return dialer.DialContext(ctx, network, addr)
@@ -295,7 +295,7 @@ func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.Ro
 			nextNetwork, nextAddr = "tcp", s.groups[i+1].address
 		}
 		if ticket != "" && i+1 == len(s.groups) {
-			negotiation := &meterNegotiation{Conn: transport, ticket: ticket}
+			negotiation := &meterNegotiation{Conn: transport, ticket: ticket, timing: timing}
 			conn, err = e.connector.Connect(ctx, negotiation, nextNetwork, nextAddr)
 			*metered = negotiation.metered
 			if conn == negotiation {
@@ -330,10 +330,12 @@ func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.Ro
 type guard struct {
 	finishMeter func()
 	net.Conn
-	first   []byte
-	checked bool
-	ticket  string
-	metered bool
+	first      []byte
+	checked    bool
+	ticket     string
+	metered    bool
+	lineProbe  string
+	exitTiming *wire.ProbeStep
 }
 
 func (c *guard) Read(p []byte) (int, error) {
@@ -352,6 +354,9 @@ func (c *guard) Read(p []byte) (int, error) {
 			}
 		}
 		c.ticket = trafficFeature(req.Features)
+		if c.ticket != "" {
+			c.lineProbe = relayFeature(req.Features, lineProbeFeature)
+		}
 		var data appendWriter
 		if _, err := req.WriteTo(&data); err != nil {
 			return 0, err
