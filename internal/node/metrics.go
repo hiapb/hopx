@@ -98,11 +98,32 @@ func processCount() int {
 
 type networkSampler struct {
 	iface      string
-	defaultNIC string
+	defaultNIC [2]string
 	refreshAt  time.Time
 	last       time.Time
-	rx, tx     int64
+	counters   map[string]interfaceSample
 	proc       procReader
+}
+
+type interfaceSample struct {
+	at     time.Time
+	rx, tx int64
+}
+
+type defaultRoute struct {
+	name   string
+	metric uint64
+}
+
+func (r *defaultRoute) consider(name, flags, metric string, metricBase int) {
+	bits, err := strconv.ParseUint(flags, 16, 32)
+	if err != nil || bits&1 == 0 || bits&0x200 != 0 || name == "lo" {
+		return
+	}
+	priority, err := strconv.ParseUint(metric, metricBase, 32)
+	if err == nil && (r.name == "" || priority < r.metric) {
+		r.name, r.metric = name, priority
+	}
 }
 
 func number(v string) uint64 { n, _ := strconv.ParseUint(v, 10, 64); return n }
@@ -200,30 +221,26 @@ func (s *sampler) sample(dir string) wire.Metrics {
 func (s *networkSampler) sample() wire.Bandwidth {
 	now := time.Now()
 	if s.iface == "" && !now.Before(s.refreshAt) {
-		var nic string
+		var ipv4, ipv6 defaultRoute
 		s.proc.lines("/proc/net/route", func(f []string) bool {
-			if len(f) > 1 && f[1] == "00000000" && f[0] != "lo" {
-				nic = f[0]
-				return true
+			if len(f) >= 8 && f[1] == "00000000" && f[7] == "00000000" {
+				ipv4.consider(f[0], f[3], f[6], 10)
 			}
 			return false
 		})
-		if nic == "" {
-			s.proc.lines("/proc/net/ipv6_route", func(f []string) bool {
-				if len(f) >= 10 && f[0] == "00000000000000000000000000000000" && f[1] == "00" && f[9] != "lo" {
-					nic = f[9]
-					return true
-				}
-				return false
-			})
-		}
-		if s.defaultNIC != nic {
-			s.last = time.Time{}
-			s.defaultNIC = nic
-		}
+		s.proc.lines("/proc/net/ipv6_route", func(f []string) bool {
+			if len(f) >= 10 && f[0] == "00000000000000000000000000000000" && f[1] == "00" && f[3] == "00" {
+				ipv6.consider(f[9], f[8], f[5], 16)
+			}
+			return false
+		})
+		s.defaultNIC = [2]string{ipv4.name, ipv6.name}
 		s.refreshAt = now.Add(30 * time.Second)
 	}
 	var sample wire.Bandwidth
+	if s.counters == nil {
+		s.counters = make(map[string]interfaceSample)
+	}
 	s.proc.lines("/proc/net/dev", func(f []string) bool {
 		if len(f) < 10 || !strings.HasSuffix(f[0], ":") {
 			return false
@@ -243,29 +260,35 @@ func (s *networkSampler) sample() wire.Bandwidth {
 			if !selected {
 				return false
 			}
-		} else if s.defaultNIC != "" && nic != s.defaultNIC {
+		} else if (s.defaultNIC[0] != "" || s.defaultNIC[1] != "") && nic != s.defaultNIC[0] && nic != s.defaultNIC[1] {
 			return false
 		}
 		rx, rxErr := strconv.ParseInt(f[1], 10, 64)
 		tx, txErr := strconv.ParseInt(f[9], 10, 64)
 		if rxErr == nil && txErr == nil && rx >= 0 && tx >= 0 {
-			sample.HasTotals = true
-			sample.InBytes += rx
-			sample.OutBytes += tx
+			s.addInterface(&sample, now, nic, rx, tx)
 		}
-		return s.iface == "" && s.defaultNIC != ""
+		return false
 	})
-	if !sample.HasTotals {
-		s.last = time.Time{}
-		return sample
+	for nic, counter := range s.counters {
+		if counter.at != now {
+			delete(s.counters, nic)
+		}
 	}
-	if !s.last.IsZero() && now.After(s.last) {
-		seconds := now.Sub(s.last).Seconds()
-		sample.InMbps = float64(max(0, sample.InBytes-s.rx)) * 8 / 1e6 / seconds
-		sample.OutMbps = float64(max(0, sample.OutBytes-s.tx)) * 8 / 1e6 / seconds
-	}
-	s.last, s.rx, s.tx = now, sample.InBytes, sample.OutBytes
+	s.last = now
 	return sample
+}
+
+func (s *networkSampler) addInterface(sample *wire.Bandwidth, now time.Time, nic string, rx, tx int64) {
+	sample.HasTotals = true
+	sample.InBytes += rx
+	sample.OutBytes += tx
+	if previous, ok := s.counters[nic]; ok && previous.at == s.last && now.After(previous.at) {
+		seconds := now.Sub(previous.at).Seconds()
+		sample.InMbps += float64(max(0, rx-previous.rx)) * 8 / 1e6 / seconds
+		sample.OutMbps += float64(max(0, tx-previous.tx)) * 8 / 1e6 / seconds
+	}
+	s.counters[nic] = interfaceSample{at: now, rx: rx, tx: tx}
 }
 
 func clamp(v float64) float64 { return min(100, max(0, v)) }

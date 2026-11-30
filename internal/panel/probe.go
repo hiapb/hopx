@@ -507,7 +507,7 @@ func (s *Server) diagnoseEntry(ctx context.Context, device wire.Device, detailed
 		out.RecentRoutes = result.RecentRoutes
 		out.Links = boundedProbeLinks(result.Links, task.ProbeSamples)
 		if task.ProbeSamples > 0 && exit == 0 && result.RuleStatus == "running" {
-			if err := s.saveManualRuleProbe(ctx, probeKey(ruleID, interval, now), entryID, out.HistorySource, out.Links); err != nil && ctx.Err() == nil {
+			if err := s.saveManualRuleProbe(ctx, probeKey(ruleID, interval, now), entryID, device.ID, out.HistorySource, out.Links); err != nil && ctx.Err() == nil {
 				slog.Warn("save manual rule probe", "rule", ruleID, "error", err)
 			}
 		}

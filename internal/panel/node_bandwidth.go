@@ -126,7 +126,7 @@ func (s *Server) bandwidthUpdates(previous map[int64]wire.Device) []bandwidthEve
 			continue
 		}
 		latest, present := s.devices[id]
-		if !present || node.GroupID != latest.GroupID ||
+		if !present || node.GroupID != latest.GroupID || !state.at.After(latest.LastSeen) ||
 			now.Sub(latest.LastSeen) >= 30*time.Second || node.Metrics.Bandwidth == state.metrics {
 			continue
 		}

@@ -1,7 +1,6 @@
 package panel
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -14,6 +13,65 @@ import (
 
 	"hopx/internal/wire"
 )
+
+const ruleProbeSchema = `CREATE TABLE IF NOT EXISTS rule_probe_slots (
+ rule INTEGER NOT NULL REFERENCES rules(id) ON DELETE CASCADE,
+ interval INTEGER NOT NULL CHECK(interval IN (60,300)),
+ at INTEGER NOT NULL, entry INTEGER NOT NULL, node INTEGER NOT NULL DEFAULT 0,
+ due INTEGER NOT NULL, deadline INTEGER GENERATED ALWAYS AS (at+interval+16) VIRTUAL,
+ tries INTEGER NOT NULL DEFAULT 0,
+ status TEXT NOT NULL DEFAULT 'pending', evidence TEXT NOT NULL DEFAULT '',
+ sampled INTEGER NOT NULL DEFAULT 0, links TEXT, sampled_by TEXT NOT NULL DEFAULT '',
+ PRIMARY KEY(rule,at,interval,node)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS rule_probe_slots_at ON rule_probe_slots(at);
+CREATE INDEX IF NOT EXISTS rule_probe_slots_due ON rule_probe_slots(node,due) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS rule_probe_slots_deadline ON rule_probe_slots(deadline) WHERE status='pending';
+CREATE TABLE IF NOT EXISTS rule_probe_attempts (
+ id TEXT PRIMARY KEY, node INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+ rule INTEGER NOT NULL, at INTEGER NOT NULL, interval INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+ offered INTEGER NOT NULL DEFAULT 0, returned INTEGER NOT NULL DEFAULT 0,
+ FOREIGN KEY(rule,at,interval,node) REFERENCES rule_probe_slots(rule,at,interval,node) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS rule_probe_attempts_slot ON rule_probe_attempts(rule,at,interval,node);
+CREATE INDEX IF NOT EXISTS rule_probe_attempts_node ON rule_probe_attempts(node);`
+
+func prepareRuleProbeSchema(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var exists, perNode, hasSource bool
+	if err := tx.QueryRow(`SELECT count(*)>0, coalesce(max(name='node'),0), coalesce(max(name='sampled_by'),0)
+		FROM pragma_table_info('rule_probe_slots')`).Scan(&exists, &perNode, &hasSource); err != nil {
+		return err
+	}
+	if exists && !perNode {
+		if _, err := tx.Exec(`DROP TABLE IF EXISTS rule_probe_attempts;
+			ALTER TABLE rule_probe_slots RENAME TO old_rule_probe_slots;
+			DROP INDEX IF EXISTS rule_probe_slots_at;
+			DROP INDEX IF EXISTS rule_probe_slots_due;
+			DROP INDEX IF EXISTS rule_probe_slots_deadline;`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ruleProbeSchema); err != nil {
+		return err
+	}
+	if exists && !perNode {
+		source := "''"
+		if hasSource {
+			source = "sampled_by"
+		}
+		if _, err := tx.Exec(`INSERT INTO rule_probe_slots(rule,at,interval,entry,due,status,evidence,sampled,links,sampled_by)
+			SELECT rule,at,interval,entry,due,CASE WHEN status='pending' THEN 'unreported' ELSE status END,evidence,sampled,links,` + source + `
+			FROM old_rule_probe_slots; DROP TABLE old_rule_probe_slots;`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
 
 const ruleProbeEligibleSQL = `json_extract(r.json,'$.enabled')=1
 	AND coalesce(json_extract(r.json,'$.tlsShared'),0)=0
@@ -44,7 +102,7 @@ func ruleProbeSource(rule int64, credential string) string {
 	return digest("rule-probe:" + strconv.FormatInt(rule, 10) + ":" + strings.TrimPrefix(credential, "revoked:"))[:32]
 }
 
-func (s *Server) saveManualRuleProbe(ctx context.Context, key ruleProbeKey, entry int64, source string, links []wire.LinkProbe) error {
+func (s *Server) saveManualRuleProbe(ctx context.Context, key ruleProbeKey, entry, node int64, source string, links []wire.LinkProbe) error {
 	if !hasProbeTraces(links) {
 		return nil
 	}
@@ -52,12 +110,12 @@ func (s *Server) saveManualRuleProbe(ctx context.Context, key ruleProbeKey, entr
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO rule_probe_slots(rule,at,interval,entry,due,status,sampled,links,sampled_by)
-		SELECT r.id,?,?,r.entry,?,'sampled',unixepoch(),?,? FROM rules r JOIN users u ON u.id=r.owner
+	_, err = s.db.ExecContext(ctx, `INSERT INTO rule_probe_slots(rule,at,interval,entry,node,due,status,sampled,links,sampled_by)
+		SELECT r.id,?,?,r.entry,?,?,'sampled',unixepoch(),?,? FROM rules r JOIN users u ON u.id=r.owner
 		WHERE r.id=? AND r.entry=? AND `+ruleProbeEligibleSQL+`
-		ON CONFLICT(rule,at,interval) DO UPDATE SET status='sampled',sampled=excluded.sampled,links=excluded.links,sampled_by=excluded.sampled_by
+		ON CONFLICT(rule,at,interval,node) DO UPDATE SET status='sampled',sampled=excluded.sampled,links=excluded.links,sampled_by=excluded.sampled_by
 		WHERE rule_probe_slots.sampled=0 AND rule_probe_slots.entry=excluded.entry`,
-		key.at, key.interval, key.at, string(data), source, key.rule, entry)
+		key.at, key.interval, node, key.at, string(data), source, key.rule, entry)
 	return err
 }
 
@@ -93,126 +151,98 @@ func (s *Server) planRuleProbes(ctx context.Context, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `WITH eligible AS (
 		SELECT r.id,r.entry,`+ruleProbeIntervalSQL+` AS interval FROM rules r
 		JOIN users u ON u.id=r.owner WHERE `+ruleProbeEligibleSQL+`
-	), slots AS (SELECT id,entry,interval,?/interval*interval AS at FROM eligible)
-	INSERT OR IGNORE INTO rule_probe_slots(rule,at,interval,entry,due)
-	SELECT id,at,interval,entry,at+((id%1009)*137+(at/interval)*(id%13+1))%(interval-20) FROM slots
-	WHERE NOT EXISTS(SELECT 1 FROM rule_probe_slots p WHERE p.rule=slots.id AND p.at=slots.at AND p.interval=slots.interval)
-	AND NOT EXISTS(SELECT 1 FROM rule_probe_samples p WHERE p.rule=slots.id AND p.sampled>=slots.at AND p.sampled<slots.at+slots.interval)`, now.Unix())
+	), entrances AS (
+		SELECT d.group_id AS entry,d.id AS node FROM devices d WHERE d.token NOT LIKE 'revoked:%'
+		UNION ALL SELECT m.line,m.device FROM overlay_effective_members m JOIN devices d ON d.id=m.device
+		WHERE m.role='entry' AND d.token NOT LIKE 'revoked:%'
+	), slots AS (
+		SELECT e.id,e.entry,e.interval,?/e.interval*e.interval AS at,coalesce(n.node,0) AS node
+		FROM eligible e LEFT JOIN entrances n ON n.entry=e.entry
+	)
+	INSERT OR IGNORE INTO rule_probe_slots(rule,at,interval,entry,node,due)
+	SELECT id,at,interval,entry,node,at+((id%1009)*137+(at/interval)*(id%13+1)+(node%1009)*73)%(interval-20) FROM slots`, now.Unix())
 	return err
 }
 
 type scheduledRuleProbe struct {
 	ruleProbeKey
-	entry, lastNode, tries int64
+	entry, node, tries int64
 }
 
 func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSince int64) error {
-	memberships, err := s.overlayIngressMembership()
-	if err != nil {
-		return err
-	}
-	nodes := make(map[int64][]wire.Device)
-	online := make(map[int64]bool)
-	inFlight := make([]int64, 0, maxBackgroundChecks)
+	nodes := make([]wire.Device, 0)
+	online := make([]int64, 0)
 	free := maxBackgroundChecks
 	s.mu.Lock()
 	for nodeID, check := range s.diagnostics {
 		if !check.expires.After(now) {
 			delete(s.diagnostics, nodeID)
-		} else if check.task.ProbeSamples > 0 {
-			inFlight = append(inFlight, check.task.RuleID)
-			if check.background {
-				free--
-			}
+		} else if check.background {
+			free--
 		}
 	}
 	for _, node := range s.devices {
 		if node.Revoked || now.Sub(node.LastSeen) >= 20*time.Second {
 			continue
 		}
-		entries := memberships[node.ID]
-		if node.Overlay == nil || node.Overlay.Address == "" {
-			entries = nil
-		}
-		online[node.GroupID] = true
-		for _, line := range entries {
-			online[line] = true
-		}
+		online = append(online, node.ID)
 		if !node.AcceptLinkProbe || node.ApplyError != "" || s.diagnostics[node.ID].expires.After(now) ||
 			node.Metrics.CPU >= 85 ||
 			(node.Metrics.ConnectionLimit > 0 && node.Metrics.Connections*10 >= int64(node.Metrics.ConnectionLimit)*9) {
 			continue
 		}
-		nodes[node.GroupID] = append(nodes[node.GroupID], node)
-		for _, line := range entries {
-			nodes[line] = append(nodes[line], node)
-		}
+		nodes = append(nodes, node)
 	}
 	s.mu.Unlock()
 
-	onlineGroups := make([]int64, 0, len(online))
-	for group := range online {
-		onlineGroups = append(onlineGroups, group)
-	}
 	// A missed scheduler tick has no evidence about node availability at that time.
 	observedSince = max(observedSince, now.Unix()-4)
 	if now.Before(s.warmUntil.Add(5 * time.Second)) {
 		observedSince = now.Unix()
 	}
-	onlineJSON, _ := json.Marshal(onlineGroups)
-	_, err = s.db.ExecContext(ctx, `UPDATE rule_probe_slots AS p SET status=CASE
+	onlineJSON, _ := json.Marshal(online)
+	_, err := s.db.ExecContext(ctx, `UPDATE rule_probe_slots AS p SET status=CASE
 		WHEN p.evidence<>'' THEN p.evidence
 		WHEN p.deadline<=? THEN 'unreported'
-		WHEN p.entry IN (SELECT value FROM json_each(?)) THEN 'backlog'
-		WHEN EXISTS(SELECT 1 FROM devices d WHERE d.group_id=p.entry) OR EXISTS(SELECT 1 FROM overlay_effective_members m WHERE m.line=p.entry AND m.role='entry') THEN 'offline'
-		ELSE 'no_entry' END
-		WHERE (p.rule,p.at,p.interval) IN (
-			SELECT rule,at,interval FROM rule_probe_slots WHERE status='pending' AND deadline<=? ORDER BY deadline LIMIT 256)`,
+		WHEN p.node=0 THEN 'no_entry'
+		WHEN p.node IN (SELECT value FROM json_each(?)) THEN 'backlog'
+		ELSE 'offline' END
+		WHERE (p.rule,p.at,p.interval,p.node) IN (
+			SELECT rule,at,interval,node FROM rule_probe_slots WHERE status='pending' AND deadline<=? ORDER BY deadline LIMIT 256)`,
 		observedSince, string(onlineJSON), now.Unix())
 	if err != nil || free <= 0 || len(nodes) == 0 {
 		return err
 	}
 
 	configs := make(map[int64]wire.Config)
-	groups := make([]int64, 0, len(nodes))
+	ready := make([]int64, 0, len(nodes))
 	s.configMu.RLock()
-	for group, devices := range nodes {
-		devices = slices.DeleteFunc(devices, func(node wire.Device) bool {
-			config := s.publishedDeviceConfig(node)
-			if config.Revision == "" || node.Revision != config.Revision {
-				return true
-			}
+	for _, node := range nodes {
+		config := s.publishedDeviceConfig(node)
+		if config.Revision != "" && node.Revision == config.Revision {
 			configs[node.ID] = config
-			return false
-		})
-		if len(devices) == 0 {
-			continue
+			ready = append(ready, node.ID)
 		}
-		slices.SortFunc(devices, func(a, b wire.Device) int { return cmp.Compare(a.ID, b.ID) })
-		nodes[group] = devices
-		groups = append(groups, group)
 	}
 	s.configMu.RUnlock()
 
-	if len(groups) == 0 {
+	if len(ready) == 0 {
 		return nil
 	}
 
-	groupJSON, _ := json.Marshal(groups)
-	inFlightJSON, _ := json.Marshal(inFlight)
-	rows, err := s.db.QueryContext(ctx, `SELECT p.rule,p.at,p.interval,p.entry,p.last_node,p.tries
+	readyJSON, _ := json.Marshal(ready)
+	rows, err := s.db.QueryContext(ctx, `SELECT p.rule,p.at,p.interval,p.entry,p.node,p.tries
 		FROM rule_probe_slots p JOIN rules r ON r.id=p.rule AND r.entry=p.entry JOIN users u ON u.id=r.owner
-		WHERE p.status='pending' AND p.entry IN (SELECT value FROM json_each(?))
+		WHERE p.status='pending' AND p.node IN (SELECT value FROM json_each(?))
 		AND p.due<=? AND p.at+p.interval>? AND p.tries<? AND `+ruleProbeEligibleSQL+`
-		AND p.rule NOT IN (SELECT value FROM json_each(?))
-		ORDER BY p.due,p.at,p.rule LIMIT 64`, string(groupJSON), now.Unix(), now.Unix(), maxProbeTries, string(inFlightJSON))
+		ORDER BY p.due,p.at,p.rule,p.node LIMIT 64`, string(readyJSON), now.Unix(), now.Unix(), maxProbeTries)
 	if err != nil {
 		return err
 	}
 	var pending []scheduledRuleProbe
 	for rows.Next() {
 		var item scheduledRuleProbe
-		if err := rows.Scan(&item.rule, &item.at, &item.interval, &item.entry, &item.lastNode, &item.tries); err != nil {
+		if err := rows.Scan(&item.rule, &item.at, &item.interval, &item.entry, &item.node, &item.tries); err != nil {
 			rows.Close()
 			return err
 		}
@@ -226,45 +256,23 @@ func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSinc
 	}
 	used := make(map[int64]bool)
 	for _, item := range pending {
-		devices := nodes[item.entry]
-		var node int64
-		compiled, overlay := false, false
-		offset := item.at / item.interval
-		for index := range devices {
-			candidate := devices[(int(offset%int64(len(devices)))+index)%len(devices)].ID
-			forward, found := ruleInConfig(configs[candidate], item.rule)
-			if !found {
-				continue
-			}
-			compiled = true
-			if used[candidate] {
-				continue
-			}
-			node = candidate
-			overlay = forward.UsesOverlay()
-			if candidate != item.lastNode {
-				break
-			}
-		}
-		if !compiled {
-			if _, err := s.db.ExecContext(ctx, `UPDATE rule_probe_slots SET due=?,evidence='not_ready'
-				WHERE rule=? AND at=? AND interval=? AND status='pending' AND tries=0`, now.Unix()+8, item.rule, item.at, item.interval); err != nil {
-				return err
-			}
-		}
-		if node == 0 {
+		if used[item.node] {
 			continue
 		}
-		if overlay {
-			// Advance the exit/target index after cycling through the entrances.
-			offset /= int64(len(devices))
+		config := configs[item.node]
+		if _, compiled := ruleInConfig(config, item.rule); !compiled {
+			if _, err := s.db.ExecContext(ctx, `UPDATE rule_probe_slots SET due=?,evidence='not_ready'
+				WHERE rule=? AND at=? AND interval=? AND node=? AND status='pending' AND tries=0`, now.Unix()+8, item.rule, item.at, item.interval, item.node); err != nil {
+				return err
+			}
+			continue
 		}
-		task := wire.DiagnosticTask{ID: token(), RuleID: item.rule, Revision: configs[node].Revision, ProbeSamples: 1, ProbeOffset: offset}
-		issued, err := s.issueRuleProbe(ctx, item, node, task, now)
+		task := wire.DiagnosticTask{ID: token(), RuleID: item.rule, Revision: config.Revision, ProbeSamples: 1, ProbeOffset: item.at / item.interval}
+		issued, err := s.issueRuleProbe(ctx, item, task, now)
 		if err != nil {
 			return err
 		}
-		used[node] = true
+		used[item.node] = true
 		if issued {
 			free--
 			if free == 0 {
@@ -275,18 +283,13 @@ func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSinc
 	return nil
 }
 
-func (s *Server) issueRuleProbe(ctx context.Context, item scheduledRuleProbe, node int64, task wire.DiagnosticTask, now time.Time) (bool, error) {
+func (s *Server) issueRuleProbe(ctx context.Context, item scheduledRuleProbe, task wire.DiagnosticTask, now time.Time) (bool, error) {
+	node := item.node
 	expiry := now.Add(probeLease)
 	s.mu.Lock()
 	if s.diagnostics[node].expires.After(now) || len(s.diagnostics) >= 32 {
 		s.mu.Unlock()
 		return false, nil
-	}
-	for _, check := range s.diagnostics {
-		if check.expires.After(now) && check.task.RuleID == task.RuleID && check.task.ProbeSamples > 0 {
-			s.mu.Unlock()
-			return false, nil
-		}
 	}
 	s.diagnostics[node] = probeCheck{task: task, expires: expiry, background: true}
 	s.mu.Unlock()
@@ -310,12 +313,12 @@ func (s *Server) issueRuleProbe(ctx context.Context, item scheduledRuleProbe, no
 		return false, err
 	}
 	defer tx.Rollback()
-	updated, err := tx.ExecContext(ctx, `UPDATE rule_probe_slots SET tries=tries+1,last_node=?,due=?,
+	updated, err := tx.ExecContext(ctx, `UPDATE rule_probe_slots SET tries=tries+1,due=?,
 		evidence=CASE WHEN evidence IN ('','not_ready') THEN 'unclaimed' ELSE evidence END
-		WHERE rule=? AND at=? AND interval=? AND status='pending' AND tries=? AND due<=?
-		AND EXISTS(SELECT 1 FROM devices d WHERE d.id=? AND (d.group_id=entry OR EXISTS(SELECT 1 FROM overlay_effective_members m
+		WHERE rule=? AND at=? AND interval=? AND node=? AND status='pending' AND tries=? AND due<=?
+		AND EXISTS(SELECT 1 FROM devices d WHERE d.id=? AND d.token NOT LIKE 'revoked:%' AND (d.group_id=entry OR EXISTS(SELECT 1 FROM overlay_effective_members m
 			WHERE m.device=d.id AND m.line=entry AND m.role='entry')))`,
-		node, expiry.Unix(), item.rule, item.at, item.interval, item.tries, now.Unix(), node)
+		expiry.Unix(), item.rule, item.at, item.interval, node, item.tries, now.Unix(), node)
 	if err != nil {
 		return false, err
 	}
@@ -353,7 +356,7 @@ func (s *Server) receiveRuleProbe(ctx context.Context, node int64, credential st
 	}
 	defer tx.Rollback()
 	err = tx.QueryRowContext(ctx, `SELECT a.rule,a.at,a.interval,a.ordinal FROM rule_probe_attempts a
-		JOIN rule_probe_slots p ON (p.rule,p.at,p.interval)=(a.rule,a.at,a.interval)
+		JOIN rule_probe_slots p ON (p.rule,p.at,p.interval,p.node)=(a.rule,a.at,a.interval,a.node)
 		JOIN rules r ON r.id=a.rule AND r.entry=p.entry JOIN users u ON u.id=r.owner
 		JOIN devices d ON d.id=a.node AND (d.group_id=p.entry OR EXISTS(SELECT 1 FROM overlay_effective_members m
 			WHERE m.device=d.id AND m.line=p.entry AND m.role='entry'))
@@ -374,11 +377,11 @@ func (s *Server) receiveRuleProbe(ctx context.Context, node int64, credential st
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE rule_probe_slots SET status='sampled',sampled=?,links=?,sampled_by=?
-			WHERE rule=? AND at=? AND interval=?`, now.Unix(), string(data), ruleProbeSource(key.rule, credential), key.rule, key.at, key.interval); err != nil {
+			WHERE rule=? AND at=? AND interval=? AND node=?`, now.Unix(), string(data), ruleProbeSource(key.rule, credential), key.rule, key.at, key.interval, node); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM rule_probe_attempts WHERE rule=? AND at=? AND interval=?`,
-			key.rule, key.at, key.interval); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM rule_probe_attempts WHERE rule=? AND at=? AND interval=? AND node=?`,
+			key.rule, key.at, key.interval, node); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -400,8 +403,8 @@ func (s *Server) receiveRuleProbe(ctx context.Context, node int64, credential st
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE rule_probe_slots SET evidence=?,due=min(due,?),
 		status=CASE WHEN deadline<=? THEN ? ELSE status END
-		WHERE rule=? AND at=? AND interval=? AND tries=?`,
-		state, now.Unix()+2, now.Unix(), state, key.rule, key.at, key.interval, ordinal); err != nil {
+		WHERE rule=? AND at=? AND interval=? AND node=? AND tries=?`,
+		state, now.Unix()+2, now.Unix(), state, key.rule, key.at, key.interval, node, ordinal); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -425,7 +428,8 @@ func (s *Server) offerRuleProbe(ctx context.Context, node int64, credential, tas
 	updated, err := tx.ExecContext(ctx, `UPDATE rule_probe_attempts SET offered=1
 		WHERE id=? AND node=? AND returned=0 AND EXISTS(SELECT 1 FROM devices WHERE id=? AND token=?)
 		AND EXISTS(SELECT 1 FROM rule_probe_slots p JOIN rules r ON r.id=p.rule AND r.entry=p.entry
-			JOIN users u ON u.id=r.owner WHERE (p.rule,p.at,p.interval)=(rule_probe_attempts.rule,rule_probe_attempts.at,rule_probe_attempts.interval)
+			JOIN users u ON u.id=r.owner WHERE (p.rule,p.at,p.interval,p.node)=
+			(rule_probe_attempts.rule,rule_probe_attempts.at,rule_probe_attempts.interval,rule_probe_attempts.node)
 			AND p.status='pending' AND `+ruleProbeEligibleSQL+`)`, taskID, node, node, credential)
 	if err != nil {
 		return false, err
@@ -441,7 +445,7 @@ func (s *Server) offerRuleProbe(ctx context.Context, node int64, credential, tas
 		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE rule_probe_slots SET evidence='timeout'
-		WHERE (rule,at,interval)=(SELECT rule,at,interval FROM rule_probe_attempts WHERE id=?) AND status='pending'`, taskID); err != nil {
+		WHERE (rule,at,interval,node)=(SELECT rule,at,interval,node FROM rule_probe_attempts WHERE id=?) AND status='pending'`, taskID); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {

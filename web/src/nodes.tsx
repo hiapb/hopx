@@ -24,6 +24,15 @@ import { NodeFlag, nodeDisplayName, nodeRegion } from "./node-location";
 const speed = (mbps: number) =>
   mbps >= 1000 ? (mbps / 1000).toFixed(2) + " Gbps" :
     mbps >= 1 ? mbps.toFixed(2) + " Mbps" : (mbps * 1000).toFixed(1) + " Kbps";
+const trafficSize = (value = 0) => {
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit++;
+  }
+  return `${unit ? value.toFixed(1) : value}${units[unit]}`;
+};
 const uptime = (sec: number) => {
   const days = Math.floor(sec / 86400);
   return days > 0
@@ -32,8 +41,8 @@ const uptime = (sec: number) => {
 };
 const resources = [["cpu", "CPU"], ["ram", "内存"], ["disk", "磁盘"]] as const;
 const trafficDirections = [
-  { label: "上行", rate: "outMbps", total: "outBytes", cumulative: "累计上传", Icon: ArrowUp },
-  { label: "下行", rate: "inMbps", total: "inBytes", cumulative: "累计下载", Icon: ArrowDown },
+  { label: "上行", rate: "outMbps", total: "outBytes", cumulative: "总上传", Icon: ArrowUp },
+  { label: "下行", rate: "inMbps", total: "inBytes", cumulative: "总下载", Icon: ArrowDown },
 ] as const;
 type TrafficDirection = (typeof trafficDirections)[number];
 
@@ -93,10 +102,14 @@ function TrafficValue({ bandwidth, direction, online = true, node, narrow }: {
 }) {
   const rate = online ? speed(bandwidth[direction.rate]) : "—";
   const [rateValue, unit] = rate.split(" ");
-  const total = bandwidth.hasTotals ? bytes(bandwidth[direction.total]) : "—";
-  return <DismissibleTooltip clickToOpen={narrow} title={<div>
-    <div>{direction.cumulative} {total}</div>
-    {node && <div>连接数 · TCP {node.metrics.tcpConnections ?? 0} / UDP {node.metrics.udpSessions ?? 0}</div>}
+  const total = bandwidth.hasTotals ? trafficSize(bandwidth[direction.total]) : "—";
+  return <DismissibleTooltip clickToOpen={narrow} title={<div className="probe-traffic-details">
+    <strong>{direction.cumulative} {total}</strong>
+    {node && <div className="probe-traffic-connections">
+      <div>连接数</div>
+      <div>TCP {node.metrics.tcpConnections ?? 0}</div>
+      <div>UDP {node.metrics.udpSessions ?? 0}</div>
+    </div>}
   </div>}>
     <button type="button" className="button-link probe-rate" aria-label={`${direction.label} ${rate}，${direction.cumulative} ${total}`}>
       {rateValue}{unit && <> <span className="probe-rate-unit">{unit}</span></>}
@@ -110,7 +123,7 @@ function TrafficRates({ bandwidth, online = true }: { bandwidth: NodeBandwidth; 
       <dt><Icon size={13} aria-hidden="true" />{label}</dt>
       <dd>
         <strong>{online ? speed(bandwidth[rate]) : "—"}</strong>
-        <span>累计 {bandwidth.hasTotals ? bytes(bandwidth[total]) : "—"}</span>
+        <span>累计 {bandwidth.hasTotals ? trafficSize(bandwidth[total]) : "—"}</span>
       </dd>
     </div>)}
   </dl>;
@@ -474,8 +487,8 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
   const summary = [
     { label: "在线节点", value: onlineNodes.length, total: visibleNodes.length, icon: Server },
     { label: "离线节点", value: visibleNodes.length - onlineNodes.length, icon: Activity },
-    { label: "实时上行", value: speed(bandwidth.outMbps), cumulative: bandwidth.hasTotals ? bytes(bandwidth.outBytes) : "—", icon: ArrowUp },
-    { label: "实时下行", value: speed(bandwidth.inMbps), cumulative: bandwidth.hasTotals ? bytes(bandwidth.inBytes) : "—", icon: ArrowDown },
+    { label: "实时上行", value: speed(bandwidth.outMbps), cumulative: bandwidth.hasTotals ? trafficSize(bandwidth.outBytes) : "—", icon: ArrowUp },
+    { label: "实时下行", value: speed(bandwidth.inMbps), cumulative: bandwidth.hasTotals ? trafficSize(bandwidth.inBytes) : "—", icon: ArrowDown },
   ];
 
   function showDetails(id: number) {

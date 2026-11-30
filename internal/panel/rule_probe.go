@@ -168,10 +168,14 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 	now := time.Now().Unix()
 	end := now / interval * interval
 	start := end - duration
-	rows, err := s.db.QueryContext(r.Context(), `SELECT at,interval,sampled,status,evidence,
-		CASE WHEN ?1='' OR sampled_by=?1 THEN coalesce(links,'') ELSE '' END,sampled_by FROM rule_probe_slots
-		WHERE rule=?2 AND at>=?3 AND at<=?4 AND at+interval>?5 AND (?1='' OR entry=?6)
-		UNION ALL SELECT sampled,0,sampled,'sampled','',CASE WHEN ?1='' THEN links ELSE '' END,'' FROM rule_probe_samples
+	rows, err := s.db.QueryContext(r.Context(), `SELECT p.at,p.interval,p.sampled,p.status,p.evidence,
+		CASE WHEN ?1='' OR p.sampled_by=?1 THEN coalesce(p.links,'') ELSE '' END,p.sampled_by,p.node,coalesce(d.token,'')
+		FROM rule_probe_slots p LEFT JOIN devices d ON ?1<>'' AND p.sampled=0 AND d.id=p.node
+		WHERE p.rule=?2 AND p.at>=?3 AND p.at<=?4 AND p.at+p.interval>?5 AND (?1='' OR p.entry=?6)
+		AND (?1='' OR p.node=0 OR p.sampled=0 OR p.sampled_by=?1)
+		AND NOT (p.node=0 AND p.sampled_by<>'' AND EXISTS(SELECT 1 FROM rule_probe_slots n
+			WHERE (n.rule,n.at,n.interval)=(p.rule,p.at,p.interval) AND n.node>0 AND n.sampled_by=p.sampled_by AND n.sampled>0))
+		UNION ALL SELECT sampled,0,sampled,'sampled','',CASE WHEN ?1='' THEN links ELSE '' END,'',0,'' FROM rule_probe_samples
 		WHERE rule=?2 AND sampled>=?5 AND sampled<=?4`, source, id, start-300, now, start, entry)
 	if err != nil {
 		dbFailure(w, err)
@@ -179,16 +183,28 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 	}
 	defer rows.Close()
 	type storedSample struct {
-		at, interval, sampled   int64
-		status, evidence, links string
-		source                  string
+		at, interval, sampled, node int64
+		status, evidence, links     string
+		source                      string
 	}
 	var samples []storedSample
+	sources := make(map[int64]string)
 	for rows.Next() {
 		var sample storedSample
-		if err = rows.Scan(&sample.at, &sample.interval, &sample.sampled, &sample.status, &sample.evidence, &sample.links, &sample.source); err != nil {
+		var credential string
+		if err = rows.Scan(&sample.at, &sample.interval, &sample.sampled, &sample.status, &sample.evidence, &sample.links, &sample.source, &sample.node, &credential); err != nil {
 			dbFailure(w, err)
 			return
+		}
+		if source != "" && sample.node != 0 && sample.sampled == 0 {
+			nodeSource, found := sources[sample.node]
+			if !found && credential != "" {
+				nodeSource = ruleProbeSource(id, credential)
+				sources[sample.node] = nodeSource
+			}
+			if nodeSource != source {
+				continue
+			}
 		}
 		if source != "" && sample.status == "sampled" && sample.source != source {
 			sample.status = "other_entry"
@@ -207,6 +223,11 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 		}
 		samples = append(samples, sample)
 	}
+	if err := rows.Err(); err != nil {
+		dbFailure(w, err)
+		return
+	}
+	rows.Close()
 	bucketAt := func(at int64) int64 { return start + (at-start)/resolution*resolution }
 	periods := make(map[int64]probePeriod, duration/resolution)
 	known := make(map[int64]bool)
@@ -223,14 +244,25 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 		periods[bucket] = period
 	}
 	current := "pending"
+	var currentPeriod probePeriod
 	var latest int64
+	type sampleSlot struct{ at, interval int64 }
+	nodeSlots := make(map[sampleSlot]bool)
+	for _, sample := range samples {
+		if sample.node != 0 {
+			nodeSlots[sampleSlot{sample.at, sample.interval}] = true
+		}
+	}
 	for _, sample := range samples {
 		if sample.interval == 0 {
 			continue
 		}
 		latest = max(latest, sample.sampled)
+		if sample.node == 0 && sample.sampled == 0 && nodeSlots[sampleSlot{sample.at, sample.interval}] {
+			continue
+		}
 		if sample.at == end && sample.interval == interval {
-			current = sample.status
+			currentPeriod.add(sample.status)
 		}
 		for at := max(start, sample.at); at < min(end, sample.at+sample.interval); at += 60 {
 			known[at] = true
@@ -239,16 +271,15 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 			addPeriod(sample.at, sample.status)
 		}
 	}
+	if currentPeriod.Status != "" {
+		current = currentPeriod.Status
+	}
 	if current == "pending" {
 		if !enabled {
 			current = "paused"
 		} else if sharedTLS {
 			current = "unsupported"
 		}
-	}
-	if err := rows.Err(); err != nil {
-		dbFailure(w, err)
-		return
 	}
 	type segmentKey struct {
 		index     int

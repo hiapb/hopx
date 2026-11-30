@@ -83,9 +83,9 @@ const periodLabels: Record<string, string> = {
   not_ready: "入口配置尚未就绪",
   other_cadence: "当时使用另一采样间隔",
   unreported: "没有记录到样本",
-  other_entry: "该时段由其他入口采样",
+  other_entry: "旧样本来自其他入口",
   unknown_entry: "旧样本未记录入口",
-  mixed: "包含多个采样时段",
+  mixed: "采样状态不一致",
   paused: "规则已暂停",
   unsupported: "此规则类型不支持定时采样",
 };
@@ -460,7 +460,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
           <h3><Activity size={17} />{range === "live" ? "最近 1 小时" : "历史时间线"}</h3>
           <div className="diagnostic-history-scope">
             {waitingHistory ? <Spin size="small" /> : history && (aggregateHistory || selected) &&
-              <span>{aggregateHistory ? "全部入口" : selected && entryDisplayName(selected)} · {history.sampledBuckets} 个时段已采样</span>}
+              <span>{aggregateHistory ? "全部入口" : selected && entryDisplayName(selected)} · {history.sampledBuckets}{aggregateHistory ? " 组样本" : " 个时段已采样"}</span>}
             <Button size="small" type={aggregateHistory ? "primary" : "default"} aria-pressed={aggregateHistory} onClick={() => {
               setAggregateHistory(value => !value);
               setSelectedLane(undefined);
@@ -495,7 +495,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
           </div>}
           {!stats && !waitingHistory && <p className="diagnostic-empty">{aggregateHistory ? "这个时间范围暂无探测样本。" : "该入口在这个时间范围暂无可归属的探测样本。"}</p>}
         </> : !historyError && <p className="diagnostic-empty">{waitingHistory ? "正在读取样本" : "这个时间范围暂无探测样本。"}</p>}
-        <p className="diagnostic-caption">样本保留 7 天。丢包率按有测量结果的探测统计。{(status?.total ?? 0) > 1 && "多入口轮流采样。"}
+        <p className="diagnostic-caption">样本保留 7 天。丢包率按有测量结果的探测统计。{(status?.total ?? 0) > 1 && "每台入口按同一间隔独立采样。"}
           {!aggregateHistory && (selected?.exits?.length ?? 0) > 1 && "历史按入口统计，包含该入口采样时使用的各个出口。"}</p>
       </section>
     </Modal>

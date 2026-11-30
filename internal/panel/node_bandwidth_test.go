@@ -99,6 +99,15 @@ func TestNodeBandwidthStreamAndCheckpoint(t *testing.T) {
 		inbound != 100 || outbound != 200 {
 		t.Fatalf("live update changed the database checkpoint: %d %d %v", inbound, outbound, err)
 	}
+	newer := heartbeat
+	newer.Metrics.Bandwidth = wire.Bandwidth{HasTotals: true, InBytes: 1000, OutBytes: 1900, InMbps: 7, OutMbps: 3}
+	testRequest(t, client, "POST", base+"/node/sync", headers, newer, 200, nil)
+	var visible []wire.Device
+	testRequest(t, client, "GET", base+"/nodes", nil, nil, 200, &visible)
+	if len(visible) != 1 || visible[0].Metrics.Bandwidth != newer.Metrics.Bandwidth ||
+		len(panel.bandwidthUpdates(map[int64]wire.Device{node.ID: visible[0]})) != 0 {
+		t.Fatalf("older live upload overrode a newer heartbeat: %+v", visible)
+	}
 
 	testRequest(t, client, "POST", base+"/logout", nil, nil, 204, nil)
 	if _, err := stream.ReadString('\n'); err != nil {

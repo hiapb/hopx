@@ -183,14 +183,14 @@ func TestOverlayLineProjectsSharedNodesAndPreservesBilling(t *testing.T) {
 	}}
 	links := []wire.LinkProbe{{Network: "tcp", Lane: "primary", MeasuresTarget: true, Traces: []wire.RouteTrace{trace}}}
 	now := time.Now()
-	if err := s.saveManualRuleProbe(t.Context(), probeKey(memberRule.ID, 300, now.Add(-10*time.Minute)), line.ID, "", links); err != nil {
+	if err := s.saveManualRuleProbe(t.Context(), probeKey(memberRule.ID, 300, now.Add(-10*time.Minute)), line.ID, 0, "", links); err != nil {
 		t.Fatal(err)
 	}
 	trace.Total = &wire.ProbeStep{Status: "ok", Phase: "forward_connect", LatencyMS: 13}
 	trace.Exit = 3
 	trace.Steps[0].Phase, trace.Steps[1].Phase = "line_rtt", "exit_dial"
 	links[0].Traces[0] = trace
-	if err := s.saveManualRuleProbe(t.Context(), probeKey(memberRule.ID, 300, now.Add(-5*time.Minute)), line.ID, "", links); err != nil {
+	if err := s.saveManualRuleProbe(t.Context(), probeKey(memberRule.ID, 300, now.Add(-5*time.Minute)), line.ID, 0, "", links); err != nil {
 		t.Fatal(err)
 	}
 	diagnosticURL := fmt.Sprintf("%s/rules/%d/diagnose", base, memberRule.ID)
@@ -461,6 +461,14 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 		t.Fatalf("grouped entrances do not have distinct sample sources: %+v", diagnostic.Nodes)
 	}
 	now := time.Now()
+	if err := s.planRuleProbes(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	var planned int
+	if err := s.db.QueryRow("SELECT count(*) FROM rule_probe_slots WHERE rule=? AND at=? AND node IN (5,7)",
+		rule.ID, probeKey(rule.ID, 300, now).at).Scan(&planned); err != nil || planned != 2 {
+		t.Fatalf("expected a probe for each grouped entrance in the current period, got %d: %v", planned, err)
+	}
 	for i, sample := range []struct {
 		entry int
 		exit  int64
@@ -476,7 +484,7 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 		links := []wire.LinkProbe{{Network: "tcp", Lane: "primary", MeasuresTarget: true,
 			Traces: []wire.RouteTrace{{Hops: 1, Steps: sample.steps[:2], Total: &sample.steps[2], Exit: sample.exit}}}}
 		if err := s.saveManualRuleProbe(t.Context(), probeKey(rule.ID, 300, now.Add(-time.Duration(i+1)*5*time.Minute)),
-			line.ID, diagnostic.Nodes[sample.entry].HistorySource, links); err != nil {
+			line.ID, diagnostic.Nodes[sample.entry].ID, diagnostic.Nodes[sample.entry].HistorySource, links); err != nil {
 			t.Fatal(err)
 		}
 	}

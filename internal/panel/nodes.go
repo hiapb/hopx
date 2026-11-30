@@ -424,9 +424,13 @@ func (s *Server) visibleDevices(u User, equipmentGroup int64) ([]wire.Device, er
 		if !showAdminIPs {
 			d.UpdateError, d.ApplyError, d.Revision, d.NativeUDPError, d.RelayModeError = "", "", "", "", ""
 		}
-		if live := s.nodeBandwidth[d.ID]; d.Online && live != nil && currentTime.Sub(live.at) < bandwidthFreshness &&
-			s.devices[d.ID].GroupID == d.GroupID {
-			d.Metrics.Bandwidth = live.metrics
+		if latest := s.devices[d.ID]; d.Online && latest.GroupID == d.GroupID {
+			if latest.LastSeen.After(d.LastSeen) && latest.Metrics.HasTotals {
+				d.Metrics.Bandwidth = latest.Metrics.Bandwidth
+			}
+			if live := s.nodeBandwidth[d.ID]; live != nil && live.at.After(latest.LastSeen) && currentTime.Sub(live.at) < bandwidthFreshness {
+				d.Metrics.Bandwidth = live.metrics
+			}
 		}
 		list = append(list, d)
 	}
