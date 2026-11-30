@@ -131,7 +131,7 @@ func TestPeriodicProbeRetriesAndKeepsLateReportAfterRestart(t *testing.T) {
 	testRequest(t, client, "POST", base+"/admin/groups", nil, wire.DeviceGroup{Name: "ingress", Kind: "entry", Ratio: 1000}, 200, &group)
 	var rule, unavailable wire.Rule
 	testRequest(t, client, "POST", base+"/rules", nil, wire.Rule{
-		Name: "periodic", Entry: group.ID, Enabled: true, Targets: []string{"127.0.0.1:443"}, ProbeInterval: 300,
+		Name: "periodic", Entry: group.ID, Enabled: true, Protocol: "haproxy-tcp", Targets: []string{"127.0.0.1:443"}, ProbeInterval: 300,
 	}, 200, &rule)
 	testRequest(t, client, "POST", base+"/rules", nil, wire.Rule{
 		Name: "unavailable", Entry: group.ID, Enabled: true, Targets: []string{"127.0.0.1:444"}, ProbeInterval: 300,
@@ -149,8 +149,11 @@ func TestPeriodicProbeRetriesAndKeepsLateReportAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if forward, ok := ruleInConfig(cache.value, rule.ID); !ok || !forward.HAProxy || forward.Protocol != "tcp" {
+		t.Fatalf("fixture must compile to HAProxy TCP: %+v", forward)
+	}
 	at := time.Now().Truncate(5 * time.Minute).Add(-10 * time.Minute)
-	now := at.Add(280 * time.Second)
+	now := at.Add(290 * time.Second)
 	panel.warmUntil = at.Add(-time.Hour)
 	for id := range credentials {
 		panel.devices[id] = wire.Device{ID: id, GroupID: group.ID, Revision: cache.value.Revision,
@@ -163,7 +166,7 @@ func TestPeriodicProbeRetriesAndKeepsLateReportAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Exercise the second rule's slot without claiming a task.
-	if _, err := panel.db.Exec("UPDATE rule_probe_slots SET due=at+interval WHERE rule=?", unavailable.ID); err != nil {
+	if _, err := panel.db.Exec("UPDATE rule_probe_slots SET due=deadline WHERE rule=?", unavailable.ID); err != nil {
 		t.Fatal(err)
 	}
 	dispatch := func(node int64, now time.Time) wire.DiagnosticTask {
@@ -188,15 +191,18 @@ func TestPeriodicProbeRetriesAndKeepsLateReportAfterRestart(t *testing.T) {
 		t.Fatalf("entrances did not receive separate probes for the same period: first=%+v second=%+v", first, second)
 	}
 	if err := panel.receiveRuleProbe(ctx, firstNode, digest(credentials[firstNode]),
-		&wire.DiagnosticResult{ID: first.ID, RuleStatus: "busy"}, now.Add(time.Second)); err != nil {
+		&wire.DiagnosticResult{ID: first.ID, RuleStatus: "busy"}, now.Add(12*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	panel.pollDiagnostic(firstNode, &wire.DiagnosticResult{ID: first.ID})
-	retry := dispatch(firstNode, now.Add(4*time.Second))
+	retry := dispatch(firstNode, now.Add(14*time.Second))
 	if retry.ID == first.ID || retry.ID == second.ID || retry.ProbeOffset != at.Unix()/300 {
 		t.Fatalf("retry did not stay on the same entrance and period: first=%+v retry=%+v", first, retry)
 	}
 	expired := at.Add(317 * time.Second)
+	busyDevice := panel.devices[secondNode]
+	busyDevice.LastSeen, busyDevice.Metrics.CPU = expired, 90
+	panel.devices[secondNode] = busyDevice
 	if err := panel.probeRuleBatch(ctx, expired, expired.Unix()-2); err != nil {
 		t.Fatal(err)
 	}
@@ -211,6 +217,7 @@ func TestPeriodicProbeRetriesAndKeepsLateReportAfterRestart(t *testing.T) {
 	assertStored(rule.ID, firstNode, "timeout")
 	assertStored(rule.ID, secondNode, "timeout")
 	assertStored(unavailable.ID, firstNode, "offline")
+	assertStored(unavailable.ID, secondNode, "busy")
 
 	server.Close()
 	if err := panel.Close(); err != nil {
@@ -284,14 +291,21 @@ func TestPeriodicProbeRetriesAndKeepsLateReportAfterRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	legacyAt := at.Add(-5 * time.Minute).Unix()
+	for _, node := range []int64{firstNode, secondNode} {
+		if _, err := panel.db.Exec(`INSERT INTO rule_probe_slots(rule,at,interval,entry,node,due,status)
+			VALUES(?,?,300,?,?,?,'timeout')`, rule.ID, legacyAt, group.ID, node, legacyAt); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, node := range []int64{firstNode, secondNode} {
 		var scoped struct {
-			Lanes          []probeHistoryLane
-			Points         []probeHistoryPoint
-			SampledBuckets int
+			Lanes                           []probeHistoryLane
+			Points                          []probeHistoryPoint
+			SampledBuckets, CompleteBuckets int
 		}
 		testRequest(t, client, "GET", diagnosticURL+"/history?range=live&source="+sources[node], nil, nil, 200, &scoped)
-		if scoped.SampledBuckets != 1 || len(scoped.Lanes) == 0 || scoped.Lanes[0].Attempts != 1 {
+		if scoped.SampledBuckets != 1 || scoped.CompleteBuckets != 12 || len(scoped.Lanes) == 0 || scoped.Lanes[0].Attempts != 1 {
 			t.Fatalf("unrelated samples entered the selected node's history: %+v", scoped)
 		}
 		want := probeStats{Attempts: 1, TotalMS: 47, Samples: 1}
@@ -308,12 +322,22 @@ func TestPeriodicProbeRetriesAndKeepsLateReportAfterRestart(t *testing.T) {
 			if node == firstNode && point.At == at.Unix() && (point.Status != "timeout" || point.Recorded != 0) {
 				t.Fatalf("sample from another entry was counted: %+v", point)
 			}
+			if point.At == legacyAt {
+				want := "sampled"
+				if node == secondNode {
+					want = "timeout"
+				}
+				if point.Expected != 1 || point.Status != want {
+					t.Fatalf("legacy sample overlapped another entry or was counted twice: %+v", point)
+				}
+			}
 		}
 	}
 
 	history.Lanes = nil
-	testRequest(t, client, "GET", fmt.Sprintf("%s/rules/%d/diagnose/history?range=live", base, unavailable.ID), nil, nil, 200, &history)
-	if len(history.Points) != 12 || len(history.Lanes) != 0 || history.SampledBuckets != 0 || history.CompleteBuckets != 13 {
+	testRequest(t, client, "GET", fmt.Sprintf("%s/rules/%d/diagnose/history?range=live&source=%s", base, unavailable.ID,
+		ruleProbeSource(unavailable.ID, digest(credentials[firstNode]))), nil, nil, 200, &history)
+	if len(history.Points) != 12 || len(history.Lanes) != 0 || history.SampledBuckets != 0 || history.CompleteBuckets != 12 {
 		t.Fatalf("unexpected coverage without measured samples: %+v", history)
 	}
 	for _, point := range history.Points {

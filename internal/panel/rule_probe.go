@@ -248,9 +248,13 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 	var latest int64
 	type sampleSlot struct{ at, interval int64 }
 	nodeSlots := make(map[sampleSlot]bool)
+	attributedLegacySlots := make(map[sampleSlot]bool)
 	for _, sample := range samples {
+		slot := sampleSlot{sample.at, sample.interval}
 		if sample.node != 0 {
-			nodeSlots[sampleSlot{sample.at, sample.interval}] = true
+			nodeSlots[slot] = true
+		} else if source != "" && sample.interval != 0 && sample.sampled > 0 {
+			attributedLegacySlots[slot] = true
 		}
 	}
 	for _, sample := range samples {
@@ -258,7 +262,11 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 			continue
 		}
 		latest = max(latest, sample.sampled)
-		if sample.node == 0 && sample.sampled == 0 && nodeSlots[sampleSlot{sample.at, sample.interval}] {
+		slot := sampleSlot{sample.at, sample.interval}
+		if sample.node == 0 && sample.sampled == 0 && nodeSlots[slot] {
+			continue
+		}
+		if sample.node != 0 && sample.sampled == 0 && attributedLegacySlots[slot] {
 			continue
 		}
 		if sample.at == end && sample.interval == interval {

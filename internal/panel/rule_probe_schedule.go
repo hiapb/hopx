@@ -171,7 +171,7 @@ type scheduledRuleProbe struct {
 
 func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSince int64) error {
 	nodes := make([]wire.Device, 0)
-	online := make([]int64, 0)
+	availability := make(map[int64]string)
 	free := maxBackgroundChecks
 	s.mu.Lock()
 	for nodeID, check := range s.diagnostics {
@@ -185,56 +185,61 @@ func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSinc
 		if node.Revoked || now.Sub(node.LastSeen) >= 20*time.Second {
 			continue
 		}
-		online = append(online, node.ID)
-		if !node.AcceptLinkProbe || node.ApplyError != "" || s.diagnostics[node.ID].expires.After(now) ||
-			node.Metrics.CPU >= 85 ||
-			(node.Metrics.ConnectionLimit > 0 && node.Metrics.Connections*10 >= int64(node.Metrics.ConnectionLimit)*9) {
-			continue
+		switch {
+		case !node.AcceptLinkProbe:
+			availability[node.ID] = "upgrade"
+		case node.ApplyError != "":
+			availability[node.ID] = "not_ready"
+		case s.diagnostics[node.ID].expires.After(now), node.Metrics.CPU >= 85,
+			node.Metrics.ConnectionLimit > 0 && node.Metrics.Connections*10 >= int64(node.Metrics.ConnectionLimit)*9:
+			availability[node.ID] = "busy"
+		default:
+			availability[node.ID] = "backlog"
+			nodes = append(nodes, node)
 		}
-		nodes = append(nodes, node)
 	}
 	s.mu.Unlock()
+
+	configs := make(map[int64]wire.Config)
+	ready := make([]int64, 0, len(nodes))
+	if free > 0 {
+		s.configMu.RLock()
+		for _, node := range nodes {
+			config := s.publishedDeviceConfig(node)
+			if config.Revision == "" || node.Revision != config.Revision {
+				availability[node.ID] = "not_ready"
+				continue
+			}
+			configs[node.ID] = config
+			ready = append(ready, node.ID)
+		}
+		s.configMu.RUnlock()
+	}
 
 	// A missed scheduler tick has no evidence about node availability at that time.
 	observedSince = max(observedSince, now.Unix()-4)
 	if now.Before(s.warmUntil.Add(5 * time.Second)) {
 		observedSince = now.Unix()
 	}
-	onlineJSON, _ := json.Marshal(online)
+	availabilityJSON, _ := json.Marshal(availability)
 	_, err := s.db.ExecContext(ctx, `UPDATE rule_probe_slots AS p SET status=CASE
 		WHEN p.evidence<>'' THEN p.evidence
 		WHEN p.deadline<=? THEN 'unreported'
 		WHEN p.node=0 THEN 'no_entry'
-		WHEN p.node IN (SELECT value FROM json_each(?)) THEN 'backlog'
-		ELSE 'offline' END
+		ELSE coalesce(json_extract(?, '$."'||p.node||'"'), 'offline') END
 		WHERE (p.rule,p.at,p.interval,p.node) IN (
 			SELECT rule,at,interval,node FROM rule_probe_slots WHERE status='pending' AND deadline<=? ORDER BY deadline LIMIT 256)`,
-		observedSince, string(onlineJSON), now.Unix())
-	if err != nil || free <= 0 || len(nodes) == 0 {
+		observedSince, string(availabilityJSON), now.Unix())
+	if err != nil || len(ready) == 0 {
 		return err
 	}
 
-	configs := make(map[int64]wire.Config)
-	ready := make([]int64, 0, len(nodes))
-	s.configMu.RLock()
-	for _, node := range nodes {
-		config := s.publishedDeviceConfig(node)
-		if config.Revision != "" && node.Revision == config.Revision {
-			configs[node.ID] = config
-			ready = append(ready, node.ID)
-		}
-	}
-	s.configMu.RUnlock()
-
-	if len(ready) == 0 {
-		return nil
-	}
-
+	// A transient busy response near the boundary can still complete the same slot during its grace period.
 	readyJSON, _ := json.Marshal(ready)
 	rows, err := s.db.QueryContext(ctx, `SELECT p.rule,p.at,p.interval,p.entry,p.node,p.tries
 		FROM rule_probe_slots p JOIN rules r ON r.id=p.rule AND r.entry=p.entry JOIN users u ON u.id=r.owner
 		WHERE p.status='pending' AND p.node IN (SELECT value FROM json_each(?))
-		AND p.due<=? AND p.at+p.interval>? AND p.tries<? AND `+ruleProbeEligibleSQL+`
+		AND p.due<=? AND p.deadline>? AND p.tries<? AND `+ruleProbeEligibleSQL+`
 		ORDER BY p.due,p.at,p.rule,p.node LIMIT 64`, string(readyJSON), now.Unix(), now.Unix(), maxProbeTries)
 	if err != nil {
 		return err
@@ -390,7 +395,7 @@ func (s *Server) receiveRuleProbe(ctx context.Context, node int64, credential st
 	state := "unreported"
 	switch result.RuleStatus {
 	case "busy":
-		state = "backlog"
+		state = "busy"
 	case "syncing", "inactive":
 		state = "not_ready"
 	case "running":
