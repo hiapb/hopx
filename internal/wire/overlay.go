@@ -5,6 +5,17 @@ import "net/netip"
 var tailscaleIPv4 = netip.MustParsePrefix("100.64.0.0/10")
 var tailscaleIPv6 = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 
+const DefaultOverlayPort = 38473
+
+type OverlayRole string
+
+const (
+	OverlayOff   OverlayRole = "off"
+	OverlayEntry OverlayRole = "entry"
+	OverlayExit  OverlayRole = "exit"
+	OverlayBoth  OverlayRole = "both"
+)
+
 func TailscaleAddress(value string) bool {
 	address, err := netip.ParseAddr(value)
 	return err == nil && address.Zone() == "" && (tailscaleIPv4.Contains(address) || tailscaleIPv6.Contains(address))

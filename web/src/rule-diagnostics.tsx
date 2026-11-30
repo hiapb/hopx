@@ -152,9 +152,10 @@ function HistoryChart({ points, range, label }: {
   );
 }
 
-export default function RuleDiagnostics({ rule, entryGroup, describePath, renderPath, onClose }: {
+export default function RuleDiagnostics({ rule, entryGroup, describePath, renderPath, onClose, showTransport }: {
   rule: Rule;
   entryGroup?: Group;
+  showTransport: boolean;
   describePath: (path: number[] | null) => string;
   renderPath: (path: number[] | null) => ReactNode;
   onClose: () => void;
@@ -368,7 +369,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
               return <li key={index} data-state={step.status}>
                 <span className="diagnostic-step-icon">{target ? <Crosshair size={16} /> : <GitBranch size={16} />}</span>
                 <div><strong>{target && trace.target ? trace.target : nameFor(step, index, target)}</strong>
-                  <small>{[(step.overlayMode && overlayModeLabel[step.overlayMode]) || transportLabel(step.transport), phaseLabels[step.phase ?? ""]].filter(Boolean).join(" · ") ||
+                  <small>{[(showTransport || entryGroup?.kind !== "overlay") && ((step.overlayMode && overlayModeLabel[step.overlayMode]) || transportLabel(step.transport)), phaseLabels[step.phase ?? ""]].filter(Boolean).join(" · ") ||
                     (step.status === "unknown" ? "未启用 UDP Echo" : "等待上游链路")}</small></div>
                 <span className="diagnostic-step-result">
                   {step.status === "ok" ? step.latencyMs + " ms" : step.status === "failed" ? "失败" : step.status === "unknown" ? "无目标样本" : "未到达"}

@@ -157,7 +157,7 @@ func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSinc
 		WHEN p.evidence<>'' THEN p.evidence
 		WHEN p.deadline<=? THEN 'unreported'
 		WHEN p.entry IN (SELECT value FROM json_each(?)) THEN 'backlog'
-		WHEN EXISTS(SELECT 1 FROM devices d WHERE d.group_id=p.entry) OR EXISTS(SELECT 1 FROM overlay_members m WHERE m.line=p.entry AND m.role='entry') THEN 'offline'
+		WHEN EXISTS(SELECT 1 FROM devices d WHERE d.group_id=p.entry) OR EXISTS(SELECT 1 FROM overlay_effective_members m WHERE m.line=p.entry AND m.role='entry') THEN 'offline'
 		ELSE 'no_entry' END
 		WHERE (p.rule,p.at,p.interval) IN (
 			SELECT rule,at,interval FROM rule_probe_slots WHERE status='pending' AND deadline<=? ORDER BY deadline LIMIT 256)`,
@@ -300,7 +300,7 @@ func (s *Server) issueRuleProbe(ctx context.Context, item scheduledRuleProbe, no
 	updated, err := tx.ExecContext(ctx, `UPDATE rule_probe_slots SET tries=tries+1,last_node=?,due=?,
 		evidence=CASE WHEN evidence IN ('','not_ready') THEN 'unclaimed' ELSE evidence END
 		WHERE rule=? AND at=? AND interval=? AND status='pending' AND tries=? AND due<=?
-		AND EXISTS(SELECT 1 FROM devices d WHERE d.id=? AND (d.group_id=entry OR EXISTS(SELECT 1 FROM overlay_members m
+		AND EXISTS(SELECT 1 FROM devices d WHERE d.id=? AND (d.group_id=entry OR EXISTS(SELECT 1 FROM overlay_effective_members m
 			WHERE m.device=d.id AND m.line=entry AND m.role='entry')))`,
 		node, expiry.Unix(), item.rule, item.at, item.interval, item.tries, now.Unix(), node)
 	if err != nil {
@@ -342,7 +342,7 @@ func (s *Server) receiveRuleProbe(ctx context.Context, node int64, credential st
 	err = tx.QueryRowContext(ctx, `SELECT a.rule,a.at,a.interval,a.ordinal FROM rule_probe_attempts a
 		JOIN rule_probe_slots p ON (p.rule,p.at,p.interval)=(a.rule,a.at,a.interval)
 		JOIN rules r ON r.id=a.rule AND r.entry=p.entry JOIN users u ON u.id=r.owner
-		JOIN devices d ON d.id=a.node AND (d.group_id=p.entry OR EXISTS(SELECT 1 FROM overlay_members m
+		JOIN devices d ON d.id=a.node AND (d.group_id=p.entry OR EXISTS(SELECT 1 FROM overlay_effective_members m
 			WHERE m.device=d.id AND m.line=p.entry AND m.role='entry'))
 		WHERE a.id=? AND a.node=? AND d.token=? AND a.offered=1 AND a.returned=0
 		AND p.sampled=0 AND a.at+a.interval>? AND `+ruleProbeEligibleSQL,

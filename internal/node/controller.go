@@ -218,8 +218,7 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	if e != nil {
 		return e
 	}
-	maxListeners, maxConnections := fileDescriptorBudget(settings.MaxListeners, settings.MaxConnections,
-		state.Registration.RelayAddress != "" || state.Registration.ReverseID != "" || settings.TailscalePort > 0)
+	maxListeners, maxConnections := fileDescriptorBudget(settings.MaxListeners, settings.MaxConnections, true)
 	maxConnections = memorySessionLimit(maxConnections)
 	if maxListeners < 1 || maxConnections < 1 {
 		return errors.New("file descriptor limit too low")
@@ -241,24 +240,17 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	}
 	var overlay *nodeOverlay
 	var overlayDiscovery sync.WaitGroup
+	role := wire.OverlayOff
 	if settings.TailscalePort > 0 {
-		overlay, e = openOverlay(dataContext, settings.Directory)
-		if e != nil {
-			return e
-		}
-		engine.overlay = overlay
-		defer func() {
-			stopData()
-			overlayDiscovery.Wait()
-			overlay.update(nil)
-			if overlay.localAPI != nil {
-				overlay.localAPI.CloseIdleConnections()
-			}
-			if overlay.listener != nil {
-				overlay.listener.Close()
-			}
-		}()
+		role = wire.OverlayBoth
 	}
+	defer func() {
+		stopData()
+		overlayDiscovery.Wait()
+		if overlay != nil {
+			overlay.deactivate()
+		}
+	}()
 	var relayBind string
 	var relayListener net.Listener
 	initialRelayMode := state.Registration.RelayTransport
@@ -332,9 +324,9 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 		}
 		config.RouteSets = nil
 		config.HopTable = nil
-		if overlay == nil && slices.ContainsFunc(config.Rules, wire.Forward.UsesOverlay) {
+		if slices.ContainsFunc(config.Rules, wire.Forward.UsesOverlay) {
 			config.Rules = slices.DeleteFunc(config.Rules, wire.Forward.UsesOverlay)
-			config.Revision = ""
+			config.Revision = "local-" + config.Revision
 		}
 		for i := range config.Rules {
 			forward := &config.Rules[i]
@@ -480,22 +472,44 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 		heartbeat.AcceptHAProxyHandoff = true
 		heartbeat.AcceptHAProxyQuota = true
 		heartbeat.HostKey = hostKey
+		heartbeat.AcceptOverlayRole = true
 		var overlayGeneration uint64
-		if overlay != nil {
-			if time.Now().After(nextOverlayCheck) {
-				if nextOverlayCheck.IsZero() {
-					overlay.discover(engine, settings.TailscalePort)
-				} else if overlay.discovering.CompareAndSwap(false, true) {
-					overlayDiscovery.Go(func() {
-						defer overlay.discovering.Store(false)
-						overlay.discover(engine, settings.TailscalePort)
-					})
+		if role != wire.OverlayOff {
+			if overlay == nil && time.Now().After(nextOverlayCheck) {
+				manager, err := openOverlay(dataContext, settings.Directory)
+				if err != nil {
+					nextOverlayCheck = time.Now().Add(5 * time.Second)
+					slog.Warn("prepare Tailscale relay", "error", err)
+				} else {
+					overlay = manager
+					engine.mu.Lock()
+					engine.overlay = manager
+					engine.mu.Unlock()
 				}
-				nextOverlayCheck = time.Now().Add(5 * time.Second)
 			}
-			status, generation, permissionRevision := overlay.snapshot()
-			heartbeat.Overlay = &status
-			overlayGeneration, heartbeat.OverlayRevision = generation, permissionRevision
+			if overlay == nil {
+				heartbeat.Overlay = &wire.OverlayStatus{Error: "无法准备私网配置"}
+			} else {
+				if time.Now().After(nextOverlayCheck) {
+					port := 0
+					if role == wire.OverlayBoth || role == wire.OverlayExit {
+						port = settings.TailscalePort
+						if port == 0 {
+							port = wire.DefaultOverlayPort
+						}
+					}
+					if overlay.discovering.CompareAndSwap(false, true) {
+						overlayDiscovery.Go(func() {
+							defer overlay.discovering.Store(false)
+							overlay.discover(engine, port)
+						})
+					}
+					nextOverlayCheck = time.Now().Add(5 * time.Second)
+				}
+				status, generation, permissionRevision := overlay.snapshot()
+				heartbeat.Overlay = &status
+				overlayGeneration, heartbeat.OverlayRevision = generation, permissionRevision
+			}
 		}
 		heartbeat.AcceptPortCheck = true
 		metrics.TCPConnections += int64(engine.proxy.connections)
@@ -588,6 +602,14 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 				_ = os.Remove(filepath.Join(spool, report.ID+".json"))
 			}
 			engine.quota.apply(reply.QuotaGrants, reply.ClosedGrants)
+			if nextRole := reply.OverlayRole; nextRole != "" && nextRole != role {
+				role, nextOverlayCheck = nextRole, time.Time{}
+				overlayDiscovery.Wait()
+				if overlay != nil && (role == wire.OverlayOff || role == wire.OverlayEntry) {
+					overlay.deactivate()
+				}
+				delay = min(delay, time.Second)
+			}
 			if overlay != nil {
 				overlay.syncPermissions(overlayGeneration, reply.OverlayRevision, reply.OverlayAccess)
 			}

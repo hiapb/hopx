@@ -8,6 +8,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -238,5 +239,76 @@ func TestOverlayQuotaPreservesStandbyHeadroom(t *testing.T) {
 	var used int64
 	if err := s.db.QueryRow("SELECT used FROM users WHERE id=1").Scan(&used); err != nil || used != 1 {
 		t.Fatalf("final usage %d, %v", used, err)
+	}
+}
+
+func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
+	s, err := Open(Options{Database: filepath.Join(t.TempDir(), "overlay-groups.db"), AdminPassword: "fixture-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	server := httptest.NewServer(s.Handler())
+	defer server.Close()
+	jar, _ := cookiejar.New(nil)
+	admin := &http.Client{Jar: jar}
+	base := server.URL + "/api"
+	testRequest(t, admin, "POST", base+"/login", nil, map[string]string{"name": "admin", "password": "fixture-password"}, 200, nil)
+	giveFixtureUsersActivePlan(t, s)
+	_, err = s.db.Exec(`
+		INSERT INTO groups(id,name,kind,first_port,last_port,ratio,user_group,offline_seconds,connect_host) VALUES
+		(1,'Ingress','entry',10000,65525,1000,0,30,'ingress.example.org'),
+		(2,'Egress','exit',10000,65525,1000,0,30,'');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line, sibling overlayLine
+	input := overlayLine{Name: "Custom route", Ratio: 1500, Enabled: true, Strategy: "fixed",
+		Groups: []overlayGroupMember{{1, "entry", 1}, {2, "primary", 1}}}
+	testRequest(t, admin, "POST", base+"/admin/overlay-lines", nil, input, 200, &line)
+	input.Name = "Sibling route"
+	testRequest(t, admin, "POST", base+"/admin/overlay-lines", nil, input, 200, &sibling)
+	var rule wire.Rule
+	testRequest(t, admin, "POST", base+"/rules", nil, wire.Rule{Name: "reserved", Entry: line.ID, Port: 19080, Enabled: true,
+		Targets: []string{"127.0.0.1:80"}}, 200, &rule)
+	testRequest(t, admin, "POST", base+"/rules", nil, wire.Rule{Name: "conflict without enrolled nodes", Entry: sibling.ID, Port: 19080, Enabled: true,
+		Targets: []string{"127.0.0.1:81"}}, 400, nil)
+	_, err = s.db.Exec(`INSERT INTO devices(id,group_id,token,registration) VALUES
+		(5,1,'entry','{"name":"localhost"}'),(6,2,'exit','{"name":"localhost"}')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, group := range map[int64]int64{5: 1, 6: 2} {
+		address := fmt.Sprintf("100.64.0.%d", id)
+		s.mu.Lock()
+		s.devices[id] = wire.Device{ID: id, GroupID: group, LastSeen: time.Now(),
+			Overlay: &wire.OverlayStatus{Address: address, Tailnet: "test", Hop: &wire.Hop{Addr: address + ":38473"}}}
+		s.mu.Unlock()
+	}
+	for id, role := range map[int64]wire.OverlayRole{5: wire.OverlayEntry, 6: wire.OverlayExit} {
+		if got, err := s.overlayRole(t.Context(), id); err != nil || got != role {
+			t.Fatalf("new member %d: %s, %v", id, got, err)
+		}
+	}
+	config, _, err := s.projectOverlay(s.devices[5], cachedConfig{})
+	if err != nil || len(config.value.Rules) != 1 || len(config.value.Rules[0].Routes) != 1 {
+		t.Fatalf("new member did not receive the line rules: %+v, %v", config.value, err)
+	}
+	if groups, err := s.overlayGroupInfo(); err != nil || !slices.Contains(groups[line.ID].hosts, "ingress.example.org") {
+		t.Fatalf("public device group address was lost: %+v, %v", groups, err)
+	}
+	testRequest(t, admin, "DELETE", fmt.Sprintf("%s/admin/overlay-lines/%d", base, line.ID), nil, nil, 409, nil)
+	testRequest(t, admin, "DELETE", fmt.Sprintf("%s/rules/%d", base, rule.ID), nil, nil, 204, nil)
+	for _, id := range []int64{line.ID, sibling.ID} {
+		testRequest(t, admin, "DELETE", fmt.Sprintf("%s/admin/overlay-lines/%d", base, id), nil, nil, 204, nil)
+	}
+	removed, err := s.overlayRole(t.Context(), 6)
+	if err != nil || removed != wire.OverlayOff {
+		t.Fatalf("last line left an active exit: %s, %v", removed, err)
+	}
+	var devices int
+	if err := s.db.QueryRow("SELECT count(*) FROM devices").Scan(&devices); err != nil || devices != 2 {
+		t.Fatalf("deleting lines changed physical devices: %d, %v", devices, err)
 	}
 }

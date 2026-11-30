@@ -164,7 +164,7 @@ func nextGrant(tx *sql.Tx, node, owner, epoch int64, generation string, now, win
 			SELECT DISTINCT r.entry FROM rules r WHERE r.owner=? AND json_extract(r.json,'$.enabled')=1
 			AND coalesce(json_extract(r.json,'$.tlsShared'),0)=0 AND `+ruleRouteReadySQL+`)
 			SELECT count(DISTINCT m.device) FROM lines JOIN overlay_lines l ON l.group_id=lines.entry
-			JOIN overlay_members m ON m.line=l.group_id JOIN devices d ON d.id=m.device
+			JOIN overlay_effective_members m ON m.line=l.group_id JOIN devices d ON d.id=m.device
 			JOIN groups g ON g.id=CASE WHEN m.role='entry' THEN m.line ELSE d.group_id END
 			WHERE l.enabled AND g.ratio>0 AND d.token NOT LIKE 'revoked:%'`, owner).Scan(&participants); err != nil {
 			return grant, err

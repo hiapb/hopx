@@ -240,7 +240,7 @@ func (s *Server) deviceGroupSnapshot(forRouting bool, group int64) ([]wire.Devic
 		",d.in_bytes,d.out_bytes,d.status_hidden_at FROM devices d JOIN groups g ON g.id=d.group_id"
 	var args []any
 	if group != 0 {
-		query += " WHERE d.id IN(SELECT id FROM devices WHERE group_id=?1 UNION SELECT device FROM overlay_members WHERE line=?1 AND role='entry')"
+		query += " WHERE d.id IN(SELECT id FROM devices WHERE group_id=?1 UNION SELECT device FROM overlay_effective_members WHERE line=?1 AND role='entry')"
 		args = append(args, group)
 	}
 	rows, e := s.db.Query(query+" ORDER BY d.id", args...)
@@ -1097,7 +1097,7 @@ func addIngressTraffic(tx *sql.Tx, node, group, collected int64, batch [][3]int6
 	}
 	const insert = "INSERT INTO traffic(rule_id,inbound,outbound) "
 	// Accept a recently removed member's spooled samples within its previous lease.
-	const ingress = `(r.entry=?2 OR EXISTS(SELECT 1 FROM overlay_members m WHERE m.line=r.entry AND m.device=?3 AND m.role='entry')
+	const ingress = `(r.entry=?2 OR EXISTS(SELECT 1 FROM overlay_effective_members m WHERE m.line=r.entry AND m.device=?3 AND m.role='entry')
 		OR EXISTS(SELECT 1 FROM overlay_retired_ingress m WHERE m.line=r.entry AND m.device=?3
 			AND ?4 BETWEEN unixepoch()-604800 AND m.retired+30))`
 	const addTotals = ` ON CONFLICT(rule_id) DO UPDATE SET inbound=inbound+excluded.inbound,outbound=outbound+excluded.outbound
@@ -1365,6 +1365,13 @@ func (s *Server) syncNode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	out := wire.Sync{EnableNativeUDP: nativeUDP, LiveBandwidth: bandwidth != nil}
+	if input.AcceptOverlayRole {
+		out.OverlayRole, err = s.overlayRole(r.Context(), id)
+		if err != nil {
+			dbFailure(w, err)
+			return
+		}
+	}
 	if input.AcceptExitMeter {
 		out.MeterKey, out.MeterGroup = s.meterKey.Public().(ed25519.PublicKey), group
 	}

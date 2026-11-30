@@ -296,6 +296,7 @@ type ResourceBytes struct {
 }
 
 type Heartbeat struct {
+	AcceptOverlayRole           bool              `json:"acceptOverlayRole,omitempty"`
 	OverlayRevision             string            `json:"overlayRevision,omitempty"`
 	HostKey                     string            `json:"hostKey,omitempty"`
 	Overlay                     *OverlayStatus    `json:"overlay,omitempty"`
@@ -375,6 +376,7 @@ type Release struct {
 }
 
 type Sync struct {
+	OverlayRole     OverlayRole       `json:"overlayRole,omitempty"`
 	OverlayRevision string            `json:"overlayRevision,omitempty"`
 	OverlayAccess   []OverlayAccess   `json:"overlayAccess,omitempty"`
 	LiveBandwidth   bool              `json:"liveBandwidth,omitempty"`

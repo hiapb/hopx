@@ -270,7 +270,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
     label: group.name,
     displayLabel: groupLabel(group.id),
     description: [
-      group.kind === "overlay" ? "Tailscale 组网" : group.kind === "chain" ? "链式出口" : group.owner ? "自有出口" : "",
+      group.kind === "chain" ? "链式出口" : group.owner ? "自有出口" : "",
       ["relay", "exit", "both"].includes(group.kind) ? "GOST · " + relayModeLabel(group.relayMode) : "",
       group.onlineDevices === 0 ? "无在线节点" : "",
     ].filter(Boolean).join(" · "),
@@ -336,7 +336,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
       </span>)}
     </span>;
   const describeRuleExit = (rule: Rule) => groupsByID.get(rule.entry)?.kind === "overlay"
-    ? <span className="rule-group-label"><Network size={14} aria-hidden="true" />组网出口</span>
+    ? <span className="rule-group-label">自动分配</span>
     : pathWithRatio(rule.path, rule.routeRepair?.path);
   const connectionAddresses = (rule: Rule) => {
     if (!rule.entry) return [];
@@ -1071,7 +1071,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
           <p className="dialog-note">更换入口时会从目标设备组重新分配端口。</p>
         </Form>
       </Modal>
-      {diagnosticRule && <RuleDiagnostics rule={diagnosticRule} entryGroup={groupsByID.get(diagnosticRule.entry)}
+      {diagnosticRule && <RuleDiagnostics rule={diagnosticRule} entryGroup={groupsByID.get(diagnosticRule.entry)} showTransport={user.admin}
         describePath={describePath} renderPath={pathWithRatio} onClose={() => setDiagnosticRule(undefined)} />}
       <Drawer open={!!addressRule} title="入口连接地址" onClose={() => setAddressRule(undefined)}>
         {addressRule && <Space direction="vertical" style={{width:"100%"}}>
@@ -1189,7 +1189,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
               rules={[{ required: true }]}
             >
               <Select {...groupSelect} showSearch options={entries}
-                placeholder="选择入口或组网线路" onChange={id => {
+                placeholder="选择入口设备组" onChange={id => {
                   if (groupsByID.get(id)?.kind === "overlay" && usesHAProxy) form.setFieldValue("protocol", "inherit");
                   if (!editing?.routeRepair?.entry || ruleEntry) form.setFieldsValue({ path: [], backupPath: [] });
                   form.setFieldValue("confirmRoute", false);

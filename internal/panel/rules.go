@@ -185,6 +185,18 @@ func (s *Server) saveGroup(w http.ResponseWriter, r *http.Request, u User) {
 			fail(w, 400, "链式出口与实体设备组不能互相转换")
 			return
 		}
+		if existing.Kind != g.Kind {
+			var entryRole, exitRole bool
+			if e = tx.QueryRow(`SELECT coalesce(max(role='entry'),0),coalesce(max(role<>'entry'),0)
+				FROM overlay_groups WHERE device_group=?`, g.ID).Scan(&entryRole, &exitRole); e != nil {
+				dbFailure(w, e)
+				return
+			}
+			if entryRole && !overlayGroupRole(g.Kind, "entry") || exitRole && !overlayGroupRole(g.Kind, "primary") {
+				fail(w, 409, "设备组正在组网中使用，请先调整线路中的角色")
+				return
+			}
+		}
 		if (g.Kind == "relay" || g.Kind == "both") && g.Kind != existing.Kind {
 			fail(w, 400, "请选择仅监控、入口、出口或链式出口")
 			return
@@ -418,6 +430,15 @@ func (s *Server) deleteGroup(w http.ResponseWriter, r *http.Request, u User) {
 	}
 	if used != 0 {
 		fail(w, 409, "设备组仍被链路使用")
+		return
+	}
+	var overlayUsed bool
+	if e = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM overlay_groups WHERE device_group=?)", id).Scan(&overlayUsed); e != nil {
+		dbFailure(w, e)
+		return
+	}
+	if overlayUsed {
+		fail(w, 409, "设备组仍被组网使用，请先移除该组的关联")
 		return
 	}
 	if _, e = tx.Exec("DELETE FROM groups WHERE id=?", id); e != nil {
@@ -1021,11 +1042,17 @@ func (s *Server) checkGroupCapacity(tx *sql.Tx, group int64) error {
 	}
 	rows, err := tx.Query(`WITH nodes AS (
 		SELECT id,group_id FROM devices WHERE group_id=?1 AND token NOT LIKE 'revoked:%'
-		UNION SELECT d.id,d.group_id FROM overlay_members m JOIN devices d ON d.id=m.device
+		UNION SELECT d.id,d.group_id FROM overlay_effective_members m JOIN devices d ON d.id=m.device
 			WHERE m.line=?1 AND m.role='entry' AND d.token NOT LIKE 'revoked:%'
+	), empty_groups AS (
+		SELECT device_group FROM overlay_groups WHERE line=?1 AND role='entry'
+		UNION SELECT ?1 WHERE EXISTS (SELECT 1 FROM overlay_groups WHERE device_group=?1 AND role='entry')
+		EXCEPT SELECT group_id FROM nodes
 	), scopes AS (
 		SELECT 0 AS node, ?1 AS entry UNION SELECT id,group_id FROM nodes
-		UNION SELECT m.device,m.line FROM overlay_members m JOIN nodes n ON n.id=m.device WHERE m.role='entry'
+		UNION SELECT m.device,m.line FROM overlay_effective_members m JOIN nodes n ON n.id=m.device WHERE m.role='entry'
+		UNION SELECT -device_group,device_group FROM empty_groups
+		UNION SELECT -m.device_group,m.line FROM overlay_groups m JOIN empty_groups g USING(device_group) WHERE m.role='entry'
 	), per_rule AS (
 		SELECT r.entry, CASE WHEN json_extract(r.json,'$.protocol')='haproxy-both' THEN 'both'
 			WHEN json_extract(r.json,'$.protocol')='inherit' THEN

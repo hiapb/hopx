@@ -30,17 +30,24 @@ type overlayMember struct {
 	Weight int    `json:"weight"`
 }
 
+type overlayGroupMember struct {
+	Group  int64  `json:"group"`
+	Role   string `json:"role"`
+	Weight int    `json:"weight"`
+}
+
 type overlayLine struct {
-	ID          int64           `json:"id"`
-	Name        string          `json:"name"`
-	Ratio       int64           `json:"ratio"`
-	Enabled     bool            `json:"enabled"`
-	Strategy    string          `json:"strategy"`
-	DirectOnly  bool            `json:"directOnly"`
-	UserGroups  []int64         `json:"userGroups"`
-	ConnectHost string          `json:"connectHost"`
-	Members     []overlayMember `json:"members"`
-	Rules       int             `json:"rules"`
+	ID          int64                `json:"id"`
+	Name        string               `json:"name"`
+	Ratio       int64                `json:"ratio"`
+	Enabled     bool                 `json:"enabled"`
+	Strategy    string               `json:"strategy"`
+	DirectOnly  bool                 `json:"directOnly"`
+	UserGroups  []int64              `json:"userGroups"`
+	ConnectHost string               `json:"connectHost"`
+	Members     []overlayMember      `json:"members"`
+	Groups      []overlayGroupMember `json:"groups,omitempty"`
+	Rules       int                  `json:"rules"`
 }
 
 func (s *Server) isOverlayLine(entry int64) bool {
@@ -64,7 +71,8 @@ func (s *Server) overlayRulePortChanged(rule wire.Rule) bool {
 func (s *Server) overlayCatalog(w http.ResponseWriter, r *http.Request, _ User) {
 	rows, err := s.db.QueryContext(r.Context(), `SELECT g.id,g.name,g.ratio,g.user_groups,g.connect_host,l.enabled,l.strategy,l.direct_only,
 		(SELECT count(*) FROM rules WHERE entry=g.id),
-		(SELECT json_group_array(json_object('device',device,'role',role,'weight',weight)) FROM overlay_members WHERE line=g.id)
+		(SELECT json_group_array(json_object('device',device,'role',role,'weight',weight)) FROM overlay_effective_members WHERE line=g.id),
+		(SELECT json_group_array(json_object('group',device_group,'role',role,'weight',weight)) FROM overlay_groups WHERE line=g.id)
 		FROM overlay_lines l JOIN groups g ON g.id=l.group_id ORDER BY g.name,g.id`)
 	if err != nil {
 		dbFailure(w, err)
@@ -74,12 +82,13 @@ func (s *Server) overlayCatalog(w http.ResponseWriter, r *http.Request, _ User) 
 	lines := []overlayLine{}
 	for rows.Next() {
 		var line overlayLine
-		var users, members string
-		if err := rows.Scan(&line.ID, &line.Name, &line.Ratio, &users, &line.ConnectHost, &line.Enabled, &line.Strategy, &line.DirectOnly, &line.Rules, &members); err != nil {
+		var users, members, groups string
+		if err := rows.Scan(&line.ID, &line.Name, &line.Ratio, &users, &line.ConnectHost, &line.Enabled, &line.Strategy, &line.DirectOnly, &line.Rules, &members, &groups); err != nil {
 			dbFailure(w, err)
 			return
 		}
-		if json.Unmarshal([]byte(users), &line.UserGroups) != nil || json.Unmarshal([]byte(members), &line.Members) != nil {
+		if json.Unmarshal([]byte(users), &line.UserGroups) != nil || json.Unmarshal([]byte(members), &line.Members) != nil ||
+			json.Unmarshal([]byte(groups), &line.Groups) != nil {
 			dbFailure(w, errors.New("invalid overlay line configuration"))
 			return
 		}
@@ -101,12 +110,25 @@ func (s *Server) overlayCatalog(w http.ResponseWriter, r *http.Request, _ User) 
 		dbFailure(w, err)
 		return
 	}
-	siteGroups := make(map[int64]bool, len(groups))
+	type groupOption struct {
+		ID        int64  `json:"id"`
+		Name      string `json:"name"`
+		Kind      string `json:"kind"`
+		Nodes     int    `json:"nodes"`
+		Ready     int    `json:"ready"`
+		ExitReady int    `json:"exitReady"`
+	}
+	siteGroups := make(map[int64]*groupOption, len(groups))
+	groupOptions := make([]groupOption, 0, len(groups))
 	for _, g := range groups {
-		siteGroups[g.ID] = g.Owner == 0
+		if g.Owner == 0 && (overlayGroupRole(g.Kind, "entry") || overlayGroupRole(g.Kind, "primary")) {
+			groupOptions = append(groupOptions, groupOption{ID: g.ID, Name: g.Name, Kind: g.Kind})
+			siteGroups[g.ID] = &groupOptions[len(groupOptions)-1]
+		}
 	}
 	type deviceOption struct {
 		ID        int64             `json:"id"`
+		Group     int64             `json:"group"`
 		Name      string            `json:"name"`
 		Online    bool              `json:"online"`
 		Address   string            `json:"address,omitempty"`
@@ -117,18 +139,60 @@ func (s *Server) overlayCatalog(w http.ResponseWriter, r *http.Request, _ User) 
 	}
 	options := make([]deviceOption, 0, len(devices))
 	for _, d := range devices {
-		if d.Revoked || !siteGroups[d.GroupID] {
+		group := siteGroups[d.GroupID]
+		if d.Revoked || group == nil {
 			continue
 		}
-		item := deviceOption{ID: d.ID, Name: d.Name, Online: d.Online}
+		group.Nodes++
+		item := deviceOption{ID: d.ID, Group: d.GroupID, Name: d.Name, Online: d.Online}
 		if d.Overlay != nil {
 			item.Address, item.Tailnet, item.Error = d.Overlay.Address, d.Overlay.Tailnet, d.Overlay.Error
 			item.ExitReady = d.Overlay.Hop != nil
 			item.Peers = d.Overlay.Peers
+			if item.Online && item.Address != "" {
+				group.Ready++
+				if item.ExitReady {
+					group.ExitReady++
+				}
+			}
 		}
 		options = append(options, item)
 	}
-	respond(w, 200, map[string]any{"lines": lines, "devices": options})
+	respond(w, 200, map[string]any{"lines": lines, "groups": groupOptions, "devices": options})
+}
+
+func overlayGroupRole(kind, role string) bool {
+	if role == "entry" {
+		return kind == "entry" || kind == "both"
+	}
+	return kind == "exit" || kind == "both" || kind == "relay" || kind == "monitor"
+}
+
+type overlayQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func overlayGroupDevices(ctx context.Context, db overlayQueryer, groups []overlayGroupMember) ([]overlayMember, error) {
+	raw, err := json.Marshal(groups)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT d.id,json_extract(m.value,'$.role'),json_extract(m.value,'$.weight')
+		FROM json_each(?) m JOIN devices d ON d.group_id=json_extract(m.value,'$.group')
+		WHERE d.token NOT LIKE 'revoked:%' ORDER BY d.id`, string(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var members []overlayMember
+	for rows.Next() {
+		var m overlayMember
+		if err := rows.Scan(&m.Device, &m.Role, &m.Weight); err != nil {
+			return nil, err
+		}
+		members = append(members, m)
+	}
+	return members, rows.Err()
 }
 
 func (s *Server) saveOverlayLine(w http.ResponseWriter, r *http.Request, u User) {
@@ -141,22 +205,39 @@ func (s *Server) saveOverlayLine(w http.ResponseWriter, r *http.Request, u User)
 	line.ConnectHost = strings.TrimSpace(line.ConnectHost)
 	if line.Name == "" || len(line.Name) > 120 || line.Ratio < 0 || line.Ratio > 100000 ||
 		!slices.Contains([]string{"fixed", "failover", "weighted"}, line.Strategy) ||
-		len(line.Members) > 128 || len(line.UserGroups) > 256 ||
+		len(line.Members) > 128 || len(line.Groups) > 128 || len(line.UserGroups) > 256 ||
 		(line.ConnectHost != "" && !publicOverlayHost(line.ConnectHost)) {
 		fail(w, 400, "请检查线路名称、倍率、入口域名和选路策略")
 		return
 	}
-	seen := make(map[int64]bool, len(line.Members))
+	seen := make(map[int64]bool, len(line.Groups)+len(line.Members))
 	counts := make(map[string]int, 3)
-	for i := range line.Members {
-		m := &line.Members[i]
-		if m.Device <= 0 || seen[m.Device] || !slices.Contains([]string{"entry", "primary", "backup"}, m.Role) ||
-			m.Weight < 0 || m.Weight > 100 {
-			fail(w, 400, "线路节点、角色或权重无效")
+	validMember := func(id int64, role string, weight int) bool {
+		if id <= 0 || seen[id] || !slices.Contains([]string{"entry", "primary", "backup"}, role) ||
+			weight < 0 || weight > 100 {
+			return false
+		}
+		seen[id] = true
+		counts[role]++
+		return true
+	}
+	if line.Groups != nil {
+		line.Members = nil
+	}
+	for i := range line.Groups {
+		m := &line.Groups[i]
+		if !validMember(m.Group, m.Role, m.Weight) {
+			fail(w, 400, "请检查设备组、角色或权重")
 			return
 		}
-		seen[m.Device] = true
-		counts[m.Role]++
+		m.Weight = max(1, m.Weight)
+	}
+	for i := range line.Members {
+		m := &line.Members[i]
+		if !validMember(m.Device, m.Role, m.Weight) {
+			fail(w, 400, "请检查节点、角色或权重")
+			return
+		}
 		m.Weight = max(1, m.Weight)
 	}
 	if counts["entry"] == 0 || counts["primary"] == 0 ||
@@ -171,7 +252,16 @@ func (s *Server) saveOverlayLine(w http.ResponseWriter, r *http.Request, u User)
 		line.UserGroups = []int64{}
 	}
 	if line.Enabled && line.ID != 0 {
-		if status, err := s.checkOverlayMembershipPorts(r.Context(), line, u); err != nil {
+		preview := line
+		if len(line.Groups) > 0 {
+			var err error
+			preview.Members, err = overlayGroupDevices(r.Context(), s.db, line.Groups)
+			if err != nil {
+				dbFailure(w, err)
+				return
+			}
+		}
+		if status, err := s.checkOverlayMembershipPorts(r.Context(), preview, u); err != nil {
 			if status == http.StatusInternalServerError {
 				dbFailure(w, err)
 			} else {
@@ -186,6 +276,25 @@ func (s *Server) saveOverlayLine(w http.ResponseWriter, r *http.Request, u User)
 		return
 	}
 	defer tx.Rollback()
+	for _, member := range line.Groups {
+		var kind string
+		err := tx.QueryRow("SELECT kind FROM groups WHERE id=? AND owner=0", member.Group).Scan(&kind)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && !overlayGroupRole(kind, member.Role) {
+			fail(w, 400, "请选择对应类型的站点设备组")
+			return
+		}
+		if err != nil {
+			dbFailure(w, err)
+			return
+		}
+	}
+	if len(line.Groups) > 0 {
+		line.Members, err = overlayGroupDevices(r.Context(), tx, line.Groups)
+		if err != nil {
+			dbFailure(w, err)
+			return
+		}
+	}
 	for _, id := range line.UserGroups {
 		var exists bool
 		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM user_groups WHERE id=? AND id>0)", id).Scan(&exists); err != nil || !exists {
@@ -194,6 +303,9 @@ func (s *Server) saveOverlayLine(w http.ResponseWriter, r *http.Request, u User)
 		}
 	}
 	for _, m := range line.Members {
+		if len(line.Groups) > 0 {
+			break
+		}
 		var exists bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM devices d JOIN groups g ON g.id=d.group_id
 			WHERE d.id=? AND d.token NOT LIKE 'revoked:%' AND g.owner=0)`, m.Device).Scan(&exists); err != nil || !exists {
@@ -274,19 +386,36 @@ func (s *Server) saveOverlayLine(w http.ResponseWriter, r *http.Request, u User)
 		line.ID, line.Enabled, line.Strategy, line.DirectOnly)
 	if err == nil {
 		_, err = tx.Exec(`INSERT INTO overlay_retired_ingress(line,device,retired)
-			SELECT line,device,unixepoch() FROM overlay_members WHERE line=? AND role='entry' AND device NOT IN
+			SELECT line,device,unixepoch() FROM overlay_effective_members WHERE line=? AND role='entry' AND device NOT IN
 			(SELECT json_extract(value,'$.device') FROM json_each(?) WHERE json_extract(value,'$.role')='entry')
 			ON CONFLICT(line,device) DO UPDATE SET retired=excluded.retired`, line.ID, string(entries))
 	}
 	if err == nil {
 		_, err = tx.Exec("DELETE FROM overlay_members WHERE line=?", line.ID)
 	}
+	if err == nil {
+		_, err = tx.Exec("DELETE FROM overlay_groups WHERE line=?", line.ID)
+	}
 	if err == nil && !line.Enabled {
 		_, err = tx.Exec("DELETE FROM rule_probe_slots WHERE entry=? AND status='pending' AND sampled=0", line.ID)
 	}
-	for _, m := range line.Members {
-		if err == nil {
-			_, err = tx.Exec("INSERT INTO overlay_members(line,device,role,weight) VALUES(?,?,?,?)", line.ID, m.Device, m.Role, m.Weight)
+	if err == nil {
+		_, err = tx.Exec(`UPDATE rules SET json=json_set(json,'$.entry',0,'$.routeRepair',
+			json_patch(coalesce(json_extract(json,'$.routeRepair'),'{}'),'{"entry":true}'))
+			WHERE entry=? AND owner IN (SELECT id FROM users WHERE admin=0 AND group_id NOT IN (SELECT value FROM json_each(?)))`,
+			line.ID, string(groups))
+	}
+	if len(line.Groups) > 0 {
+		for _, m := range line.Groups {
+			if err == nil {
+				_, err = tx.Exec("INSERT INTO overlay_groups(line,device_group,role,weight) VALUES(?,?,?,?)", line.ID, m.Group, m.Role, m.Weight)
+			}
+		}
+	} else {
+		for _, m := range line.Members {
+			if err == nil {
+				_, err = tx.Exec("INSERT INTO overlay_members(line,device,role,weight) VALUES(?,?,?,?)", line.ID, m.Device, m.Role, m.Weight)
+			}
 		}
 	}
 	if err != nil {
@@ -334,7 +463,7 @@ func (s *Server) checkOverlayMembershipPorts(ctx context.Context, line overlayLi
 		}
 		device := s.devices[member.Device]
 		device.Online = !device.LastSeen.IsZero() && time.Since(device.LastSeen) < 30*time.Second
-		if device.Online && device.Overlay != nil && device.Overlay.Address != "" {
+		if device.Online && device.AcceptPortCheck {
 			added = append(added, device)
 		}
 	}
@@ -386,16 +515,20 @@ func (s *Server) deleteOverlayLine(w http.ResponseWriter, r *http.Request, _ Use
 }
 
 // Both ordinary groups and named lines can occupy the same physical node.
-const overlappingOverlayEntries = `WITH seeds AS (
+const overlappingOverlayEntries = `WITH entry_groups AS (
+	SELECT ?1 AS id UNION SELECT device_group FROM overlay_groups WHERE line=?1 AND role='entry'
+), seeds AS (
 	SELECT d.id,d.group_id FROM devices d WHERE d.group_id=?1 AND d.token NOT LIKE 'revoked:%'
-	UNION SELECT d.id,d.group_id FROM overlay_members m JOIN devices d ON d.id=m.device
+	UNION SELECT d.id,d.group_id FROM overlay_effective_members m JOIN devices d ON d.id=m.device
 		WHERE m.line=?1 AND m.role='entry' AND d.token NOT LIKE 'revoked:%'
 ), hosts AS (
 	SELECT id,group_id FROM seeds UNION SELECT d.id,d.group_id FROM seeds s
 	JOIN node_hosts n ON n.device=s.id JOIN node_hosts other ON other.host_key=n.host_key JOIN devices d ON d.id=other.device
 	WHERE d.token NOT LIKE 'revoked:%'
 ), entries AS (
-	SELECT ?1 AS id UNION SELECT group_id FROM hosts UNION SELECT m.line FROM overlay_members m JOIN hosts h ON h.id=m.device WHERE m.role='entry'
+	SELECT id FROM entry_groups UNION SELECT group_id FROM hosts
+	UNION SELECT line FROM overlay_groups WHERE role='entry' AND device_group IN (SELECT id FROM entry_groups UNION SELECT group_id FROM hosts)
+	UNION SELECT m.line FROM overlay_effective_members m JOIN hosts h ON h.id=m.device WHERE m.role='entry'
 )`
 
 func overlayPortConflict(tx *sql.Tx, entry, except int64, port int) (bool, error) {
@@ -466,9 +599,9 @@ type overlayTopology struct {
 
 func (s *Server) overlayTopology(node int64) ([]overlayTopology, error) {
 	rows, err := s.db.Query(`SELECT l.group_id,l.direct_only,m.device,m.role,m.weight,g.ratio
-		FROM overlay_members own JOIN overlay_lines l ON l.group_id=own.line
+		FROM overlay_effective_members own JOIN overlay_lines l ON l.group_id=own.line
 		JOIN devices requester ON requester.id=own.device AND requester.token NOT LIKE 'revoked:%'
-		JOIN overlay_members m ON m.line=l.group_id JOIN devices d ON d.id=m.device
+		JOIN overlay_effective_members m ON m.line=l.group_id JOIN devices d ON d.id=m.device
 		JOIN groups g ON g.id=d.group_id WHERE own.device=? AND l.enabled AND d.token NOT LIKE 'revoked:%'
 		ORDER BY l.group_id,m.device`, node)
 	if err != nil {
@@ -703,15 +836,13 @@ type overlayGroupOption struct {
 
 func (s *Server) overlayGroupInfo() (map[int64]overlayGroupOption, error) {
 	rows, err := s.db.Query(`SELECT l.group_id,l.enabled,coalesce(d.id,0),coalesce(d.registration,'{}')
-		FROM overlay_lines l LEFT JOIN overlay_members m ON m.line=l.group_id AND m.role='entry'
+		FROM overlay_lines l LEFT JOIN overlay_effective_members m ON m.line=l.group_id AND m.role='entry'
 		LEFT JOIN devices d ON d.id=m.device AND d.token NOT LIKE 'revoked:%' ORDER BY l.group_id,d.id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	lines := make(map[int64]overlayGroupOption)
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	for rows.Next() {
 		var id, node int64
 		var enabled bool
@@ -721,11 +852,10 @@ func (s *Server) overlayGroupInfo() (map[int64]overlayGroupOption, error) {
 		}
 		line := lines[id]
 		line.enabled = enabled
-		device := s.devices[node]
 		if node > 0 && len(line.hosts) < 32 {
-			reg := device.Registration
-			if reg.Name == "" && json.Unmarshal([]byte(raw), &reg) != nil {
-				continue
+			var reg wire.Registration
+			if err := json.Unmarshal([]byte(raw), &reg); err != nil {
+				return nil, err
 			}
 			for _, host := range []string{reg.Address, reg.IPv4, reg.IPv6} {
 				if len(line.hosts) < 32 && publicOverlayHost(host) && !slices.Contains(line.hosts, host) {
@@ -735,7 +865,31 @@ func (s *Server) overlayGroupInfo() (map[int64]overlayGroupOption, error) {
 		}
 		lines[id] = line
 	}
-	return lines, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	groups, err := s.db.Query(`SELECT o.line,g.connect_host FROM overlay_groups o JOIN groups g ON g.id=o.device_group
+		WHERE o.role='entry' AND g.connect_host<>'' ORDER BY o.line,g.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer groups.Close()
+	for groups.Next() {
+		var id int64
+		var addresses string
+		if err := groups.Scan(&id, &addresses); err != nil {
+			return nil, err
+		}
+		line := lines[id]
+		for _, address := range strings.Fields(addresses) {
+			if len(line.hosts) < 32 && publicOverlayHost(address) && !slices.Contains(line.hosts, address) {
+				line.hosts = append(line.hosts, address)
+			}
+		}
+		lines[id] = line
+	}
+	return lines, groups.Err()
 }
 
 func publicOverlayHost(host string) bool {
@@ -748,7 +902,7 @@ func publicOverlayHost(host string) bool {
 }
 
 func (s *Server) overlayIngressMembership() (map[int64][]int64, error) {
-	rows, err := s.db.Query(`SELECT m.device,m.line FROM overlay_members m JOIN overlay_lines l ON l.group_id=m.line
+	rows, err := s.db.Query(`SELECT m.device,m.line FROM overlay_effective_members m JOIN overlay_lines l ON l.group_id=m.line
 		WHERE m.role='entry' AND l.enabled`)
 	if err != nil {
 		return nil, err
@@ -763,6 +917,22 @@ func (s *Server) overlayIngressMembership() (map[int64][]int64, error) {
 		memberships[device] = append(memberships[device], line)
 	}
 	return memberships, rows.Err()
+}
+
+func (s *Server) overlayRole(ctx context.Context, id int64) (wire.OverlayRole, error) {
+	var entry, exit bool
+	err := s.db.QueryRowContext(ctx, `SELECT coalesce(max(m.role='entry'),0),coalesce(max(m.role<>'entry'),0)
+		FROM overlay_effective_members m JOIN overlay_lines l ON l.group_id=m.line WHERE m.device=? AND l.enabled`, id).Scan(&entry, &exit)
+	switch {
+	case entry && exit:
+		return wire.OverlayBoth, err
+	case entry:
+		return wire.OverlayEntry, err
+	case exit:
+		return wire.OverlayExit, err
+	default:
+		return wire.OverlayOff, err
+	}
 }
 
 // Callers hold configMu while reading the published revisions.

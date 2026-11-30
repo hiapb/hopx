@@ -57,6 +57,19 @@ CREATE TABLE IF NOT EXISTS overlay_members (
  PRIMARY KEY(line,device)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS overlay_members_device ON overlay_members(device,role,line);
+CREATE TABLE IF NOT EXISTS overlay_groups (
+ line INTEGER NOT NULL REFERENCES overlay_lines(group_id) ON DELETE CASCADE,
+ device_group INTEGER NOT NULL REFERENCES groups(id),
+ role TEXT NOT NULL CHECK(role IN ('entry','primary','backup')),
+ weight INTEGER NOT NULL,
+ PRIMARY KEY(line,device_group)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS overlay_groups_device_group ON overlay_groups(device_group,line);
+CREATE VIEW IF NOT EXISTS overlay_effective_members AS
+ SELECT m.line,m.device,m.role,m.weight FROM overlay_members m
+ UNION ALL
+ SELECT g.line,d.id,g.role,g.weight FROM overlay_groups g
+ JOIN devices d ON d.group_id=g.device_group WHERE d.token NOT LIKE 'revoked:%';
 CREATE TABLE IF NOT EXISTS overlay_retired_ingress (
  line INTEGER NOT NULL REFERENCES overlay_lines(group_id) ON DELETE CASCADE,
  device INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,

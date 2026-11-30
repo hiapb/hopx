@@ -66,6 +66,7 @@ type nodeOverlay struct {
 	routePeers    []overlayPeer
 	probeCursor   int
 	listener      net.Listener
+	stopListener  context.CancelFunc
 	status        wire.OverlayStatus
 	identity      struct{ Cert, Key, Token string }
 }
@@ -219,16 +220,19 @@ func (o *nodeOverlay) discover(engine *Engine, port int) {
 		o.applyPermissions(time.Now(), "", nil)
 	}
 	// Keep the listener attached to the private address even on a dual-role host.
-	if identityChanged && o.listener != nil {
-		o.listener.Close()
-		o.listener = nil
+	if o.listener != nil && (identityChanged || port == 0) {
+		o.closeListener()
 	}
-	if next.Address != "" {
+	if next.Address != "" && port != 0 {
 		if o.listener == nil {
 			address := net.JoinHostPort(next.Address, strconv.Itoa(port))
-			o.listener, err = relay.ListenOverlay(o.ctx, address, o.identity.Cert, o.identity.Key, o.identity.Token, engine.slots, engine.meterTarget, o.authorize)
+			listenerContext, stop := context.WithCancel(o.ctx)
+			o.listener, err = relay.ListenOverlay(listenerContext, address, o.identity.Cert, o.identity.Key, o.identity.Token, engine.slots, engine.meterTarget, o.authorize)
 			if err != nil {
+				stop()
 				next.Error = "私网端口监听失败，请检查端口是否被占用"
+			} else {
+				o.stopListener = stop
 			}
 		}
 		if o.listener != nil {
@@ -254,6 +258,29 @@ func (o *nodeOverlay) discover(engine *Engine, port int) {
 			}
 		}()
 	}
+}
+
+func (o *nodeOverlay) closeListener() {
+	if o.listener != nil {
+		o.stopListener()
+		_ = o.listener.Close()
+		o.listener, o.stopListener = nil, nil
+	}
+}
+
+// Discovery has stopped before the controller calls deactivate.
+func (o *nodeOverlay) deactivate() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.generation++
+	o.applyPermissions(time.Now(), "", nil)
+	o.closeListener()
+	if o.localAPI != nil {
+		o.localAPI.CloseIdleConnections()
+	}
+	o.status = wire.OverlayStatus{}
+	o.paths, o.seen = nil, time.Time{}
+	o.routePeers, o.routeRevision = nil, ""
 }
 
 func ownsTailscaleAddress(address string) bool {

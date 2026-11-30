@@ -36,7 +36,7 @@ func main() {
 	flag.StringVar(&settings.RelayAddress, "relay-address", os.Getenv("HOPX_RELAY_ADDRESS"), "relay advertised address")
 	flag.StringVar(&settings.RelayTransport, "relay-transport", env("HOPX_RELAY_TRANSPORT", "tls"), "relay transport: tls, tls-mux, ws, wss, wss-mux, http, or https")
 	tailscalePort, _ := strconv.Atoi(os.Getenv("HOPX_TAILSCALE_PORT"))
-	flag.IntVar(&settings.TailscalePort, "tailscale-port", tailscalePort, "private Tailscale relay port (0 disables support)")
+	flag.IntVar(&settings.TailscalePort, "tailscale-port", tailscalePort, "override the private Tailscale relay listen port (0 uses the panel-managed default)")
 	flag.StringVar(&settings.Bind, "bind", os.Getenv("HOPX_BIND"), "forward listeners bind address")
 	udpSmartBind, _ := strconv.ParseBool(os.Getenv("HOPX_UDP_SMART_BIND"))
 	flag.BoolVar(&settings.UDPSmartBind, "udp-smart-bind", udpSmartBind, "bind UDP listeners per local interface address")
