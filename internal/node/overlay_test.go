@@ -56,6 +56,32 @@ func TestOverlayStopsExitWithoutClearingEntryPaths(t *testing.T) {
 	}
 }
 
+func TestOverlayExitChoosesAnotherPortWhenDefaultIsInUse(t *testing.T) {
+	occupied, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(wire.DefaultOverlayPort)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	engine := NewEngine("127.0.0.1", 8, 32)
+	defer engine.Close()
+	overlay := &nodeOverlay{ctx: t.Context(), directory: t.TempDir()}
+	if err := overlay.loadIdentity(); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := overlay.listenExit(t.Context(), engine, "127.0.0.1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if addr, ok := listener.Addr().(*net.TCPAddr); !ok || !addr.IP.IsLoopback() || addr.Port == wire.DefaultOverlayPort {
+		t.Fatalf("automatic listener used an unexpected address: %v", listener.Addr())
+	}
+	if listener, err := overlay.listenExit(t.Context(), engine, "127.0.0.1", wire.DefaultOverlayPort); err == nil {
+		listener.Close()
+		t.Fatal("explicit port should report the conflict")
+	}
+}
+
 func TestOverlayRequestsFullPermissionsAfterLateRenewal(t *testing.T) {
 	overlay := &nodeOverlay{ctx: context.Background()}
 	defer overlay.update(nil)

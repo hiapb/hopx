@@ -421,12 +421,14 @@ export default function Management({ page, user, refresh }: Props) {
   const checkoutFee = Math.round(checkoutAmount * paymentRate / 10000);
   const [enroll, setEnroll] = useState<{
     token: string;
+    groupId: number;
     groupName: string;
     relay: boolean;
     reverseIngress?: boolean;
     reverseEgress?: boolean;
   }>();
   const [relayAddress, setRelayAddress] = useState("");
+  const [relayPort, setRelayPort] = useState<number | null>(null);
   const [reverseAddress,setReverseAddress]=useState("");
   const [reverseOnly,setReverseOnly]=useState(false);
   const [relayTransport, setRelayTransport] = useState("tls");
@@ -436,9 +438,6 @@ export default function Management({ page, user, refresh }: Props) {
   const [nodeInstance, setNodeInstance] = useState("");
   const [planPage, setPlanPage] = useState(1);
   const [udpSmartBind, setUDPSmartBind] = useState(false);
-  const [tailnet, setTailnet] = useState(false);
-  const [tailnetOnly, setTailnetOnly] = useState(false);
-  const [tailnetPort, setTailnetPort] = useState<number | null>(38473);
   const [enrollAdvanced, setEnrollAdvanced] = useState(false);
   const [groupDetail, setGroupDetail] = useState<Group>();
   const [nodes, setNodes] = useState<Node[]>([]);
@@ -782,19 +781,18 @@ export default function Management({ page, user, refresh }: Props) {
   async function enlist(group: Group) {
     try {
       setRelayAddress("");
+      setRelayPort(null);
       setBindAddresses("");
       setNodeInstance("");
       setUDPSmartBind(false);
       setEnrollAdvanced(false);
-      setTailnet(false);
-      setTailnetOnly(false);
-      setTailnetPort(38473);
       setOfflineInstall(false);
       setCustomPanel("");
       setReverseAddress("");
       setReverseOnly(false);
       setRelayTransport(group.relayMode || "tls");
-      setEnroll(await api(groupAPI + "/" + group.id + "/enrollment", "POST"));
+      const enrollment = await api<Omit<NonNullable<typeof enroll>, "groupId">>(groupAPI + "/" + group.id + "/enrollment", "POST");
+      setEnroll({ ...enrollment, groupId: group.id });
     } catch (e) {
       message.error((e as Error).message);
     }
@@ -1658,18 +1656,23 @@ export default function Management({ page, user, refresh }: Props) {
   const validInstance = instance === "" || /^[a-z][a-z0-9-]{0,19}$/.test(instance);
   const customPanelURL = customPanel.trim();
   const panelAddress = panelOrigin(customPanelURL || window.location.origin);
-  const canCopy = !!enroll && validInstance && !!panelAddress && (!tailnet || tailnetPort !== null);
+  const installPublicRelay = enroll?.relay;
+  const relayEndpoint = /^(?:\[[\w.:%-]+\]|[\w.%-]+):(\d{1,5})$/.exec(relayAddress);
+  const validRelayAddress = !relayAddress || !!relayEndpoint && Number(relayEndpoint[1]) >= 1 && Number(relayEndpoint[1]) <= 65535;
+  const validRelayPort = relayPort === null || Number.isInteger(relayPort) && relayPort >= 1 && relayPort <= 65535;
+  const canCopy = !!enroll && validInstance && !!panelAddress &&
+    (!installPublicRelay || reverseOnly || validRelayAddress && validRelayPort);
   const instanceOption = instance ? " --instance " + quote(instance) : "";
-  const installPublicRelay = enroll?.relay && !(tailnet && tailnetOnly);
+  const publicRelayAddress = relayAddress ? " --relay-address " + quote(relayAddress) : " --relay-auto";
   const relayOptions = reverseOnly ? " --reverse-only" : installPublicRelay
-    ? `${relayAddress ? " --relay-address " + quote(relayAddress) : " --prompt-relay-address"} --relay-transport ${quote(relayTransport)}`
+    ? `${publicRelayAddress}${relayPort !== null ? " --relay-port " + relayPort : ""} --relay-transport ${quote(relayTransport)}`
     : "";
   const reverseOption=reverseAddress?" --reverse-address "+quote(reverseAddress):"";
   const bindOption = bindAddresses.trim() ? " --bind " + quote(bindAddresses.trim()) : "";
   const udpOption = udpSmartBind ? " --udp-smart-bind" : "";
-  const groupOption = enroll?.groupName ? " --group-name " + quote(enroll.groupName) : "";
+  const groupOption = enroll ? " --group-id " + enroll.groupId + " --group-name " + quote(enroll.groupName) : "";
   const commandArgs = canCopy && enroll && panelAddress
-    ? `${quote(panelAddress)} ${quote(enroll.token)}${instanceOption}${groupOption}${relayOptions}${reverseOption}${bindOption}${udpOption}${tailnet ? " --tailscale-port " + tailnetPort : ""}`
+    ? `${quote(panelAddress)} ${quote(enroll.token)}${instanceOption}${groupOption}${relayOptions}${reverseOption}${bindOption}${udpOption}`
     : "";
   const command = commandArgs && panelAddress
     ? offlineInstall
@@ -1932,10 +1935,10 @@ export default function Management({ page, user, refresh }: Props) {
             }}>自定义</Button>
           </div>
           {installPublicRelay && !reverseOnly && <div className="enroll-connection">
-            <label htmlFor="enroll-address">节点连接地址</label>
+            <label>节点连接地址</label>
             <label id="enroll-transport-label">传输协议</label>
-            <Input id="enroll-address" value={relayAddress} onChange={event => setRelayAddress(event.target.value.trim())}
-              placeholder="留空，在节点安装时填写" />
+            <span className="enroll-relay-endpoint">{relayAddress || (relayPort === null
+              ? "自动识别公网 IP · 优先 46666" : `自动识别公网 IP · ${relayPort}`)}</span>
             <Select aria-labelledby="enroll-transport-label" value={relayTransport} options={relayModes}
               onChange={setRelayTransport} />
             <p>{relayModeHelp(relayTransport)}</p>
@@ -1944,12 +1947,6 @@ export default function Management({ page, user, refresh }: Props) {
             onToggle={event => setEnrollAdvanced(event.currentTarget.open)}>
             <summary><Settings2 size={15} aria-hidden="true" />接入选项<ChevronDown size={15} aria-hidden="true" /></summary>
             <div className="enroll-options-fields">
-              {isGroupEditor && <Space wrap>
-                <Switch size="small" checked={tailnet} aria-label="启用 Tailscale 组网" onChange={setTailnet} />
-                <span>Tailscale 组网</span>
-                {tailnet && <InputNumber aria-label="Tailscale 私网端口" min={1} max={65535} precision={0} value={tailnetPort} onChange={setTailnetPort} />}
-                {tailnet && enroll.relay && !reverseOnly && <Checkbox checked={tailnetOnly} onChange={event => setTailnetOnly(event.target.checked)}>仅启用私网中继</Checkbox>}
-              </Space>}
               <div className="enroll-field">
                 <label htmlFor="enroll-panel-address">自定义面板地址</label>
                 <Input id="enroll-panel-address" type="url" value={customPanel} placeholder={window.location.origin}
@@ -1962,9 +1959,22 @@ export default function Management({ page, user, refresh }: Props) {
                 <label htmlFor="enroll-instance">节点实例</label>
                 <Input id="enroll-instance" value={nodeInstance} placeholder="留空使用默认实例"
                   status={validInstance ? undefined : "error"} onChange={event => setNodeInstance(event.target.value)} />
-                <p className={validInstance ? undefined : "enroll-error"}>{validInstance ? "同一台机器接入多个节点时，给各实例填写不同名称。" :
+                <p className={validInstance ? undefined : "enroll-error"}>{validInstance ? "同一台机器接入其他设备组时，填写不同的实例名，例如 exit-2。" :
                   "以小写字母开头，最多 20 位，可用小写字母、数字和连字符。"}</p>
               </div>
+              {installPublicRelay && !reverseOnly && <>
+                <div className="enroll-field">
+                  <label htmlFor="enroll-address">自定义连接地址</label>
+                  <Input id="enroll-address" value={relayAddress} onChange={event => setRelayAddress(event.target.value.trim())}
+                  status={validRelayAddress ? undefined : "error"} placeholder="可选，例如 exit.example.com:46666" />
+                  {!validRelayAddress && <p className="enroll-error" role="alert">请填写完整的主机地址和端口，IPv6 地址请加方括号。</p>}
+                </div>
+                <div className="enroll-field">
+                  <label htmlFor="enroll-relay-port">本机中继监听端口</label>
+                  <InputNumber id="enroll-relay-port" min={1} max={65535} precision={0} value={relayPort}
+                    placeholder={relayAddress ? "默认与连接地址端口相同" : "默认自动，优先 46666"} onChange={setRelayPort} />
+                </div>
+              </>}
               {enroll.reverseIngress && <>
                 <div className="enroll-field">
                   <label htmlFor="enroll-bind">监听绑定地址</label>

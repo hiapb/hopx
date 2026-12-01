@@ -101,11 +101,16 @@ export default function OverlayLines() {
         const mode = online && ready && to.address && !differentTailnet && !sameAddress ? from.peers?.[to.address] : undefined;
         const status = !online ? "离线" : differentTailnet ? "私网不同" : sameAddress ? "同一私网地址"
           : !ready ? "待准备" : mode ? pathLabels[mode] : "待采样";
-        return <div className="overlay-path" key={entry + "/" + exit}>
-          <span>{name(entry)} <ArrowRight size={13} /> {name(exit)}</span>
-          <Tooltip title={status === "待准备" ? from?.error || to?.error : undefined}>
+        const errors = status === "待准备" ? [
+          !from?.address && from?.error ? `${name(entry)} · ${from.error}` : "",
+          !to?.exitReady && to?.error ? `${name(exit)} · ${to.error}` : "",
+        ].filter(Boolean) : [];
+        return <div className="overlay-path-details" key={entry + "/" + exit}>
+          <div className="overlay-path">
+            <span>{name(entry)} <ArrowRight size={13} /> {name(exit)}</span>
             <Tag color={mode === "direct" ? "success" : mode ? "processing" : "default"}>{status}</Tag>
-          </Tooltip>
+          </div>
+          {errors.map(error => <small className="muted" key={error}>{error}</small>)}
         </div>;
       })}
     </div>;
@@ -248,9 +253,10 @@ export default function OverlayLines() {
               options={options("primary", [...entries, ...backups])} placeholder="选择出口" notFoundContent="暂无可选出口" />
           </Form.Item>
         </div>
-        {entryCount > 0 && exitCount > 0 && <p className="overlay-route-summary muted">
-          <Network size={14} aria-hidden="true" />{entryCount} 台入口机器 × {exitCount} 台出口机器
-        </p>}
+        {entries.length > 0 && exits.length > 0 && <div className="overlay-route-summary muted">
+          {entryCount > 0 && exitCount > 0 && <span><Network size={14} aria-hidden="true" />{entryCount} 台入口机器 × {exitCount} 台出口机器</span>}
+          <p>保存后，已加入同一 Tailscale 私网的节点会自动启用线路。</p>
+        </div>}
         <Form.Item name="userGroups" label="授权用户组">
           <MultiSelect showSearch optionFilterProp="label" options={groups.value.filter(group => group.id > 0).map(group => ({ value: group.id, label: group.name }))}
             placeholder="留空时仅管理员可用" />

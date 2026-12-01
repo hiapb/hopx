@@ -303,7 +303,7 @@ func TestRulePortPreflightValidatesWithoutReservingPort(t *testing.T) {
 	testRequest(t, client, "POST", base+"/node/sync", nodeHeaders, wire.Heartbeat{AcceptPortCheck: true}, 200, nil)
 
 	payload.Name, payload.Port = "live check", 47009
-	saveWithNode := func(occupied bool) *httptest.ResponseRecorder {
+	saveWithNode := func(occupied bool, before int) *httptest.ResponseRecorder {
 		t.Helper()
 		raw, err := json.Marshal(payload)
 		if err != nil {
@@ -327,12 +327,12 @@ func TestRulePortPreflightValidatesWithoutReservingPort(t *testing.T) {
 				time.Sleep(5 * time.Millisecond)
 			}
 		}
-		if task == nil || task.PortCheck == nil || task.PortCheck.Port != payload.Port || task.PortCheck.Network != "both" {
+		if task == nil || task.PortCheck == nil || payload.Port != 0 && task.PortCheck.Port != payload.Port || task.PortCheck.Network != "both" {
 			t.Fatalf("rule creation did not request TCP and UDP checks: %+v", task)
 		}
 		var total struct{ Total int }
 		testRequest(t, client, "GET", base+"/rules/count", nil, nil, 200, &total)
-		if total.Total != 2 {
+		if total.Total != before {
 			t.Fatalf("rule was already committed during the node check: %+v", total)
 		}
 		status := "available"
@@ -342,6 +342,21 @@ func TestRulePortPreflightValidatesWithoutReservingPort(t *testing.T) {
 		panel.pollDiagnostic(node.ID, &wire.DiagnosticResult{ID: task.ID, Bindings: []wire.PortBinding{
 			{Network: "tcp", Status: "available"}, {Network: "udp", Status: status},
 		}})
+		if occupied && payload.Port == 0 {
+			var retry *wire.DiagnosticTask
+			for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+				if candidate := panel.pollDiagnostic(node.ID, nil); candidate != nil && candidate.ID != task.ID {
+					retry = candidate
+					break
+				}
+			}
+			if retry == nil || retry.PortCheck == nil || retry.PortCheck.Port <= task.PortCheck.Port {
+				t.Fatalf("auto assignment did not check a different port: first=%+v retry=%+v", task, retry)
+			}
+			panel.pollDiagnostic(node.ID, &wire.DiagnosticResult{ID: retry.ID, Bindings: []wire.PortBinding{
+				{Network: "tcp", Status: "available"}, {Network: "udp", Status: "available"},
+			}})
+		}
 		select {
 		case <-done:
 		case <-time.After(3 * time.Second):
@@ -349,10 +364,15 @@ func TestRulePortPreflightValidatesWithoutReservingPort(t *testing.T) {
 		}
 		return recorder
 	}
-	if result := saveWithNode(true); result.Code != 409 || !bytes.Contains(result.Body.Bytes(), []byte("已被占用")) {
+	if result := saveWithNode(true, 2); result.Code != 409 || !bytes.Contains(result.Body.Bytes(), []byte("已被占用")) {
 		t.Fatalf("occupied socket was accepted: %d %s", result.Code, result.Body.String())
 	}
-	if result := saveWithNode(false); result.Code != 200 {
+	payload.Name, payload.Port = "retry auto port", 0
+	if result := saveWithNode(true, 2); result.Code != 200 {
+		t.Fatalf("automatic assignment did not recover from the occupied socket: %d %s", result.Code, result.Body.String())
+	}
+	payload.Name, payload.Port = "live check", 47009
+	if result := saveWithNode(false, 3); result.Code != 200 {
 		t.Fatalf("available socket was rejected: %d %s", result.Code, result.Body.String())
 	}
 }

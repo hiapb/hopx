@@ -34,6 +34,8 @@ func main() {
 	reverseOnly, _ := strconv.ParseBool(os.Getenv("HOPX_REVERSE_ONLY"))
 	flag.BoolVar(&settings.ReverseOnly, "reverse-only", reverseOnly, "connect to ingress without a public egress listener")
 	flag.StringVar(&settings.RelayAddress, "relay-address", os.Getenv("HOPX_RELAY_ADDRESS"), "relay advertised address")
+	relayAutoPort, _ := strconv.Atoi(os.Getenv("HOPX_RELAY_AUTO_PORT"))
+	flag.IntVar(&settings.RelayAutoPort, "relay-auto-port", relayAutoPort, "detect the public relay address on first registration using this port")
 	flag.StringVar(&settings.RelayTransport, "relay-transport", env("HOPX_RELAY_TRANSPORT", "tls"), "relay transport: tls, tls-mux, ws, wss, wss-mux, http, or https")
 	tailscalePort, _ := strconv.Atoi(os.Getenv("HOPX_TAILSCALE_PORT"))
 	flag.IntVar(&settings.TailscalePort, "tailscale-port", tailscalePort, "override the private Tailscale relay listen port (0 uses the panel-managed default)")

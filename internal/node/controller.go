@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"hopx/internal/certificate"
@@ -41,7 +42,7 @@ type Settings struct {
 	RelayListen, RelayAddress, RelayTransport, Bind, Interface, Version, PublicKey string
 	Executable                                                                     string
 	MaxListeners, MaxConnections                                                   int
-	TailscalePort                                                                  int
+	TailscalePort, RelayAutoPort                                                   int
 	Period                                                                         time.Duration
 }
 
@@ -153,7 +154,7 @@ func nodeAddresses(settings Settings, previous wire.NodeAddresses) wire.NodeAddr
 	return result
 }
 
-func loadIdentity(settings Settings) (localState, error) {
+func loadIdentity(ctx context.Context, settings Settings) (localState, error) {
 	var state localState
 	name := filepath.Join(settings.Directory, "identity.json")
 	if err := fromFile(name, &state); err == nil {
@@ -166,10 +167,18 @@ func loadIdentity(settings Settings) (localState, error) {
 	}
 	host, _, _ := net.SplitHostPort(settings.RelayAddress)
 	addresses := nodeAddresses(settings, wire.NodeAddresses{IPv4: host, IPv6: host})
-	state.Registration = wire.Registration{Name: settings.Name, Region: settings.Region, Address: settings.Address, IPv4: addresses.IPv4, IPv6: addresses.IPv6, RelayAddress: settings.RelayAddress, RelayTransport: settings.RelayTransport}
-	if settings.RelayAddress != "" {
+	relayAddress := settings.RelayAddress
+	if relayAddress == "" && settings.RelayAutoPort > 0 && !settings.ReverseOnly {
 		var err error
-		state.Registration.RelayCert, state.RelayKey, err = certificate.SelfSigned(settings.RelayAddress)
+		relayAddress, addresses, err = autoRelayAddress(ctx, addresses, settings.RelayAutoPort, lookupRelayPublicIP)
+		if err != nil {
+			return state, err
+		}
+	}
+	state.Registration = wire.Registration{Name: settings.Name, Region: settings.Region, Address: settings.Address, IPv4: addresses.IPv4, IPv6: addresses.IPv6, RelayAddress: relayAddress, RelayTransport: settings.RelayTransport}
+	if relayAddress != "" {
+		var err error
+		state.Registration.RelayCert, state.RelayKey, err = certificate.SelfSigned(relayAddress)
 		if err != nil {
 			return state, err
 		}
@@ -214,7 +223,10 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	if _, err := os.Stat(filepath.Join(settings.Directory, "revoked")); err == nil {
 		return nil
 	}
-	state, e := loadIdentity(settings)
+	if settings.RelayAutoPort < 0 || settings.RelayAutoPort > 65535 {
+		return errors.New("公网中继端口无效")
+	}
+	state, e := loadIdentity(ctx, settings)
 	if e != nil {
 		return e
 	}
@@ -241,9 +253,6 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	var overlay *nodeOverlay
 	var overlayDiscovery sync.WaitGroup
 	role := wire.OverlayOff
-	if settings.TailscalePort > 0 {
-		role = wire.OverlayBoth
-	}
 	defer func() {
 		stopData()
 		overlayDiscovery.Wait()
@@ -262,14 +271,30 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 		return relay.ListenWithSlots(dataContext, bind, state.Registration.RelayCert, state.RelayKey, state.Registration.RelayToken, mode, engine.slots, engine.meterTarget)
 	}
 	if state.Registration.RelayAddress != "" {
-		if settings.RelayListen == "" {
+		autoPort := state.ID == 0 && settings.RelayListen == "" && settings.RelayAddress == "" && settings.RelayAutoPort > 0
+		bind := settings.RelayListen
+		if bind == "" && settings.RelayAutoPort > 0 {
+			_, port, _ := net.SplitHostPort(state.Registration.RelayAddress)
+			bind = net.JoinHostPort("", port)
+		}
+		if bind == "" {
 			return errors.New("relay listener required")
 		}
-		relayListener, e = listenRelay(settings.RelayListen, activeRelayMode)
+		relayListener, e = listenRelay(bind, activeRelayMode)
+		// Only choose a new port before the address has been registered.
+		if autoPort && errors.Is(e, syscall.EADDRINUSE) {
+			relayListener, e = listenRelay(":0", activeRelayMode)
+		}
 		if e != nil {
-			return e
+			return fmt.Errorf("公网中继监听 %s 失败: %w", bind, e)
 		}
 		relayBind = relayListener.Addr().String()
+		if autoPort {
+			host, _, _ := net.SplitHostPort(state.Registration.RelayAddress)
+			_, port, _ := net.SplitHostPort(relayBind)
+			state.Registration.RelayAddress = net.JoinHostPort(host, port)
+			slog.Info("公网中继已启动", "port", port)
+		}
 		defer func() {
 			if relayListener != nil {
 				relayListener.Close()
@@ -502,17 +527,11 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 				engine.mu.Unlock()
 			}
 			if time.Now().After(nextOverlayCheck) {
-				port := 0
-				if role == wire.OverlayBoth || role == wire.OverlayExit {
-					port = settings.TailscalePort
-					if port == 0 {
-						port = wire.DefaultOverlayPort
-					}
-				}
+				exit := role == wire.OverlayBoth || role == wire.OverlayExit
 				if overlay.discovering.CompareAndSwap(false, true) {
 					overlayDiscovery.Go(func() {
 						defer overlay.discovering.Store(false)
-						overlay.discover(engine, port)
+						overlay.discover(engine, exit, settings.TailscalePort)
 					})
 				}
 				nextOverlayCheck = time.Now().Add(5 * time.Second)
@@ -620,7 +639,11 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 				_ = os.Remove(filepath.Join(spool, report.ID+".json"))
 			}
 			engine.quota.apply(reply.QuotaGrants, reply.ClosedGrants)
-			if nextRole := reply.OverlayRole; nextRole != "" && nextRole != role {
+			nextRole := reply.OverlayRole
+			if nextRole == "" && settings.TailscalePort > 0 {
+				nextRole = wire.OverlayBoth // Compatibility with panels that do not assign roles.
+			}
+			if nextRole != "" && nextRole != role {
 				role, nextOverlayCheck = nextRole, time.Time{}
 				overlayDiscovery.Wait()
 				if overlay != nil {

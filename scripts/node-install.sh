@@ -101,13 +101,14 @@ case "${1:-}" in
     heading '节点管理'
     printf '  list                          查看本机实例\n  uninstall [--instance 名称]  卸载节点实例\n  PANEL_URL TOKEN [安装选项]    接入节点\n\n'
     printf '  --tailscale                   启用 Tailscale 组网\n  --tailscale-port 端口         私网中继端口，默认 38473\n  --tailscale-auth-file 路径    从本机文件读取 Tailscale 短期密钥\n'
+    printf '  --relay-auto                  自动识别出口公网 IP，优先监听 46666\n  --relay-port 端口             指定本机中继监听端口\n  --relay-address 主机:端口     自定义出口连接地址\n'
     exit ;;
 esac
 
 panel=${1:-}
 token=${2:-}
 if [[ $# -lt 2 || ! $panel =~ ^https?://[^[:space:]]+$ || -z $token ]]; then
-  printf '%s\n' '用法: node-install.sh PANEL_URL TOKEN [--instance NAME] [--name NAME] [--bind IP] [--relay-address HOST:PORT | --prompt-relay-address] [--tailscale] [--tailscale-port PORT] [--tailscale-auth-file PATH]' >&2
+  printf '%s\n' '用法: node-install.sh PANEL_URL TOKEN [--instance NAME] [--name NAME] [--bind IP] [--relay-auto [--relay-port PORT] | --relay-address HOST:PORT] [--tailscale] [--tailscale-port PORT] [--tailscale-auth-file PATH]' >&2
   exit 2
 fi
 shift 2
@@ -133,10 +134,12 @@ write_environment() {
 
 instance=default
 group_name=''
+group_id=''
 node_name=''
 relay_address=''
 relay_listen=''
-prompt_relay_address=false
+relay_auto=false
+relay_port=''
 tailscale_port=''
 tailscale_auth=''
 {
@@ -146,7 +149,7 @@ tailscale_auth=''
     case "$1" in
       --udp-smart-bind) write_environment HOPX_UDP_SMART_BIND true; shift; continue ;;
       --reverse-only) write_environment HOPX_REVERSE_ONLY true; shift; continue ;;
-      --prompt-relay-address) prompt_relay_address=true; shift; continue ;;
+      --relay-auto|--prompt-relay-address) relay_auto=true; shift; continue ;;
       --tailscale) tailscale_port=${tailscale_port:-38473}; shift; continue ;;
     esac
     [[ $# -ge 2 ]] || { echo '节点参数缺少值' >&2; exit 2; }
@@ -154,6 +157,7 @@ tailscale_auth=''
       --instance) instance=$2; shift 2; continue ;;
       --name) node_name=$2; shift 2; continue ;;
       --group-name) group_name=$2; shift 2; continue ;;
+      --group-id) group_id=$2; shift 2; continue ;;
       --region) key=HOPX_REGION ;;
       --address) key=HOPX_ADDRESS ;;
       --ipv4) key=HOPX_IPV4 ;;
@@ -164,6 +168,7 @@ tailscale_auth=''
       --reverse-listen) key=HOPX_REVERSE_LISTEN ;;
       --relay-listen) relay_listen=$2; shift 2; continue ;;
       --relay-address) relay_address=$2; shift 2; continue ;;
+      --relay-port) relay_port=$2; relay_auto=true; shift 2; continue ;;
       --relay-transport) key=HOPX_RELAY_TRANSPORT ;;
       --tailscale-port) tailscale_port=$2; shift 2; continue ;;
       --tailscale-auth-file) tailscale_auth=$2; tailscale_port=${tailscale_port:-38473}; shift 2; continue ;;
@@ -173,6 +178,7 @@ tailscale_auth=''
     shift 2
   done
   [[ $instance =~ ^[a-z][a-z0-9-]{0,19}$ ]] || { echo '实例名称须以小写字母开头，最多 20 位，可用小写字母、数字和连字符' >&2; exit 2; }
+  [[ -z $group_id || $group_id =~ ^[1-9][0-9]{0,18}$ ]] || die '设备组编号无效。'
   if [[ $instance != default ]]; then
     node_name=${node_name:-$instance}
   fi
@@ -190,6 +196,22 @@ instance_paths
 heading "节点接入 · $instance"
 ok '系统检查' "Linux $arch · systemd"
 lock_instance
+group_name=$(printf '%s' "$group_name" | tr -d '[:cntrl:]')
+already_registered=false
+if [[ -f $dir/state/identity.json && ! -f $dir/state/revoked ]]; then
+  [[ -f $unit ]] || die '实例注册文件仍存在，但服务文件缺失。'
+  if [[ -s $config/group ]]; then
+    IFS= read -r existing_group < "$config/group" || true
+  fi
+  if [[ -n $group_id && -s $config/group-id ]]; then
+    IFS= read -r existing_group_id < "$config/group-id" || true
+    [[ $group_id == "${existing_group_id:-}" ]] ||
+      die "实例 $instance 已接入 ${existing_group:-其他设备组}。请在面板的接入选项中填写不同的节点实例名。"
+  elif [[ -n $group_name && -n ${existing_group:-} && $group_name != "$existing_group" ]]; then
+    die "实例 $instance 已接入 $existing_group。请在面板的接入选项中填写不同的节点实例名。"
+  fi
+  already_registered=true
+fi
 if [[ -n $tailscale_port ]]; then
   exec 8>/run/hopx-node/tailscale.lock
   flock -n 8 || die '其他节点实例正在配置 Tailscale，请稍后再试。'
@@ -218,21 +240,13 @@ if [[ -n $tailscale_port ]]; then
   fi
   ok '组网服务' "仅绑定 Tailscale 私网 · TCP $tailscale_port"
 fi
-group_name=$(printf '%s' "$group_name" | tr -d '[:cntrl:]')
 install -d -m 0755 /usr/local/bin
 manager=$(mktemp /usr/local/bin/.hopx-node-manage.XXXXXX)
 trap 'rm -f -- "$manager"; rm -rf -- "$tmp"' EXIT
 install -m 0755 -- "${BASH_SOURCE[0]}" "$manager"
 mv -fT -- "$manager" /usr/local/bin/hopx-node-manage
 write_environment HOPX_RELEASE_KEY "$config/release.pem" >> "$tmp/node.env"
-already_registered=false
-if [[ -f $dir/state/identity.json && ! -f $dir/state/revoked ]]; then
-  [[ -f $unit ]] || die '实例注册文件仍存在，但服务文件缺失。'
-  if [[ -n $group_name && -s $config/group ]]; then
-    IFS= read -r existing_group < "$config/group" || true
-    [[ $group_name == "$existing_group" ]] || notice "此实例已接入 $existing_group。要安装另一个节点，请使用不同的实例名。"
-  fi
-  already_registered=true
+if $already_registered; then
   if [[ -n $tailscale_port ]] && ! grep -Fxq "HOPX_TAILSCALE_PORT=\"$tailscale_port\"" "$config/node.env"; then
     node_env=$(mktemp "$config/.node.env.XXXXXX")
     sed '/^HOPX_TAILSCALE_PORT=/d' "$config/node.env" > "$node_env"
@@ -245,21 +259,25 @@ if [[ -f $dir/state/identity.json && ! -f $dir/state/revoked ]]; then
 fi
 
 install_node() {
-  if $prompt_relay_address && [[ -z $relay_address ]]; then
-    printf '%s' '请输入本机连接地址（如 exit.example.com:38472 或 [2001:db8::1]:38472）：' >&2
-    if ! IFS= read -r relay_address; then
-      echo '读取连接地址失败，可通过 --relay-address HOST:PORT 指定。' >&2
-      exit 2
-    fi
-    address_pattern='^(\[[[:alnum:]_.%:-]+\]|[[:alnum:]_.%-]+):([0-9]{1,5})$'
-    if [[ ! $relay_address =~ $address_pattern ]] || (( 10#${BASH_REMATCH[2]} < 1 || 10#${BASH_REMATCH[2]} > 65535 )); then
-      echo '请输入有效的主机地址和端口（1–65535）。' >&2
-      exit 2
-    fi
+  if [[ -n $relay_port ]]; then
+    [[ $relay_port =~ ^[0-9]{1,5}$ ]] && (( 10#$relay_port > 0 && 10#$relay_port <= 65535 )) || die '公网中继端口无效。'
+    relay_port=$((10#$relay_port))
+    relay_listen=${relay_listen:-:$relay_port}
   fi
   if [[ -n $relay_address ]]; then
+    local address_pattern='^(\[[[:alnum:]_.%:-]+\]|[[:alnum:]_.%-]+):([0-9]{1,5})$'
+    [[ $relay_address =~ $address_pattern ]] && (( 10#${BASH_REMATCH[2]} > 0 && 10#${BASH_REMATCH[2]} <= 65535 )) ||
+      die '自定义连接地址须包含主机和端口（1–65535）。'
     write_environment HOPX_RELAY_ADDRESS "$relay_address" >> "$tmp/node.env"
     relay_listen=${relay_listen:-:${relay_address##*:}}
+  elif $relay_auto; then
+    relay_port=${relay_port:-46666}
+    write_environment HOPX_RELAY_AUTO_PORT "$relay_port" >> "$tmp/node.env"
+    if [[ -n $relay_listen ]]; then
+      ok '公网中继' "自动识别公网 IP · 本机监听 $relay_listen"
+    else
+      ok '公网中继' "自动识别公网 IP · 优先 TCP $relay_port"
+    fi
   fi
   if [[ -n $relay_listen ]]; then
     write_environment HOPX_RELAY_LISTEN "$relay_listen" >> "$tmp/node.env"
@@ -339,6 +357,7 @@ install_node() {
   install -o "$account" -g "$account" -m 0755 "$tmp/hopx-node" "$dir/hopx-node"
   install -m 0600 "$tmp/node.env" "$config/node.env"
   if [[ -n $group_name ]]; then printf '%s\n' "$group_name" > "$config/group"; fi
+  if [[ -n $group_id ]]; then printf '%s\n' "$group_id" > "$config/group-id"; fi
   cat > "$unit" <<UNIT
 [Unit]
 Description=HopX forwarding node

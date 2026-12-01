@@ -1130,7 +1130,7 @@ func (s *Server) saveRule(w http.ResponseWriter, r *http.Request, u User) {
 				break
 			}
 			var occupied occupiedNodePort
-			if rule.Port == 0 && group.Kind == "overlay" && attempt < 7 && time.Since(started) < automaticPortCheckTimeout && errors.As(err, &occupied) {
+			if rule.Port == 0 && attempt < 7 && time.Since(started) < automaticPortCheckTimeout && errors.As(err, &occupied) {
 				minimum = occupied.port + 1
 				continue
 			}

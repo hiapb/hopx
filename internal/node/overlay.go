@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"hopx/internal/certificate"
@@ -199,7 +200,7 @@ func (o *nodeOverlay) refreshRoutePeers(engine *Engine) {
 	}
 }
 
-func (o *nodeOverlay) discover(engine *Engine, port int) {
+func (o *nodeOverlay) discover(engine *Engine, exit bool, port int) {
 	ctx, cancel := context.WithTimeout(o.ctx, 2*time.Second)
 	defer cancel()
 	o.refreshRoutePeers(engine)
@@ -215,7 +216,11 @@ func (o *nodeOverlay) discover(engine *Engine, port int) {
 		if o.ctx.Err() == nil && previous.Address != "" && time.Since(seen) < 20*time.Second && ownsTailscaleAddress(previous.Address) {
 			return
 		}
-		next.Error = "无法读取 Tailscale 状态"
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound) || errors.Is(err, syscall.ECONNREFUSED) {
+			next.Error = "Tailscale 未安装或服务未启动"
+		} else {
+			next.Error = "无法读取 Tailscale 状态"
+		}
 	case status.CurrentTailnet == nil || status.Self == nil || status.BackendState != "Running":
 		next.Error = "Tailscale 尚未接入私网"
 	default:
@@ -285,17 +290,16 @@ func (o *nodeOverlay) discover(engine *Engine, port int) {
 		}
 	}
 	// Keep the listener attached to the private address even on a dual-role host.
-	if o.listener != nil && (identityChanged || port == 0) {
+	if o.listener != nil && (identityChanged || !exit) {
 		o.closeListener()
 	}
-	if next.Address != "" && port != 0 {
+	if next.Address != "" && exit {
 		if o.listener == nil {
 			if err := o.loadIdentity(); err != nil {
 				next.Error = "无法准备私网中继证书"
 			} else {
-				address := net.JoinHostPort(next.Address, strconv.Itoa(port))
 				listenerContext, stop := context.WithCancel(o.ctx)
-				o.listener, err = relay.ListenOverlay(listenerContext, address, o.identity.Cert, o.identity.Key, o.identity.Token, engine.slots, engine.meterTarget, o.authorize)
+				o.listener, err = o.listenExit(listenerContext, engine, next.Address, port)
 				if err != nil {
 					stop()
 					next.Error = "私网监听启动失败，请检查端口和证书"
@@ -339,6 +343,21 @@ func (o *nodeOverlay) discover(engine *Engine, port int) {
 		}()
 	}
 	o.mu.Unlock()
+}
+
+func (o *nodeOverlay) listenExit(ctx context.Context, engine *Engine, host string, port int) (net.Listener, error) {
+	listen := func(port int) (net.Listener, error) {
+		address := net.JoinHostPort(host, strconv.Itoa(port))
+		return relay.ListenOverlay(ctx, address, o.identity.Cert, o.identity.Key, o.identity.Token, engine.slots, engine.meterTarget, o.authorize)
+	}
+	if port != 0 {
+		return listen(port)
+	}
+	listener, err := listen(wire.DefaultOverlayPort)
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return listen(0)
+	}
+	return listener, err
 }
 
 func (o *nodeOverlay) closeListener() {

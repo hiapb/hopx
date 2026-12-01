@@ -773,6 +773,7 @@ button.probe-meter { width: 100%; border: 0; border-radius: 4px; background: non
   gap: 6px 10px;
 }
 .enroll-connection > p { grid-column: 1 / -1; }
+.enroll-relay-endpoint { align-self: center; min-width: 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .enroll-field, .enroll-options-fields { display: grid; gap: 6px; }
 .enroll-field > label, .enroll-connection > label { font-weight: 550; }
 .enroll-options {
@@ -2037,7 +2038,8 @@ button.diagnostic-entry-choice:hover { border-color: var(--accent); }
 .overlay-device-option { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .overlay-device-option > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .overlay-device-option > .muted { flex: none; font-size: 11px; }
-.overlay-route-summary { display: flex; align-items: center; gap: 7px; margin: -5px 0 14px; font-size: 12px; }
+.overlay-route-summary { display: grid; gap: 4px; margin: -5px 0 14px; font-size: 12px; }
+.overlay-route-summary > span { display: flex; align-items: center; gap: 7px; }
 .overlay-advanced { margin-block: 2px 15px; border: 1px solid var(--line); border-radius: 9px; }
 .overlay-advanced summary { display: flex; align-items: center; gap: 7px; padding: 9px 12px; cursor: pointer; }
 .overlay-advanced summary::after { content: "＋"; margin-inline-start: auto; color: var(--muted); }
@@ -2047,6 +2049,8 @@ button.diagnostic-entry-choice:hover { border-color: var(--accent); }
 .overlay-path { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .overlay-path > span:first-child { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; font-size: 12px; }
 .overlay-path .ant-tag { margin-inline-end: 0; }
+.overlay-path-details { display: grid; gap: 3px; }
+.overlay-path-details > small { font-size: 11px; overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .overlay-form-route { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .overlay-page .page-head { align-items: flex-start; gap: 6px; }

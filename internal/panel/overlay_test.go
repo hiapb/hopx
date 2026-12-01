@@ -381,11 +381,23 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 	testRequest(t, admin, "POST", base+"/rules", nil, wire.Rule{Name: "ordinary ingress requires direct forwarding", Entry: 1, Port: 19081, Enabled: true,
 		Path: []int64{2}, Targets: []string{"127.0.0.1:80"}}, 400, nil)
 	_, err = s.db.Exec(`INSERT INTO devices(id,group_id,token,registration) VALUES
-		(5,1,'entry-a','{"name":"localhost"}'),(6,2,'exit-a','{"name":"localhost"}'),
-		(7,1,'entry-b','{"name":"localhost"}'),(8,2,'exit-b','{"name":"localhost"}')`)
+		(5,1,?,'{"name":"localhost"}'),(6,2,?,'{"name":"localhost"}'),
+		(7,1,?,'{"name":"localhost"}'),(8,2,?,'{"name":"localhost"}')`, digest("entry-a"), digest("exit-a"), digest("entry-b"), digest("exit-b"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkRole := func(nodeID int64, credential string, want wire.OverlayRole) {
+		t.Helper()
+		var reply wire.Sync
+		testRequest(t, admin, "POST", base+"/node/sync",
+			map[string]string{"Authorization": "Bearer " + credential, "X-Node-ID": fmt.Sprint(nodeID)},
+			wire.Heartbeat{AcceptOverlayRole: true}, 200, &reply)
+		if reply.OverlayRole != want {
+			t.Fatalf("node %d received role %q, want %q", nodeID, reply.OverlayRole, want)
+		}
+	}
+	checkRole(5, "entry-a", wire.OverlayEntry)
+	checkRole(6, "exit-a", wire.OverlayExit)
 	for id, group := range map[int64]int64{5: 1, 6: 2, 7: 1, 8: 2} {
 		address := fmt.Sprintf("100.64.0.%d", id)
 		s.mu.Lock()
@@ -577,10 +589,8 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 	for _, id := range []int64{line.ID, sibling.ID} {
 		testRequest(t, admin, "DELETE", fmt.Sprintf("%s/admin/overlay-lines/%d", base, id), nil, nil, 204, nil)
 	}
-	removed, err := s.overlayRole(t.Context(), 6)
-	if err != nil || removed != wire.OverlayOff {
-		t.Fatalf("last line left an active exit: %s, %v", removed, err)
-	}
+	checkRole(5, "entry-a", wire.OverlayOff)
+	checkRole(6, "exit-a", wire.OverlayOff)
 	var devices int
 	if err := s.db.QueryRow("SELECT count(*) FROM devices").Scan(&devices); err != nil || devices != 6 {
 		t.Fatalf("deleting lines changed physical devices: %d, %v", devices, err)
