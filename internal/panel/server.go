@@ -165,6 +165,7 @@ func Open(o Options) (*Server, error) {
 			"affiliate_balance": "INTEGER NOT NULL DEFAULT 0", "allow_device": "INTEGER NOT NULL DEFAULT 0",
 		},
 		"user_groups":            {"show_order": "INTEGER NOT NULL DEFAULT 0"},
+		"rules":                  {"display_id": "INTEGER"},
 		"devices":                {"last_seen": "INTEGER NOT NULL DEFAULT 0", "status_hidden_at": "INTEGER NOT NULL DEFAULT 0", "in_bytes": "INTEGER", "out_bytes": "INTEGER"},
 		"user_referral_settings": {"registration_enabled": "INTEGER NOT NULL DEFAULT 1"},
 		"payment_channels":       {"show_order": "INTEGER NOT NULL DEFAULT 0"},
@@ -185,6 +186,10 @@ func Open(o Options) (*Server, error) {
 				return nil, err
 			}
 		}
+	}
+	if err = prepareRuleDisplayIDs(db); err != nil {
+		db.Close()
+		return nil, err
 	}
 	if err = prepareRuleProbeSchema(db); err != nil {
 		db.Close()

@@ -146,7 +146,7 @@ const groupFields: Field[] = [
   ] },
   { name: "firstPort", label: "起始端口", kind: "number", min: 1, max: 65535 },
   { name: "lastPort", label: "结束端口", kind: "number", min: 1, max: 65535 },
-  { name: "connectHost", label: "连接地址", kind: "area", placeholder: "留空时使用节点地址", help: "每行填写一个供用户连接的入口地址。" },
+  { name: "connectHost", label: "连接地址", kind: "area", placeholder: "留空时隐藏连接地址", help: "每行填写一个供用户连接的入口地址。" },
   { name: "portRanges", label: "自定义端口池", help: "填写后覆盖上方端口范围，例如 443,10000-65525" },
   { name: "ratio", label: "流量倍率", kind: "decimal", unit: "倍", min: 0, max: 100, step: 1, required: true, help: "填 2 表示按 2 倍计算本组流量" },
   { name: "offlineSeconds", label: "离线判定秒数", kind: "number" },
@@ -1519,7 +1519,8 @@ export default function Management({ page, user, refresh }: Props) {
               width: narrow ? 184 : undefined,
               render: (_: unknown, r: Group) =>
                 r.kind !== "entry" && r.kind !== "both" ? "—" : <div>
-                  <div className="address-lines">{r.connectHost || "自动"}</div><span className="mono muted">{r.portRanges || r.firstPort + " – " + r.lastPort}</span>
+                  {r.connectHost?.trim() && <div className="address-lines">{r.connectHost.trim()}</div>}
+                  <span className="mono muted">{r.portRanges || r.firstPort + " – " + r.lastPort}</span>
                 </div>,
             },
             {

@@ -339,6 +339,9 @@ func TestRulePortPreflightValidatesWithoutReservingPort(t *testing.T) {
 	testRequest(t, client, "POST", base+"/node/sync", nodeHeaders, wire.Heartbeat{AcceptPortCheck: true}, 200, nil)
 
 	payload.Name, payload.Port = "live check", 47009
+	if second.Port == payload.Port {
+		payload.Port++
+	}
 	saveWithNode := func(occupied bool, before int) *httptest.ResponseRecorder {
 		t.Helper()
 		raw, err := json.Marshal(payload)
@@ -386,7 +389,7 @@ func TestRulePortPreflightValidatesWithoutReservingPort(t *testing.T) {
 					break
 				}
 			}
-			if retry == nil || retry.PortCheck == nil || retry.PortCheck.Port <= task.PortCheck.Port {
+			if retry == nil || retry.PortCheck == nil || retry.PortCheck.Port == task.PortCheck.Port {
 				t.Fatalf("auto assignment did not check a different port: first=%+v retry=%+v", task, retry)
 			}
 			panel.pollDiagnostic(node.ID, &wire.DiagnosticResult{ID: retry.ID, Bindings: []wire.PortBinding{
@@ -404,10 +407,19 @@ func TestRulePortPreflightValidatesWithoutReservingPort(t *testing.T) {
 		t.Fatalf("occupied socket was accepted: %d %s", result.Code, result.Body.String())
 	}
 	payload.Name, payload.Port = "retry auto port", 0
-	if result := saveWithNode(true, 2); result.Code != 200 {
+	result := saveWithNode(true, 2)
+	if result.Code != 200 {
 		t.Fatalf("automatic assignment did not recover from the occupied socket: %d %s", result.Code, result.Body.String())
 	}
-	payload.Name, payload.Port = "live check", 47009
+	var third wire.Rule
+	if err := json.Unmarshal(result.Body.Bytes(), &third); err != nil {
+		t.Fatal(err)
+	}
+	manualPort := 47000
+	for manualPort == first.Port || manualPort == second.Port || manualPort == third.Port {
+		manualPort++
+	}
+	payload.Name, payload.Port = "live check", manualPort
 	if result := saveWithNode(false, 3); result.Code != 200 {
 		t.Fatalf("available socket was rejected: %d %s", result.Code, result.Body.String())
 	}
@@ -450,8 +462,12 @@ func TestMigrationDryRunPreservesEmptyTarget(t *testing.T) {
 		t.Fatalf("import: %+v (%v)", report, err)
 	}
 	var enabled bool
-	if err = s.db.QueryRow("SELECT json_extract(json,'$.enabled') FROM rules WHERE id=5").Scan(&enabled); err != nil || enabled {
+	var displayID int64
+	if err = s.db.QueryRow("SELECT json_extract(json,'$.enabled'),display_id FROM rules WHERE id=5").Scan(&enabled, &displayID); err != nil || enabled {
 		t.Fatalf("migrated rule enabled: %v (%v)", enabled, err)
+	}
+	if displayID < 1000 || displayID > 9999 {
+		t.Fatalf("migrated rule has invalid display ID: %d", displayID)
 	}
 	report, err = s.Import(bytes.NewReader(raw), false)
 	if err != nil || report.Mode != "already-imported" {

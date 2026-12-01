@@ -192,6 +192,7 @@ export type Node = {
   };
 };
 export type Rule = {
+  displayId?: number;
   ownerName?: string;
   serviceBlock?: string;
   runtime?: string;

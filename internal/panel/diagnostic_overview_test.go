@@ -15,6 +15,28 @@ import (
 	"hopx/internal/wire"
 )
 
+func TestOverviewUsesSegmentSumDuringNodeUpgrade(t *testing.T) {
+	targets := []string{"example.org:443"}
+	job := probeOverviewJob{primaryRouted: true}
+	old := wire.ProbeMeasurement{Network: "tcp", Lane: "primary", Status: "ok", LatencyMS: 32, LatencyUS: 32160}
+	got := overviewMeasurements(targets, job, wire.DiagnosticResult{Measurements: []wire.ProbeMeasurement{old}})
+	if len(got) != 1 || got[0].Status != "upgrade" || got[0].LatencyUS != 0 {
+		t.Fatalf("old carrier timing was reported as a segment sum: %+v", got)
+	}
+	got = overviewMeasurements(targets, probeOverviewJob{primaryRouted: true, haProxy: true}, wire.DiagnosticResult{Measurements: []wire.ProbeMeasurement{old}})
+	if len(got) != 1 || got[0].Status != "ok" || got[0].LatencyUS != 32160 {
+		t.Fatalf("HAProxy direct timing was lost: %+v", got)
+	}
+	trace := wire.RouteTrace{Hops: 1, Target: targets[0], Total: &wire.ProbeStep{Status: "ok", Phase: "forward_connect", LatencyMS: 32},
+		Steps: []wire.ProbeStep{{Status: "ok", LatencyMS: 1, LatencyUS: 1590}, {Status: "ok", LatencyMS: 6, LatencyUS: 6390}}}
+	got = overviewMeasurements(targets, job, wire.DiagnosticResult{Links: []wire.LinkProbe{{
+		Network: "tcp", Lane: "primary", MeasuresTarget: true, Traces: []wire.RouteTrace{trace},
+	}}})
+	if len(got) != 1 || got[0].Status != "ok" || got[0].LatencyUS != 7980 {
+		t.Fatalf("trace did not produce the sum of its segments: %+v", got)
+	}
+}
+
 func TestProbeOverviewStreamsAllEntrancesIndependently(t *testing.T) {
 	const password = "overview-test-password"
 	const online = 48

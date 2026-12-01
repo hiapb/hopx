@@ -326,7 +326,11 @@ func applySnapshot(tx *sql.Tx, in snapshot, adminName, adminPassword string, rep
 		if e != nil {
 			return e
 		}
-		if _, e = tx.Exec("INSERT INTO rules(id,owner,entry,port,json) VALUES(?,?,?,?,?)", r.ID, r.Owner, r.Entry, r.Port, string(raw)); e != nil {
+		displayID, e := allocateRuleDisplayID(tx)
+		if e != nil {
+			return e
+		}
+		if _, e = tx.Exec("INSERT INTO rules(id,owner,entry,port,json,display_id) VALUES(?,?,?,?,?,?)", r.ID, r.Owner, r.Entry, r.Port, string(raw), displayID); e != nil {
 			return e
 		}
 		if _, e = tx.Exec("INSERT INTO migration_rules(rule_id,source,was_enabled) VALUES(?,?,?)", r.ID, in.Source, enabled); e != nil {

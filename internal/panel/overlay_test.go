@@ -3,6 +3,7 @@ package panel
 import (
 	"crypto/ed25519"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/cookiejar"
@@ -158,8 +159,17 @@ func TestOverlayLineProjectsSharedNodesAndPreservesBilling(t *testing.T) {
 	testRequest(t, member, "GET", base+"/admin/overlay-lines", nil, nil, 403, nil)
 	var groups []wire.DeviceGroup
 	testRequest(t, member, "GET", base+"/groups", nil, nil, 200, &groups)
-	if len(groups) != 1 || groups[0].ID != line.ID || groups[0].ConnectHost != "8.8.8.8" || groups[0].Ratio != 2000 {
+	if len(groups) != 1 || groups[0].ID != line.ID || groups[0].ConnectHost != "" || groups[0].Ratio != 2000 {
 		t.Fatalf("bad visible line: %+v", groups)
+	}
+	for _, address := range []string{"iepl.example.org", ""} {
+		line.ConnectHost = address
+		testRequest(t, admin, "PUT", fmt.Sprintf("%s/admin/overlay-lines/%d", base, line.ID), nil, line, 200, nil)
+		groups = nil
+		testRequest(t, member, "GET", base+"/groups", nil, nil, 200, &groups)
+		if len(groups) != 1 || groups[0].ConnectHost != address {
+			t.Fatalf("user received a different address from the configured value %q: %+v", address, groups)
+		}
 	}
 	var memberRule wire.Rule
 	testRequest(t, member, "POST", base+"/rules", nil, wire.Rule{Name: "Member forwarding", Entry: line.ID, Port: 19082,
@@ -195,10 +205,14 @@ func TestOverlayLineProjectsSharedNodesAndPreservesBilling(t *testing.T) {
 	}
 	diagnosticURL := fmt.Sprintf("%s/rules/%d/diagnose", base, memberRule.ID)
 	testRequest(t, member, "POST", diagnosticURL+"?detail=1&node=1&exit=3", nil, nil, 403, nil)
-	for _, client := range []*http.Client{member, admin} {
-		probeURL, selected := diagnosticURL+"?detail=1", int64(0)
-		if client == admin {
-			probeURL, selected = probeURL+"&node=1&exit=3", 3
+	for _, check := range []struct {
+		client *http.Client
+		exit   int64
+	}{{member, 0}, {admin, 0}, {admin, 3}} {
+		client, selected := check.client, check.exit
+		probeURL := diagnosticURL + "?detail=1"
+		if selected != 0 {
+			probeURL += "&node=1&exit=3"
 		}
 		go func() {
 			deadline := time.Now().Add(3 * time.Second)
@@ -213,35 +227,83 @@ func TestOverlayLineProjectsSharedNodesAndPreservesBilling(t *testing.T) {
 				time.Sleep(5 * time.Millisecond)
 			}
 		}()
-		var live struct{ Nodes []entryDiagnostic }
+		var live struct {
+			ManagedLine bool
+			Nodes       []entryDiagnostic
+		}
 		testRequest(t, client, "POST", probeURL, nil, nil, 200, &live)
-		if len(live.Nodes) != 1 || len(live.Nodes[0].Links) != 1 || len(live.Nodes[0].Links[0].Traces) != 1 {
+		if !live.ManagedLine || len(live.Nodes) != 1 || len(live.Nodes[0].Links) != 1 || len(live.Nodes[0].Links[0].Traces) != 1 {
 			t.Fatalf("missing live diagnostic: %+v", live.Nodes)
 		}
 		got := live.Nodes[0].Links[0].Traces[0]
 		steps := got.Steps
 		want := trace.Steps[0]
-		if client == member {
+		if selected == 0 {
 			want = wire.ProbeStep{Status: "ok", Phase: "line_rtt", LatencyMS: 4}
-			if live.Nodes[0].Name != "入口 1" || live.Nodes[0].ID != 0 || len(live.Nodes[0].Exits) != 0 || got.Exit != 0 {
-				t.Fatalf("physical node exposed: %+v", live.Nodes[0])
+			if len(live.Nodes[0].Exits) != 0 || got.Exit != 0 {
+				t.Fatalf("physical exit exposed: %+v", live.Nodes[0])
+			}
+			if client == member && (live.Nodes[0].Name != "入口 1" || live.Nodes[0].ID != 0) {
+				t.Fatalf("physical entrance exposed: %+v", live.Nodes[0])
+			}
+			if client == admin && live.Nodes[0].ID != entryDevice.ID {
+				t.Fatalf("administrator lost entrance identity: %+v", live.Nodes[0])
 			}
 		} else if got.Exit != 3 || len(live.Nodes[0].Exits) != 2 {
 			t.Fatalf("administrator did not receive the selected exit and candidates: %+v", live.Nodes[0])
 		}
-		if len(steps) != 2 || steps[0] != want || steps[1] != trace.Steps[1] || got.Total == nil || got.Total.LatencyMS != 13 {
+		if len(steps) != 2 || steps[0] != want || steps[1] != trace.Steps[1] || got.Total == nil || got.Total.LatencyMS != 9 {
 			t.Fatalf("wrong live diagnostic steps: %+v", steps)
 		}
 		var history struct{ Lanes []probeHistoryLane }
 		testRequest(t, client, "GET", diagnosticURL+"/history", nil, nil, 200, &history)
 		if len(history.Lanes) != 2 || history.Lanes[0].Measurement != "line" || history.Lanes[1].Measurement != "legacy" ||
-			len(history.Lanes[0].Segments) != 2 || history.Lanes[0].TotalMS != 13*int64(history.Lanes[0].Attempts) || history.Lanes[1].TotalMS != 9 {
+			len(history.Lanes[0].Segments) != 2 || history.Lanes[0].TotalMS != 9*int64(history.Lanes[0].Attempts) || history.Lanes[1].TotalMS != 9 {
 			t.Fatalf("missing diagnostic history: %+v", history.Lanes)
 		}
 		segment := history.Lanes[0].Segments[0]
 		if segment.GroupID != 0 || segment.Transport != "" || segment.Attempts < 1 || segment.TotalMS != 4*int64(segment.Attempts) {
 			t.Fatalf("wrong historical diagnostic segment: %+v", segment)
 		}
+	}
+	go func() {
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline) && t.Context().Err() == nil; time.Sleep(5 * time.Millisecond) {
+			if task := s.pollDiagnostic(1, nil); task != nil && task.ProbeAll {
+				if task.ProbePaths || task.ProbeExit != 0 {
+					t.Errorf("line overview requested physical exit paths: %+v", task)
+				}
+				s.pollDiagnostic(1, &wire.DiagnosticResult{ID: task.ID, RuleStatus: "running", Measurements: []wire.ProbeMeasurement{{
+					Network: "tcp", Lane: "primary", Status: "ok", LatencyMS: 9, SegmentSum: true, Exit: 3, Path: 1,
+				}}})
+				return
+			}
+		}
+	}()
+	request, err := http.NewRequestWithContext(t.Context(), "POST", diagnosticURL+"?all=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := admin.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	events := json.NewDecoder(response.Body)
+	var overview struct{ LineName string }
+	if err := events.Decode(&overview); err != nil || overview.LineName != line.Name {
+		t.Fatalf("overview did not identify the line: %+v, %v", overview, err)
+	}
+	var update struct{ Node probeOverviewRow }
+	if err := events.Decode(&update); err != nil || len(update.Node.Measurements) != 1 {
+		t.Fatalf("overview did not report latency: %+v, %v", update, err)
+	}
+	measurement := update.Node.Measurements[0]
+	if measurement.Exit != 0 || measurement.ExitName != "" || measurement.Path != 0 || measurement.LatencyMS != 9 {
+		t.Fatalf("unexpected line measurement: %+v", measurement)
+	}
+	var completion struct{ Done bool }
+	if err := events.Decode(&completion); err != nil || !completion.Done {
+		t.Fatalf("overview did not complete: %+v, %v", completion, err)
 	}
 	line.Members[0].Device = 2
 	testRequest(t, admin, "PUT", fmt.Sprintf("%s/admin/overlay-lines/%d", base, line.ID), nil, line, 200, nil)
@@ -508,9 +570,9 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 		attempts, failures            int
 		total, private, targetLatency int64
 	}{
-		{diagnostic.Nodes[0].HistorySource, 2, 0, 85, 30, 44},
+		{diagnostic.Nodes[0].HistorySource, 2, 0, 74, 30, 44},
 		{diagnostic.Nodes[1].HistorySource, 1, 1, 0, 80, 0},
-		{"", 3, 1, 85, 110, 44},
+		{"", 3, 1, 74, 110, 44},
 	} {
 		endpoint := diagnosticURL + "/history?range=live"
 		if check.source != "" {
@@ -584,8 +646,13 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 	if err != nil || len(config.value.Rules) != 0 {
 		t.Fatalf("duplicate entry would bind the same listener: %+v, %v", config.value, err)
 	}
-	if groups, err := s.overlayGroupInfo(); err != nil || !slices.Contains(groups[line.ID].hosts, "ingress.example.org") {
-		t.Fatalf("public device group address was lost: %+v, %v", groups, err)
+	var visibleGroups []wire.DeviceGroup
+	testRequest(t, admin, "GET", base+"/groups", nil, nil, 200, &visibleGroups)
+	for id, address := range map[int64]string{1: "ingress.example.org", line.ID: "", sibling.ID: ""} {
+		index := slices.IndexFunc(visibleGroups, func(group wire.DeviceGroup) bool { return group.ID == id })
+		if index < 0 || visibleGroups[index].ConnectHost != address {
+			t.Fatalf("group %d did not use its configured address %q: %+v", id, address, visibleGroups)
+		}
 	}
 	testRequest(t, admin, "DELETE", fmt.Sprintf("%s/admin/overlay-lines/%d", base, line.ID), nil, nil, 409, nil)
 	testRequest(t, admin, "DELETE", fmt.Sprintf("%s/rules/%d", base, rule.ID), nil, nil, 204, nil)

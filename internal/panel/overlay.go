@@ -913,67 +913,22 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 	return previous, access, nil
 }
 
-type overlayGroupOption struct {
-	enabled bool
-	hosts   []string
-}
-
-func (s *Server) overlayGroupInfo() (map[int64]overlayGroupOption, error) {
-	rows, err := s.db.Query(`SELECT l.group_id,l.enabled,coalesce(d.id,0),coalesce(d.registration,'{}')
-		FROM overlay_lines l LEFT JOIN overlay_effective_members m ON m.line=l.group_id AND m.role='entry'
-		LEFT JOIN devices d ON d.id=m.device AND d.token NOT LIKE 'revoked:%' ORDER BY l.group_id,d.id`)
+func (s *Server) overlayLineStates() (map[int64]bool, error) {
+	rows, err := s.db.Query("SELECT group_id,enabled FROM overlay_lines")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	lines := make(map[int64]overlayGroupOption)
+	lines := make(map[int64]bool)
 	for rows.Next() {
-		var id, node int64
-		var enabled bool
-		var raw string
-		if err := rows.Scan(&id, &enabled, &node, &raw); err != nil {
-			return nil, err
-		}
-		line := lines[id]
-		line.enabled = enabled
-		if node > 0 && len(line.hosts) < 32 {
-			var reg wire.Registration
-			if err := json.Unmarshal([]byte(raw), &reg); err != nil {
-				return nil, err
-			}
-			for _, host := range []string{reg.Address, reg.IPv4, reg.IPv6} {
-				if len(line.hosts) < 32 && publicOverlayHost(host) && !slices.Contains(line.hosts, host) {
-					line.hosts = append(line.hosts, host)
-				}
-			}
-		}
-		lines[id] = line
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	rows.Close()
-	groups, err := s.db.Query(`SELECT o.line,g.connect_host FROM overlay_groups o JOIN groups g ON g.id=o.device_group
-		WHERE o.role='entry' AND g.connect_host<>'' ORDER BY o.line,g.id`)
-	if err != nil {
-		return nil, err
-	}
-	defer groups.Close()
-	for groups.Next() {
 		var id int64
-		var addresses string
-		if err := groups.Scan(&id, &addresses); err != nil {
+		var enabled bool
+		if err := rows.Scan(&id, &enabled); err != nil {
 			return nil, err
 		}
-		line := lines[id]
-		for _, address := range strings.Fields(addresses) {
-			if len(line.hosts) < 32 && publicOverlayHost(address) && !slices.Contains(line.hosts, address) {
-				line.hosts = append(line.hosts, address)
-			}
-		}
-		lines[id] = line
+		lines[id] = enabled
 	}
-	return lines, groups.Err()
+	return lines, rows.Err()
 }
 
 func publicOverlayHost(host string) bool {

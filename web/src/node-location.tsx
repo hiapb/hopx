@@ -16,10 +16,13 @@ export function nodeRegion(node: Pick<Node, "countryCode">) {
   return code && /^[A-Z]{2}$/.test(code) ? regions.of(code) ?? "" : "";
 }
 
+export function namedNode(value?: string) {
+  const name = value?.trim() ?? "";
+  return /^localhost(?:\.localdomain|\.local)?\.?$/i.test(name) ? "" : name;
+}
+
 export function nodeDisplayName(node: Pick<Node, "name" | "countryCode"> & Partial<Pick<Node, "region" | "id">>, fallback = "节点") {
-  const name = node.name.trim();
-  if (name && !/^localhost(?:\.localdomain|\.local)?\.?$/i.test(name)) return name;
-  return node.region?.trim() || nodeRegion(node) || (node.id ? `节点 #${node.id}` : fallback);
+  return namedNode(node.name) || node.region?.trim() || nodeRegion(node) || (node.id ? `节点 #${node.id}` : fallback);
 }
 
 export function NodeFlag({ node }: { node: Pick<Node, "countryCode"> }) {

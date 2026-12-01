@@ -3,7 +3,12 @@ package node
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +19,27 @@ import (
 	"hopx/internal/relay"
 	"hopx/internal/wire"
 )
+
+func TestMeshEndpointReportsCertificateMismatch(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() != "/key?v=123" {
+			t.Errorf("unexpected request: %s", r.URL.RequestURI())
+		}
+		_, _ = io.WriteString(w, `{"publicKey":"mkey:fixture"}`)
+	}))
+	defer server.Close()
+
+	if status := meshEndpointError(t.Context(), server.Client(), server.URL); status != "" {
+		t.Fatalf("healthy control endpoint: %s", status)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "mesh.example.test"}}
+	defer transport.CloseIdleConnections()
+	if status := meshEndpointError(t.Context(), &http.Client{Transport: transport}, server.URL); status != "组网域名与 HTTPS 证书不匹配" {
+		t.Fatalf("wrong status for mismatched certificate: %s", status)
+	}
+}
 
 func TestTailscaleUseReleasesDependencyAfterLastMembership(t *testing.T) {
 	dir := t.TempDir()

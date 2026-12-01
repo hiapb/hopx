@@ -33,7 +33,7 @@ func (e *Engine) probeAllRuleLinks(ctx context.Context, active *ruleRuntime, tas
 		for index := range min(checks, wire.MaxProbeMeasurements-len(results)) {
 			pathIndex := index / len(targets)
 			target := index % len(targets)
-			measurement := wire.ProbeMeasurement{Network: lane.Network, Lane: lane.Lane, Target: target, Status: "not_run"}
+			measurement := wire.ProbeMeasurement{Network: lane.Network, Lane: lane.Lane, Target: target, Status: "not_run", SegmentSum: true}
 			switch {
 			case len(lane.paths) == 0:
 				measurement.Status = "unavailable"

@@ -1,9 +1,9 @@
 import { memo, useEffect, useState } from "react";
 import { Alert, Button, Modal, Spin } from "antd";
 import { Crosshair, Radar, RadioTower, RefreshCw } from "lucide-react";
-import type { Rule } from "./api";
+import type { Group, Rule } from "./api";
 import { diagnosticEvents } from "./diagnostic-events";
-import { NodeFlag, nodeDisplayName } from "./node-location";
+import { NodeFlag, namedNode, nodeDisplayName } from "./node-location";
 import { probeLatency } from "./probe-latency";
 
 type Measurement = {
@@ -27,7 +27,7 @@ type OverviewNode = {
   omitted?: number;
 };
 
-type Event = { nodes?: OverviewNode[]; targets?: string[]; node?: OverviewNode; done?: boolean };
+type Event = { nodes?: OverviewNode[]; targets?: string[]; lineName?: string; node?: OverviewNode; done?: boolean };
 
 const statusLabel: Record<string, string> = {
   pending: "探测中",
@@ -75,7 +75,7 @@ function TargetLatency({ measurements, nodeStatus, routeLabel, networkLabel }: {
             </small>}
           </span>
           <span className="probe-overview-reading" data-tone={measurementTone(item.status)}>
-            {item.status === "ok" ? probeLatency(item.latencyMs, item.latencyUs) : statusLabel[item.status] || "未测量"}
+            {item.status === "ok" ? probeLatency(item.latencyMs, item.latencyUs ?? item.latencyMs * 1000) : statusLabel[item.status] || "未测量"}
           </span>
         </li>;
       })}
@@ -85,15 +85,17 @@ function TargetLatency({ measurements, nodeStatus, routeLabel, networkLabel }: {
   </div>;
 }
 
-type RouteLabels = { primary: string; backup: string; managed: boolean; haProxy: boolean; udp: boolean };
+type RouteLabels = { primary: string; backup: string; lineName?: string; haProxy: boolean; udp: boolean };
 
 const NodeProbeRows = memo(function NodeProbeRows({ node, targets, labels }: { node: OverviewNode; targets: string[]; labels: RouteLabels }) {
   const byTarget = new Map<number, Measurement[]>();
   for (const measurement of node.measurements ?? []) {
-    const existing = byTarget.get(measurement.target);
     if (measurement.network === "udp" && !labels.udp) continue;
-    if (existing) existing.push(measurement);
-    else byTarget.set(measurement.target, [measurement]);
+    const existing = byTarget.get(measurement.target);
+    if (labels.lineName && existing?.some(item => item.network === measurement.network && item.lane === measurement.lane)) continue;
+    const item = labels.lineName && measurement.path ? { ...measurement, path: undefined } : measurement;
+    if (existing) existing.push(item);
+    else byTarget.set(measurement.target, [item]);
   }
   const hasResults = node.status === "measured" || node.status === "partial_legacy";
   const addresses = hasResults ? targets : [];
@@ -102,10 +104,11 @@ const NodeProbeRows = memo(function NodeProbeRows({ node, targets, labels }: { n
       : node.status === "failed" ? "配置应用失败"
         : node.status === "timeout" ? "节点回报超时" : statusLabel[node.status] || "未测量";
   const routeLabel = (item: Measurement) => {
+    if (labels.lineName) return labels.lineName;
     if (item.network === "tcp" && labels.haProxy && item.lane === "primary") return "直出";
-    if (labels.managed) return item.exitName || "出口";
+    const exit = namedNode(item.exitName);
     const path = item.lane === "backup" ? labels.backup : labels.primary;
-    return item.exitName ? `${path} · ${item.exitName}` : path;
+    return exit && exit !== path ? `${path} · ${exit}` : path;
   };
   return <section className="probe-overview-node">
     <header className="probe-overview-entry">
@@ -126,12 +129,13 @@ const NodeProbeRows = memo(function NodeProbeRows({ node, targets, labels }: { n
   </section>;
 });
 
-export default function RuleProbeOverview({ rule, managed, describePath, onClose }: {
-  rule: Rule; managed: boolean; describePath: (path: number[] | null) => string; onClose: () => void;
+export default function RuleProbeOverview({ rule, entryGroup, describePath, onClose }: {
+  rule: Rule; entryGroup?: Group; describePath: (path: number[] | null) => string; onClose: () => void;
 }) {
   const [attempt, setAttempt] = useState(0);
   const [nodes, setNodes] = useState<OverviewNode[]>();
   const [targets, setTargets] = useState<string[]>([]);
+  const [lineName, setLineName] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const network = rule.effectiveNetwork || rule.protocol;
@@ -153,6 +157,7 @@ export default function RuleProbeOverview({ rule, managed, describePath, onClose
           if (event.nodes) {
             setNodes(event.nodes);
             setTargets(event.targets ?? []);
+            setLineName(event.lineName);
           }
           if (event.node) {
             const update = event.node;
@@ -178,7 +183,7 @@ export default function RuleProbeOverview({ rule, managed, describePath, onClose
   const labels = {
     primary: describePath(rule.path),
     backup: describePath(rule.backupPath ?? null),
-    managed,
+    lineName: lineName || (entryGroup?.kind === "overlay" ? entryGroup.name : undefined),
     haProxy: rule.protocol.startsWith("haproxy-"),
     udp: !!rule.udpProbe && (network === "udp" || network === "both"),
   };
@@ -189,7 +194,7 @@ export default function RuleProbeOverview({ rule, managed, describePath, onClose
       <Button type="primary" icon={<RefreshCw size={14} />} onClick={() => setAttempt(value => value + 1)} disabled={loading || noProbe}>重新探测</Button>
     </>}>
     <div className="rule-probe-overview-head">
-      <strong>{rule.name || `规则 #${rule.id}`}</strong>
+      <strong>{rule.name || (rule.displayId ? `规则 #${rule.displayId}` : "未命名规则")}</strong>
       {!!nodes?.length && <span role="status">{loading
         ? `${done} / ${nodes.length} 台已完成`
         : [`${nodes.length} 台入口`, targets.length && `${targets.length} 个目标`].filter(Boolean).join(" · ")}</span>}
@@ -200,7 +205,7 @@ export default function RuleProbeOverview({ rule, managed, describePath, onClose
     {nodes?.length === 0 && <div className="rule-probe-overview-empty">暂无入口设备</div>}
     {!!nodes?.length && <>
       <div className="probe-overview-columns" aria-hidden="true">
-        <span>目标地址和端口</span><span>出口线路</span><span>连接耗时</span>
+        <span>目标地址和端口</span><span>{labels.lineName ? "线路" : "出口线路"}</span><span>全程延迟</span>
       </div>
       <div className="probe-overview-list">
         {nodes.map(node => <NodeProbeRows key={node.number} node={node} targets={targets} labels={labels} />)}

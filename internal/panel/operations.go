@@ -556,7 +556,7 @@ func (s *Server) folderCounts(w http.ResponseWriter, r *http.Request, query stri
 	respond(w, 200, folders)
 }
 
-func (s *Server) rerouteRule(tx *sql.Tx, u User, id, entry int64, path []int64, updatePath bool) (wire.Rule, error) {
+func (s *Server) rerouteRule(tx *sql.Tx, u User, id, entry int64, port int, path []int64, updatePath bool) (wire.Rule, error) {
 	var rule wire.Rule
 	var raw []byte
 	if err := tx.QueryRow("SELECT json FROM rules WHERE id=?", id).Scan(&raw); err != nil {
@@ -570,7 +570,7 @@ func (s *Server) rerouteRule(tx *sql.Tx, u User, id, entry int64, path []int64, 
 		if rule.UsesSharedTLS() {
 			return rule, errors.New("共享 TLS 规则需要按父子关系切换入口")
 		}
-		rule.Entry, rule.Port = entry, 0
+		rule.Entry, rule.Port = entry, port
 		group, err := lookupGroup(tx)(entry)
 		if err != nil {
 			return rule, errors.New("新入口不存在")
@@ -583,7 +583,8 @@ func (s *Server) rerouteRule(tx *sql.Tx, u User, id, entry int64, path []int64, 
 	if updatePath {
 		rule.Path = path
 	}
-	return rule, s.storeRule(tx, u, &rule)
+	err := s.storeRule(tx, u, &rule)
+	return rule, err
 }
 
 func (s *Server) userReferral(w http.ResponseWriter, r *http.Request, _ User) {

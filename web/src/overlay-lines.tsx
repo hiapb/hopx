@@ -5,6 +5,7 @@ import { api, useData } from "./api";
 import { useConfirmAction } from "./confirm-action";
 import IconAction from "./icon-action";
 import MultiSelect from "./multi-select";
+import { namedNode } from "./node-location";
 import RefreshButton from "./refresh-button";
 import TrafficRatio from "./traffic-ratio";
 
@@ -53,7 +54,7 @@ export default function OverlayLines() {
   const name = (id: number) => {
     const device = devices.get(id);
     if (!device) return "节点 " + id;
-    return !device.name || device.name.toLowerCase() === "localhost" ? groupName(device.group) + " · " + id : device.name;
+    return namedNode(device.name) || `${groupName(device.group)} · ${id}`;
   };
   const byDevice = !!editor && !editor.groups?.length;
   const editBindings = editor ? bindings(editor) : [];
@@ -340,7 +341,9 @@ export default function OverlayLines() {
               <MultiSelect showSearch optionFilterProp="label" optionRender={renderOption}
                 options={options("backup", [...entries, ...exits])} placeholder="选择备用出口" notFoundContent="暂无可选出口" />
             </Form.Item>}
-            <Form.Item name="connectHost" label="统一接入地址"><Input allowClear placeholder="可选，填写已有的公网接入域名" /></Form.Item>
+            <Form.Item name="connectHost" label="统一接入地址" extra="留空时隐藏连接地址。">
+              <Input allowClear placeholder="填写供用户连接的公网域名或 IP" />
+            </Form.Item>
             <Form.Item name="directOnly" valuePropName="checked"><Checkbox>Tailscale 仅使用已确认直连的出口</Checkbox></Form.Item>
           </div>
         </details>

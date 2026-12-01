@@ -429,8 +429,10 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		results = make([]entryDiagnostic, end-start)
 		revisions = make([]string, end-start)
 	}
-	showTopology := u.Admin || group.Kind != "overlay"
-	showName := showTopology && group.Routing.StatusVisibility != "none" && (u.Admin || group.Owner == u.ID ||
+	managedLine := group.Kind == "overlay"
+	// Older administrator clients can still submit a specific exit to the API.
+	showTopology := !managedLine || u.Admin && query.Has("exit")
+	showName := (u.Admin || !managedLine) && group.Routing.StatusVisibility != "none" && (u.Admin || group.Owner == u.ID ||
 		(!group.HideStatus && group.Routing.StatusVisibility != "admin" && s.setting("showNodeStatus", "true") != "false"))
 	detailed, statusOnly := query.Get("detail") == "1", query.Get("status") == "1"
 	network := group.RuleNetwork(rule)
@@ -438,7 +440,7 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 	noProbe := network == "udp" && !udpProbe
 	var exitNames map[string]string
 	var routeNames []map[string]string
-	if u.Admin && showName && (overview || !statusOnly) {
+	if !managedLine && u.Admin && showName && (overview || !statusOnly) {
 		exitNames = make(map[string]string)
 		s.mu.RLock()
 		for _, device := range s.devices {
@@ -499,19 +501,19 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		}
 		entry.Status = entryStatus(device, rule.Enabled, compiled && deviceCompiled, deviceConfig.Revision)
 		if overview {
-			overviewJobs = append(overviewJobs, s.probeOverviewJob(entry, device, forward, deviceConfig.Revision, rule.TLSShared, u.Admin && showName, udpProbe, exitNames))
+			overviewJobs = append(overviewJobs, newProbeOverviewJob(entry, device, forward, deviceConfig.Revision, rule.TLSShared, !managedLine && u.Admin && showName, udpProbe, exitNames))
 			continue
 		}
 		out := &results[i]
 		*out = entry
-		if u.Admin && group.Kind == "overlay" && device.AcceptOverlayProbe && out.Status == "running" {
+		if number == selected && selectedExit != 0 && device.AcceptOverlayProbe && out.Status == "running" {
 			out.Exits = s.diagnosticExits(forward)
 		}
 		if number == selected && selectedExit != 0 && !slices.ContainsFunc(out.Exits, func(exit diagnosticExit) bool { return exit.ID == selectedExit }) {
 			fail(w, 400, "所选出口当前不可用，请刷新后重试")
 			return
 		}
-		if out.Status == "failed" && u.Admin {
+		if out.Status == "failed" && u.Admin && showTopology {
 			out.ApplyError = device.ApplyError
 		}
 		if routeNames != nil && (!query.Has("node") || number == selected) {
@@ -523,7 +525,11 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		return
 	}
 	if overview {
-		s.serveProbeOverview(w, r, id, rule.Targets, overviewJobs, writeStream)
+		var lineName string
+		if managedLine {
+			lineName = group.Name
+		}
+		s.serveProbeOverview(w, r, id, rule.Targets, lineName, overviewJobs, writeStream)
 		return
 	}
 	var checks sync.WaitGroup
@@ -554,6 +560,7 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 			link := &out.Links[j]
 			link.Traces = slices.Clone(link.Traces)
 			for k, trace := range link.Traces {
+				trace.Total = diagnosticLatency(trace)
 				trace.ExitName = ""
 				if routeNames != nil {
 					trace.ExitName = routeNames[i][trace.ExitKey]
@@ -572,7 +579,7 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 	}
 	output := map[string]any{
 		"entry": group.Name, "nodes": results, "total": len(devices), "page": page, "pageSize": ruleDiagnosticPageSize,
-		"enabled": rule.Enabled, "compiled": compiled, "primaryPath": rule.Path, "backupPath": rule.BackupPath,
+		"enabled": rule.Enabled, "compiled": compiled, "primaryPath": rule.Path, "backupPath": rule.BackupPath, "managedLine": managedLine,
 		"tcp": group.RuleNetwork(rule) != "udp" && !rule.TLSShared,
 	}
 	if stream {
@@ -580,6 +587,23 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 	} else {
 		respond(w, 200, output)
 	}
+}
+
+func diagnosticLatency(trace wire.RouteTrace) *wire.ProbeStep {
+	if trace.Hops == 0 {
+		return nil
+	}
+	status, millis, micros := trace.Measurement()
+	step := &wire.ProbeStep{Status: "unknown"}
+	switch status {
+	case "ok":
+		step.Status, step.LatencyMS, step.LatencyUS = "ok", millis, micros
+	case "failed", "timeout", "restricted":
+		step.Status, step.TimedOut = "failed", status == "timeout"
+	case "unavailable":
+		step.Status = "skipped"
+	}
+	return step
 }
 
 func diagnosticEventWriter(w http.ResponseWriter, r *http.Request) func(any) {

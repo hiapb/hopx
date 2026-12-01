@@ -495,49 +495,41 @@ type DiagnosticResult struct {
 }
 
 const MaxProbeMeasurements = 512
+const MaxProbeLatencyMS = 9 * 6001
 
 type ProbeMeasurement struct {
-	Network   string `json:"network"`
-	Lane      string `json:"lane"`
-	Target    int    `json:"target"`
-	Path      int    `json:"path,omitempty"`
-	Exit      int64  `json:"exit,omitempty"`
-	ExitKey   string `json:"exitKey,omitempty"`
-	Status    string `json:"status"`
-	LatencyMS int64  `json:"latencyMs"`
-	LatencyUS int64  `json:"latencyUs,omitempty"`
+	Network    string `json:"network"`
+	Lane       string `json:"lane"`
+	Target     int    `json:"target"`
+	Path       int    `json:"path,omitempty"`
+	SegmentSum bool   `json:"segmentSum,omitempty"`
+	Exit       int64  `json:"exit,omitempty"`
+	ExitKey    string `json:"exitKey,omitempty"`
+	Status     string `json:"status"`
+	LatencyMS  int64  `json:"latencyMs"`
+	LatencyUS  int64  `json:"latencyUs,omitempty"`
 }
 
-// Measurement reduces a trace to the outcome and round-trip or connection time shown in the overview.
+// Measurement totals the measured segments at the same hundredth-of-a-millisecond
+// precision used to display each segment. Total only carries the transport outcome.
 func (p RouteTrace) Measurement() (string, int64, int64) {
-	if p.Total != nil {
-		if p.Total.Status == "ok" {
-			return "ok", p.Total.LatencyMS, p.Total.LatencyUS
-		}
-		for _, step := range p.Steps {
-			if step.TimedOut {
-				return "timeout", 0, 0
-			}
-		}
-		if p.Total.TimedOut {
-			return "timeout", 0, 0
-		}
-		if p.Total.Status == "failed" {
-			return "failed", 0, 0
-		}
-		if len(p.Steps) != 0 && p.Steps[0].Phase == "direct_policy" {
-			return "unavailable", 0, 0
-		}
+	if len(p.Steps) == 0 || len(p.Steps) != p.Hops+1 {
 		return "unmeasured", 0, 0
 	}
-	var latency, microseconds int64
-	precise := true
+	var microseconds int64
+	incomplete := false
 	for _, step := range p.Steps {
+		if step.Phase == "direct_policy" {
+			return "unavailable", 0, 0
+		}
 		switch step.Status {
 		case "ok":
-			latency += step.LatencyMS
-			microseconds += step.LatencyUS
-			precise = precise && step.LatencyUS != 0
+			if step.LatencyUS > 0 {
+				microseconds += (step.LatencyUS + 5) / 10 * 10
+			} else {
+				microseconds += step.LatencyMS * 1000
+				incomplete = incomplete || step.LatencyMS == 0
+			}
 		case "failed":
 			if step.TimedOut {
 				return "timeout", 0, 0
@@ -547,16 +539,19 @@ func (p RouteTrace) Measurement() (string, int64, int64) {
 			}
 			return "failed", 0, 0
 		default:
-			return "unmeasured", 0, 0
+			incomplete = true
 		}
 	}
-	if len(p.Steps) == 0 {
+	if p.Total != nil && p.Total.Status == "failed" {
+		if p.Total.TimedOut {
+			return "timeout", 0, 0
+		}
+		return "failed", 0, 0
+	}
+	if incomplete {
 		return "unmeasured", 0, 0
 	}
-	if precise {
-		return "ok", microseconds / 1000, microseconds
-	}
-	return "ok", latency, 0
+	return "ok", microseconds / 1000, microseconds
 }
 
 type RecentRoute struct {

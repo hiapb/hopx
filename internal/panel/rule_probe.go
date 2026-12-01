@@ -153,7 +153,7 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 		fail(w, 403, "当前账号无权使用此入口")
 		return
 	}
-	hideTopology := !u.Admin && group.Kind == "overlay"
+	hideTopology := group.Kind == "overlay"
 	udpProbe = udpProbe && !group.Ingress.BlocksUDP()
 	source := r.URL.Query().Get("source")
 	if r.URL.Query().Has("source") {
@@ -379,12 +379,10 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 			}
 			sampledSegments := make(map[segmentKey]bool)
 			for _, trace := range link.Traces {
-				status := "skipped"
-				var latency, remainder int64
 				for i, step := range trace.Steps {
 					target := i == len(trace.Steps)-1
 					// A measured line segment describes its stage, even when successive samples use different exits.
-					if measurement == "line" || hideTopology || !u.Admin && (step.OverlayMode != "" || step.Phase == "direct_policy") {
+					if hideTopology || !u.Admin && (step.OverlayMode != "" || step.Phase == "direct_policy") {
 						step.GroupID, step.Transport = 0, ""
 					}
 					groupKey := segmentKey{i, step.GroupID, step.Transport, target}
@@ -405,23 +403,14 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 						segmentPoint.Samples++
 						sampledSegments[groupKey] = true
 					}
-					switch {
-					case step.Status == "failed":
-						status = "failed"
-					case step.Status == "ok":
-						latency += step.LatencyMS
-						remainder += step.LatencyUS % 1000
-						if target && status != "failed" {
-							status = "ok"
-						}
-					}
 				}
 				if link.MeasuresTarget {
-					if trace.Total != nil {
-						status, latency, remainder = trace.Total.Status, trace.Total.LatencyMS, trace.Total.LatencyUS%1000
+					status, millis, micros := trace.Measurement()
+					if status == "timeout" {
+						status = "failed"
 					}
-					lane.add(status, latency+remainder/1000, remainder%1000)
-					point.add(status, latency+remainder/1000, remainder%1000)
+					lane.add(status, millis, micros)
+					point.add(status, millis, micros)
 				}
 			}
 		}

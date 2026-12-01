@@ -33,18 +33,20 @@ type probeOverviewRow struct {
 }
 
 type probeOverviewJob struct {
-	row        probeOverviewRow
-	device     int64
-	source     string
-	revision   string
-	exitNames  map[int64]string
-	routeNames map[string]string
-	udpProbe   bool
-	allPaths   bool
-	expected   int
+	row           probeOverviewRow
+	device        int64
+	source        string
+	revision      string
+	routeNames    map[string]string
+	udpProbe      bool
+	allPaths      bool
+	primaryRouted bool
+	backupRouted  bool
+	haProxy       bool
+	expected      int
 }
 
-func (s *Server) probeOverviewJob(entry entryDiagnostic, device wire.Device, forward wire.Forward, revision string, sharedTLS, allPaths, udpProbe bool, names map[string]string) probeOverviewJob {
+func newProbeOverviewJob(entry entryDiagnostic, device wire.Device, forward wire.Forward, revision string, sharedTLS, allPaths, udpProbe bool, names map[string]string) probeOverviewJob {
 	status := entry.Status
 	if status == "running" {
 		switch {
@@ -59,18 +61,13 @@ func (s *Server) probeOverviewJob(entry entryDiagnostic, device wire.Device, for
 		}
 	}
 	job := probeOverviewJob{row: probeOverviewRow{Number: entry.Number, Name: entry.Name, Region: entry.Region, CountryCode: entry.CountryCode, Status: status},
-		device: device.ID, source: device.ProbeHistorySource, revision: revision, allPaths: allPaths, udpProbe: udpProbe}
+		device: device.ID, source: device.ProbeHistorySource, revision: revision, allPaths: allPaths, udpProbe: udpProbe,
+		primaryRouted: forward.UsesOverlay() || len(forward.Path) > 0, backupRouted: len(forward.BackupPath) > 0, haProxy: forward.HAProxy}
 	if status != "pending" {
 		return job
 	}
 	if allPaths {
 		job.routeNames = probeRouteNames(forward, names)
-	}
-	if allPaths && forward.UsesOverlay() {
-		job.exitNames = make(map[int64]string)
-		for _, exit := range s.diagnosticExits(forward) {
-			job.exitNames[exit.ID] = exit.Name
-		}
 	}
 	for _, network := range []string{"tcp", "udp"} {
 		if (forward.Protocol != network && forward.Protocol != "both") || (network == "udp" && !udpProbe) {
@@ -92,7 +89,7 @@ func (s *Server) probeOverviewJob(entry entryDiagnostic, device wire.Device, for
 	return job
 }
 
-func (s *Server) serveProbeOverview(w http.ResponseWriter, r *http.Request, rule int64, targets []string, jobs []probeOverviewJob, send func(any)) {
+func (s *Server) serveProbeOverview(w http.ResponseWriter, r *http.Request, rule int64, targets []string, lineName string, jobs []probeOverviewJob, send func(any)) {
 	s.mu.Lock()
 	if s.probeOverviews >= maxProbeOverviews {
 		s.mu.Unlock()
@@ -115,7 +112,11 @@ func (s *Server) serveProbeOverview(w http.ResponseWriter, r *http.Request, rule
 			ready = append(ready, index)
 		}
 	}
-	send(map[string]any{"nodes": rows, "targets": targets})
+	initial := map[string]any{"nodes": rows, "targets": targets}
+	if lineName != "" {
+		initial["lineName"] = lineName
+	}
+	send(initial)
 	ctx := r.Context()
 	updates := make(chan probeOverviewRow, min(len(ready), maxOverviewChecks))
 	var next atomic.Int64
@@ -193,7 +194,7 @@ func overviewMeasurements(targets []string, job probeOverviewJob, result wire.Di
 					status, latency, precise = "unmeasured", 0, 0
 				}
 				measurements = append(measurements, wire.ProbeMeasurement{Network: lane.Network, Lane: lane.Lane,
-					Target: target, Exit: trace.Exit, ExitKey: trace.ExitKey, Status: status, LatencyMS: latency, LatencyUS: precise})
+					Target: target, Exit: trace.Exit, ExitKey: trace.ExitKey, Status: status, LatencyMS: latency, LatencyUS: precise, SegmentSum: true})
 			}
 		}
 	}
@@ -208,15 +209,21 @@ func overviewMeasurements(targets []string, job probeOverviewJob, result wire.Di
 			!slices.Contains([]string{"primary", "backup"}, measurement.Lane) ||
 			measurement.Target < 0 || measurement.Target >= len(targets) || measurement.Path < 0 || measurement.Path > wire.MaxProbeMeasurements ||
 			len(measurement.ExitKey) > 16 ||
-			measurement.LatencyMS < 0 || measurement.LatencyMS > 6000 ||
+			measurement.LatencyMS < 0 || measurement.LatencyMS > wire.MaxProbeLatencyMS ||
 			!validProbePrecision(measurement.LatencyMS, measurement.LatencyUS) ||
 			!slices.Contains([]string{"ok", "timeout", "failed", "unavailable", "unmeasured", "restricted", "busy", "not_run"}, measurement.Status) {
 			continue
 		}
-		exitName := job.exitNames[measurement.Exit]
-		if exitName == "" {
-			exitName = job.routeNames[measurement.ExitKey]
+		if measurement.Status == "ok" && !measurement.SegmentSum {
+			switch {
+			case measurement.Lane == "backup" && job.backupRouted,
+				measurement.Lane == "primary" && job.primaryRouted && !(measurement.Network == "tcp" && job.haProxy):
+				measurement.Status, measurement.LatencyMS, measurement.LatencyUS = "upgrade", 0, 0
+			case measurement.LatencyMS == 0 && measurement.LatencyUS == 0:
+				measurement.Status = "unmeasured"
+			}
 		}
+		exitName := job.routeNames[measurement.ExitKey]
 		measurement.Exit = 0
 		measurement.ExitKey = ""
 		if !job.allPaths {

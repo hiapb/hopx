@@ -119,18 +119,15 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request, u User) {
 		s.mu.RUnlock()
 	}
 	allowed := []groupOption{}
-	overlays, err := s.overlayGroupInfo()
+	overlays, err := s.overlayLineStates()
 	if err != nil {
 		dbFailure(w, err)
 		return
 	}
 	for _, g := range groups {
 		if canUse(u, g) {
-			if line, found := overlays[g.ID]; found {
-				g.OverlayEnabled = &line.enabled
-				if g.ConnectHost == "" {
-					g.ConnectHost = strings.Join(line.hosts, "\n")
-				}
+			if enabled, found := overlays[g.ID]; found {
+				g.OverlayEnabled = &enabled
 			}
 			visible := g.Routing.StatusVisibility != "none" && (u.Admin || g.Owner == u.ID || (showStatus && !g.HideStatus && g.Routing.StatusVisibility != "admin"))
 			if !u.Admin {
@@ -458,6 +455,7 @@ func (s *Server) deleteGroup(w http.ResponseWriter, r *http.Request, u User) {
 }
 
 type ruleRow struct {
+	DisplayID    int64  `json:"displayId,omitempty"`
 	Runtime      string `json:"runtime"`
 	ReportedAt   int64  `json:"reportedAt,omitempty"`
 	OwnerName    string `json:"ownerName,omitempty"`
@@ -590,7 +588,7 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 	if u.Admin && r.URL.Query().Get("owners") == "1" {
 		ownerName = "u.name"
 	}
-	q := "SELECT r.id,r.owner,r.json,coalesce(t.inbound,0),coalesce(t.outbound,0),g.default_network,g.ingress," + ownerName + "," + ruleServiceBlockSQL +
+	q := "SELECT r.id,r.owner,r.json,coalesce(r.display_id,0),coalesce(t.inbound,0),coalesce(t.outbound,0),g.default_network,g.ingress," + ownerName + "," + ruleServiceBlockSQL +
 		" FROM rules r JOIN users u ON u.id=r.owner JOIN groups g ON g.id=r.entry LEFT JOIN traffic t ON r.id=t.rule_id" + where + " AND r.id<?"
 	args = append(args, cursor)
 	order := "r.id DESC"
@@ -630,7 +628,7 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 		var raw, ingress string
 		var group wire.DeviceGroup
 		var id, owner int64
-		if e = rows.Scan(&id, &owner, &raw, &row.In, &row.Out, &group.DefaultNetwork, &ingress, &row.OwnerName, &row.ServiceBlock); e == nil {
+		if e = rows.Scan(&id, &owner, &raw, &row.DisplayID, &row.In, &row.Out, &group.DefaultNetwork, &ingress, &row.OwnerName, &row.ServiceBlock); e == nil {
 			e = json.Unmarshal([]byte(raw), &row.Rule)
 		}
 		if e == nil {
@@ -1010,7 +1008,11 @@ func (s *Server) storeRule(tx *sql.Tx, u User, rule *wire.Rule) error {
 		return e
 	}
 	if rule.ID == 0 {
-		result, e := tx.Exec("INSERT INTO rules(owner,entry,port,json) VALUES(?,?,?,?)", rule.Owner, rule.Entry, rule.Port, string(raw))
+		displayID, e := allocateRuleDisplayID(tx)
+		if e != nil {
+			return e
+		}
+		result, e := tx.Exec("INSERT INTO rules(owner,entry,port,json,display_id) VALUES(?,?,?,?,?)", rule.Owner, rule.Entry, rule.Port, string(raw), displayID)
 		if e != nil {
 			return errors.New("入口端口已占用，或规则无法保存")
 		}
@@ -1118,11 +1120,11 @@ func (s *Server) saveRule(w http.ResponseWriter, r *http.Request, u User) {
 		((id == 0 && s.hasPortCheckNode(rule.Entry)) || (id != 0 && s.overlayRulePortChanged(rule))) {
 		ctx := r.Context()
 		started := time.Now()
-		minimum := 0
+		var excluded []int
 		for attempt := 0; ; attempt++ {
 			candidate := rule
 			var group wire.DeviceGroup
-			status, err := s.previewRule(r.WithContext(ctx), u, &candidate, &group, minimum)
+			status, err := s.previewRule(r.WithContext(ctx), u, &candidate, &group, excluded)
 			if err == nil {
 				checked = forwardingPortCheck(candidate, group)
 				status, err = s.checkRulePort(ctx, id, checked, group, u)
@@ -1134,7 +1136,7 @@ func (s *Server) saveRule(w http.ResponseWriter, r *http.Request, u User) {
 			}
 			var occupied occupiedNodePort
 			if rule.Port == 0 && attempt < 7 && time.Since(started) < automaticPortCheckTimeout && errors.As(err, &occupied) {
-				minimum = occupied.port + 1
+				excluded = append(excluded, candidate.Port)
 				continue
 			}
 			if status == http.StatusInternalServerError {
@@ -1257,10 +1259,12 @@ func (s *Server) batchRules(w http.ResponseWriter, r *http.Request, u User) {
 		})
 	}
 	var verified map[int64][]wire.RulePortCheck
+	// Keep the randomized choices when replaying the batch after node checks.
+	ports := make([]int, max(len(input.IDs), len(input.Rules)))
 	for {
 		batch := input
 		batch.Rules = slices.Clone(input.Rules)
-		next, status, err := s.applyRuleBatch(r.Context(), u, &batch, verified)
+		next, status, err := s.applyRuleBatch(r.Context(), u, &batch, verified, ports)
 		if err == nil && len(next) == 0 {
 			respond(w, 200, map[string]any{"rules": batch.Rules, "count": len(input.IDs) + len(input.Rules)})
 			return
@@ -1280,7 +1284,7 @@ func (s *Server) batchRules(w http.ResponseWriter, r *http.Request, u User) {
 	}
 }
 
-func (s *Server) applyRuleBatch(ctx context.Context, u User, input *ruleBatch, verified map[int64][]wire.RulePortCheck) (map[int64][]wire.RulePortCheck, int, error) {
+func (s *Server) applyRuleBatch(ctx context.Context, u User, input *ruleBatch, verified map[int64][]wire.RulePortCheck, ports []int) (map[int64][]wire.RulePortCheck, int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, 500, err
@@ -1313,9 +1317,13 @@ func (s *Server) applyRuleBatch(ctx context.Context, u User, input *ruleBatch, v
 		for i := range input.Rules {
 			rule := &input.Rules[i]
 			rule.ID = 0
+			if rule.Port == 0 {
+				rule.Port = ports[i]
+			}
 			if err := s.storeRule(tx, u, rule); err != nil {
 				return nil, 400, fmt.Errorf("第 %d 条规则：%w", i+1, err)
 			}
+			ports[i] = rule.Port
 			if rule.Enabled {
 				affected[rule.Entry] = true
 				if err := preparePort(*rule, 0); err != nil {
@@ -1324,10 +1332,10 @@ func (s *Server) applyRuleBatch(ctx context.Context, u User, input *ruleBatch, v
 			}
 		}
 	} else {
-		for _, id := range input.IDs {
-			var owner, entry int64
+		for i, id := range input.IDs {
+			var owner, entry, displayID int64
 			var routeReady bool
-			err = tx.QueryRow("SELECT owner,entry,"+ruleRouteReadySQL+" FROM rules r WHERE id=?", id).Scan(&owner, &entry, &routeReady)
+			err = tx.QueryRow("SELECT owner,entry,coalesce(display_id,0),"+ruleRouteReadySQL+" FROM rules r WHERE id=?", id).Scan(&owner, &entry, &displayID, &routeReady)
 			if errors.Is(err, sql.ErrNoRows) || (err == nil && owner != u.ID && !u.Admin) {
 				return nil, 404, errors.New("规则不存在")
 			}
@@ -1336,10 +1344,14 @@ func (s *Server) applyRuleBatch(ctx context.Context, u User, input *ruleBatch, v
 			}
 			switch input.Action {
 			case "reroute":
-				rule, err := s.rerouteRule(tx, u, id, input.Entry, input.Path, input.UpdatePath)
+				rule, err := s.rerouteRule(tx, u, id, input.Entry, ports[i], input.Path, input.UpdatePath)
 				if err != nil {
-					return nil, 400, fmt.Errorf("规则 #%d：%w", id, err)
+					if displayID > 0 {
+						err = fmt.Errorf("规则 #%d：%w", displayID, err)
+					}
+					return nil, 400, err
 				}
+				ports[i] = rule.Port
 				if rule.Enabled {
 					affected[rule.Entry] = true
 					if rule.Entry != entry {

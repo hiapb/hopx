@@ -257,8 +257,7 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	var overlay *nodeOverlay
 	var overlayDiscovery sync.WaitGroup
 	role := wire.OverlayOff
-	var meshAvailable bool
-	var meshDomain string
+	var meshOrigin, meshDomain string
 	var previousTailscaleUse tailscaleUse
 	var nextTailscaleUseSync time.Time
 	defer func() {
@@ -538,6 +537,7 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 			if overlay == nil {
 				overlay = openOverlay(dataContext, settings.Directory)
 				if wire.MeshDomain(settings.Panel) != "" {
+					overlay.meshClient = client
 					identity := state.Identity
 					overlay.join = func(ctx context.Context) (wire.MeshJoin, error) {
 						var reply wire.MeshJoin
@@ -551,12 +551,11 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 			}
 			if time.Now().After(nextOverlayCheck) {
 				exit := role == wire.OverlayBoth || role == wire.OverlayExit
-				autoJoin := meshAvailable && overlay.join != nil
-				domain := meshDomain
+				origin, domain := meshOrigin, meshDomain
 				if overlay.discovering.CompareAndSwap(false, true) {
 					overlayDiscovery.Go(func() {
 						defer overlay.discovering.Store(false)
-						overlay.discover(engine, exit, settings.TailscalePort, autoJoin, domain)
+						overlay.discover(engine, exit, settings.TailscalePort, origin, domain)
 					})
 				}
 				nextOverlayCheck = time.Now().Add(5 * time.Second)
@@ -673,15 +672,15 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 			}
 			engine.quota.apply(reply.QuotaGrants, reply.ClosedGrants)
 			nextRole := reply.OverlayRole
-			meshAvailable = reply.MeshAvailable
-			if meshAvailable {
+			meshOrigin = ""
+			if reply.MeshAvailable {
+				meshOrigin = reply.MeshURL
+				if meshOrigin == "" {
+					meshOrigin = settings.Panel
+				}
 				meshDomain = reply.MeshDomain
 				if meshDomain == "" {
-					origin := reply.MeshURL
-					if origin == "" {
-						origin = settings.Panel
-					}
-					meshDomain = wire.MeshDomain(origin)
+					meshDomain = wire.MeshDomain(meshOrigin)
 				}
 			}
 			if nextRole == "" && settings.TailscalePort > 0 {

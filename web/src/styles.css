@@ -1852,8 +1852,6 @@ textarea.dialog-code.ant-input:hover, textarea.dialog-code.ant-input:focus { bor
 .diagnostic-history-scope { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; color: var(--muted); font-size: 12px; }
 .diagnostic-tag.ant-tag { margin-inline-end: 0; }
 .diagnostic-entry, .diagnostic-lanes, .diagnostic-attempts { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
-.diagnostic-exit-select { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 10px 0; font-size: 12px; }
-.diagnostic-exit-select .ant-select { width: min(100%, 260px); }
 .diagnostic-entry-list { display: grid; gap: 6px; margin-block: 8px; }
 .diagnostic-entry-choice {
   display: grid;

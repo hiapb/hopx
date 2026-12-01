@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS node_hosts (
 CREATE INDEX IF NOT EXISTS node_hosts_key ON node_hosts(host_key,device);
 CREATE TABLE IF NOT EXISTS rules (
  id INTEGER PRIMARY KEY, owner INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, entry INTEGER NOT NULL REFERENCES groups(id),
- port INTEGER NOT NULL, json TEXT NOT NULL, UNIQUE(entry,port)
+ port INTEGER NOT NULL, json TEXT NOT NULL, display_id INTEGER, UNIQUE(entry,port)
 );
 CREATE INDEX IF NOT EXISTS rules_owner ON rules(owner,id);
 CREATE TABLE IF NOT EXISTS rule_folders (

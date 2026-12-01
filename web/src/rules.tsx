@@ -90,12 +90,17 @@ const runtimeLabels: Record<string, { label: string; color: string }> = {
   running: { label: "已生效", color: "success" },
 };
 
-function RuleStatus({ rule }: { rule: Rule }) {
+function RuleStatus({ rule, managedLine }: { rule: Rule; managedLine?: boolean }) {
   const status = runtimeLabels[rule.runtime || (rule.enabled ? "syncing" : "paused")];
   const title = rule.routeRepair ? "设备组权限已变更，请重新选择线路" :
     rule.serviceBlock || (rule.reportedAt ? "最近心跳 " + date(rule.reportedAt) : undefined);
-  const badge = <Tag className="rule-status" color={status?.color}>{status?.label || "等待同步"}</Tag>;
+  const label = managedLine && rule.runtime === "waiting_exit" ? "线路暂不可用" : status?.label || "等待同步";
+  const badge = <Tag className="rule-status" color={status?.color}>{label}</Tag>;
   return title ? <DismissibleTooltip title={title}>{badge}</DismissibleTooltip> : badge;
+}
+
+function configuredHosts(group?: Group) {
+  return (group?.connectHost ?? "").split("\n").map(host => host.trim()).filter(Boolean);
 }
 
 export default function Rules({ user, initialQuery, refreshUser, siteProbeInterval, showShop }: {
@@ -192,6 +197,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
     [],
   );
   const visibleRules = list.value;
+  const locatedDisplayID = ruleID ? visibleRules.find(rule => rule.id === ruleID)?.displayId : undefined;
   const showSummary = !owner && !adminSearch;
   const [trafficSnapshot, setTrafficSnapshot] = useState<{ visibleRules: Rule[]; data: RuleTraffic }>();
   const traffic = trafficSnapshot?.visibleRules === visibleRules ? trafficSnapshot.data : undefined;
@@ -296,6 +302,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
     .filter((g) => g.kind !== "entry" && g.kind !== "monitor" && g.kind !== "overlay")
     .map(toOption);
   const chosenEntry = groups.value.find(group => group.id === ruleEntry);
+  const chosenEntryHosts = configuredHosts(chosenEntry);
   const chosenBulkEntry = groups.value.find(group => group.id === bulkEntry);
   const chosenImportEntry = groups.value.find(group => group.id === importEntry);
   const routeUsesOverlay = groupsByID.get(routeEntry ?? 0)?.kind === "overlay";
@@ -344,16 +351,13 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
     </span>;
   const describeRuleExit = (rule: Rule) => {
     const entry = groupsByID.get(rule.entry);
-    if (entry?.kind === "overlay") return user.admin ? "自动分配" : null;
+    if (entry?.kind === "overlay") return null;
     return pathWithRatio(rule.path, rule.routeRepair?.path);
   };
   const connectionAddresses = (rule: Rule) => {
-    if (!rule.entry) return [];
-    const raw = groups.value.find(group => group.id === rule.entry)?.connectHost || "";
-    const port = String(rule.tlsSharedPort || rule.port);
-    const hosts = raw.split("\n").map(host => host.trim()).filter(Boolean);
-    if (!hosts.length) return [":" + port];
-    return hosts.map(host => {
+    const port = rule.tlsSharedPort || rule.port;
+    if (!rule.entry || !port) return [];
+    return configuredHosts(groupsByID.get(rule.entry)).map(host => {
       const ipv6 = host.split(":").length > 2 && !host.startsWith("[") && !host.includes(" ");
       return (ipv6 ? "[" + host + "]" : host) + ":" + port;
     });
@@ -365,6 +369,8 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
         : (rule.effectiveNetwork || rule.protocol).replace("both", "TCP + UDP").toUpperCase();
   const detail = list.value.find((rule) => rule.id === detailID);
   const detailExit = detail && describeRuleExit(detail);
+  const detailAddresses = detail ? connectionAddresses(detail) : [];
+  const addressOptions = addressRule ? connectionAddresses(addressRule) : [];
 
   function resetPage() {
     setBefore("");
@@ -689,7 +695,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
         <div>
           <h1>{adminSearch ? "搜索转发规则" : "转发规则"}</h1>
           {owner && <p>用户 UID {owner}</p>}
-          {ruleID && <p>规则 ID {ruleID} · <a href={owner ? "#/rules?owner=" + owner : "#/rules"}>查看全部规则</a></p>}
+          {ruleID && <p>{locatedDisplayID ? `规则 #${locatedDisplayID} · ` : ""}<a href={owner ? "#/rules?owner=" + owner : "#/rules"}>查看全部规则</a></p>}
         </div>
         <Space wrap={!narrow}>
           {adminSearch && <Button href="#/users">返回用户管理</Button>}
@@ -877,7 +883,9 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
               render: (_, r) => (
                 <div className="rule-cell">
                   <button type="button" className="button-link rule-name" onClick={() => setDetailID(r.id)}>{r.name || "未命名规则"}</button>
-                  <div className="data-secondary">#{r.id}{r.label ? " · " + r.label : ""}</div>
+                  {(r.displayId || r.label) && <div className="data-secondary">
+                    {[r.displayId ? `#${r.displayId}` : "", r.label].filter(Boolean).join(" · ")}
+                  </div>}
                   {adminSearch && <a className="data-secondary" href={"#/rules?owner=" + r.owner + "&id=" + r.id}>定位规则</a>}
                 </div>
               ),
@@ -891,7 +899,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
                 return <div className="rule-cell rule-entry-cell">
                   <div className="rule-entry-meta">
                     <span className="data-title">{groupLabel(r.entry)}</span>
-                    {addresses.length > 0 && <span className="protocol-label">{protocolLabel(r)}</span>}
+                    {r.entry > 0 && <span className="protocol-label">{protocolLabel(r)}</span>}
                   </div>
                   {addresses.length > 0 && <div className="rule-entry-connection">
                     <button type="button" className="button-link rule-entry-address mono"
@@ -939,7 +947,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
               title: "状态",
               key: "status",
               width: narrow ? 112 : 120,
-              render: (_, r) => <RuleStatus rule={r} />,
+              render: (_, r) => <RuleStatus rule={r} managedLine={groupsByID.get(r.entry)?.kind === "overlay"} />,
             },
             {
               title: "操作",
@@ -1045,7 +1053,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
         </div>
       </section>
       {jsonRule && <JsonEditor title={"规则 JSON · " + jsonRule.name}
-        value={Object.fromEntries(Object.entries(jsonRule).filter(([key]) => !["in", "out", "effectiveNetwork", "runtime", "reportedAt"].includes(key)))}
+        value={Object.fromEntries(Object.entries(jsonRule).filter(([key]) => !["in", "out", "effectiveNetwork", "runtime", "reportedAt", "displayId"].includes(key)))}
         onClose={() => setJsonRule(undefined)}
         onSave={async (values) => {
           await api("/rules/" + jsonRule.id, "PUT", values);
@@ -1082,17 +1090,17 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
             <Form.Item name="updatePath" label="同时切换出口" valuePropName="checked"><Switch /></Form.Item>
             <Form.Item name="path" label="新出口路径"><MultiSelect {...groupSelect} options={hops} placeholder="切换出口时留空表示直出" /></Form.Item>
           </>}
-          <p className="dialog-note">更换入口时会从目标设备组重新分配端口。</p>
+          <p className="dialog-note">更换入口时会从目标设备组的端口池随机分配端口。</p>
         </Form>
       </Modal>
-      {diagnosticRule && <RuleDiagnostics rule={diagnosticRule} entryGroup={groupsByID.get(diagnosticRule.entry)} showTransport={user.admin}
+      {diagnosticRule && <RuleDiagnostics rule={diagnosticRule} entryGroup={groupsByID.get(diagnosticRule.entry)}
         describePath={describePath} renderPath={pathWithRatio}
         onProbeLatency={() => openProbeOverview(diagnosticRule)} onClose={() => setDiagnosticRule(undefined)} />}
       {probeOverviewRule && <RuleProbeOverview rule={probeOverviewRule} describePath={describePath}
-        managed={groupsByID.get(probeOverviewRule.entry)?.kind === "overlay"} onClose={() => setProbeOverviewRule(undefined)} />}
-      <Drawer open={!!addressRule} title="入口连接地址" onClose={() => setAddressRule(undefined)}>
-        {addressRule && <Space direction="vertical" style={{width:"100%"}}>
-          {connectionAddresses(addressRule).map((address, index) => <div className="connection-address" key={index}>
+        entryGroup={groupsByID.get(probeOverviewRule.entry)} onClose={() => setProbeOverviewRule(undefined)} />}
+      <Drawer open={addressOptions.length > 0} title="入口连接地址" onClose={() => setAddressRule(undefined)}>
+        {addressOptions.length > 0 && <Space direction="vertical" style={{width:"100%"}}>
+          {addressOptions.map((address, index) => <div className="connection-address" key={index}>
             <code>{address}</code>
             <Button size="small" icon={<Copy size={14} />} onClick={() => navigator.clipboard.writeText(address)
               .then(() => message.success("地址已复制"), () => message.error("复制失败"))}>复制</Button>
@@ -1119,7 +1127,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
       >
         {detail && (
           <>
-            <RuleStatus rule={detail} />
+            <RuleStatus rule={detail} managedLine={groupsByID.get(detail.entry)?.kind === "overlay"} />
             <div className="details-grid rule-details">
               <dl>
                 <dt>入口</dt>
@@ -1128,10 +1136,12 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
                     {groupLabel(detail.entry)}
                     {detail.entry > 0 && <span className="protocol-label">{protocolLabel(detail)}</span>}
                   </div>
-                  {connectionAddresses(detail).map((address, index) => <div className="mono table-address" key={index}>{address}</div>)}
+                  {detailAddresses.map((address, index) => <div className="mono table-address" key={index}>{address}</div>)}
                 </dd>
               </dl>
-              <dl><dt>规则编号</dt><dd>#{detail.id}</dd></dl>
+              {detailAddresses.length === 0 && detail.entry > 0 && (detail.tlsSharedPort || detail.port) > 0 &&
+                <dl><dt>监听端口</dt><dd className="mono">{detail.tlsSharedPort || detail.port}</dd></dl>}
+              {!!detail.displayId && <dl><dt>规则编号</dt><dd>#{detail.displayId}</dd></dl>}
               {detail.protocol === "haproxy-tcp" || detail.protocol === "haproxy-both" ? <>
                 <dl><dt>TCP 路径</dt><dd>HAProxy 直连目标</dd></dl>
                 {detail.protocol === "haproxy-both" && <dl><dt>UDP 路径</dt><dd>{pathWithRatio(detail.path, detail.routeRepair?.path)}</dd></dl>}
@@ -1217,7 +1227,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
                 min={0}
                 max={65535}
                 style={{ width: "100%" }}
-                placeholder="留空时从端口池分配"
+                placeholder="留空时从端口池随机分配"
               />
             </Form.Item>
             <Form.Item name="protocol" label="转发方式" className="field-wide" extra={usesHAProxy ?
@@ -1235,7 +1245,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
             </Form.Item>
           </div>
           {chosenEntry && <dl className="entry-summary">
-            <div><dt>入口地址</dt><dd>{chosenEntry.connectHost?.split("\n").filter(Boolean).join("、") || "由设备提供"}</dd></div>
+            {chosenEntryHosts.length > 0 && <div><dt>入口地址</dt><dd>{chosenEntryHosts.join("、")}</dd></div>}
             <div><dt>端口池</dt><dd>{chosenEntry.portRanges || `${chosenEntry.firstPort}–${chosenEntry.lastPort}`}</dd></div>
           </dl>}
           {!!restrictions.length && <Descriptions size="small" column={1} className="alert-gap"

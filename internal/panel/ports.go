@@ -2,7 +2,9 @@ package panel
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
@@ -58,44 +60,64 @@ func selectRulePort(tx *sql.Tx, g wire.DeviceGroup, rule *wire.Rule) error {
 		}
 		return errors.New("端口不在入口设备组可用范围")
 	}
-	return findRulePort(tx, g, rule, spans, 1)
+	return findRulePort(tx, g, rule, spans, nil)
 }
 
-func findRulePort(tx *sql.Tx, g wire.DeviceGroup, rule *wire.Rule, spans []portSpan, minimum int) error {
-	for len(spans) > 0 && spans[0].last < minimum {
-		spans = spans[1:]
-	}
+func findRulePort(tx *sql.Tx, g wire.DeviceGroup, rule *wire.Rule, spans []portSpan, excluded []int) error {
 	if len(spans) == 0 {
 		return errors.New("入口端口池已满")
 	}
-	rows, err := tx.Query(overlappingOverlayEntries+" SELECT DISTINCT port FROM rules WHERE entry IN(SELECT id FROM entries) AND id<>?2 AND port>=?3 ORDER BY port", g.ID, rule.ID, minimum)
+	blocked, _ := json.Marshal(excluded)
+	rows, err := tx.Query(overlappingOverlayEntries+` SELECT port FROM rules
+		WHERE entry IN(SELECT id FROM entries) AND id<>?2 AND port BETWEEN ?3 AND ?4
+		UNION SELECT value FROM json_each(?5) WHERE type='integer' ORDER BY port`,
+		g.ID, rule.ID, spans[0].first, spans[len(spans)-1].last, string(blocked))
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	i, port := 0, max(spans[0].first, minimum)
+	var available, chosen int
+	// Each free port has equal odds, including in pools with unequal ranges.
+	// Sample whole free spans without building a list of individual ports.
+	sample := func(first, last int) {
+		count := last - first + 1
+		if count > 0 {
+			available += count
+			if offset := rand.IntN(available); offset < count {
+				chosen = first + offset
+			}
+		}
+	}
+	port := max(1, spans[0].first)
 	for rows.Next() {
 		var used int
 		if err := rows.Scan(&used); err != nil {
 			return err
 		}
-		if used > port {
+		for len(spans) > 0 && used > spans[0].last {
+			sample(port, spans[0].last)
+			spans = spans[1:]
+			if len(spans) > 0 {
+				port = spans[0].first
+			}
+		}
+		if len(spans) == 0 {
 			break
 		}
-		if used == port {
-			port++
-			if port > spans[i].last {
-				i++
-				if i == len(spans) {
-					return errors.New("入口端口池已满")
-				}
-				port = spans[i].first
-			}
+		if used >= port {
+			sample(port, used-1)
+			port = used + 1
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	rule.Port = port
+	for _, span := range spans {
+		sample(max(port, span.first), span.last)
+	}
+	if chosen == 0 {
+		return errors.New("入口端口池已满")
+	}
+	rule.Port = chosen
 	return nil
 }

@@ -195,7 +195,7 @@ func (s *Server) preflightRule(w http.ResponseWriter, r *http.Request, u User) {
 	}
 	existingID := rule.ID
 	var group wire.DeviceGroup
-	status, err := s.previewRule(r, u, &rule, &group, 0)
+	status, err := s.previewRule(r, u, &rule, &group, nil)
 	if err != nil {
 		if status == 500 {
 			dbFailure(w, err)
@@ -257,13 +257,13 @@ func (s *Server) preflightRule(w http.ResponseWriter, r *http.Request, u User) {
 		"page": page, "pageSize": portCheckPageSize, "total": len(devices)})
 }
 
-func (s *Server) previewRule(r *http.Request, u User, rule *wire.Rule, group *wire.DeviceGroup, minimum int) (int, error) {
+func (s *Server) previewRule(r *http.Request, u User, rule *wire.Rule, group *wire.DeviceGroup, excluded []int) (int, error) {
 	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		return 500, err
 	}
 	defer tx.Rollback()
-	if minimum > 0 && rule.Port == 0 {
+	if len(excluded) != 0 && rule.Port == 0 {
 		g, err := lookupGroup(tx)(rule.Entry)
 		if err != nil {
 			return 400, errors.New("入口设备组不存在")
@@ -272,7 +272,7 @@ func (s *Server) previewRule(r *http.Request, u User, rule *wire.Rule, group *wi
 		if err != nil {
 			return 400, err
 		}
-		if err := findRulePort(tx, g, rule, spans, minimum); err != nil {
+		if err := findRulePort(tx, g, rule, spans, excluded); err != nil {
 			return 409, err
 		}
 	}

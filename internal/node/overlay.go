@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -65,7 +66,9 @@ type nodeOverlay struct {
 	nextExpiry    time.Time
 	nextInstall   time.Time
 	nextJoin      time.Time
+	joinOrigin    string
 	joinStatus    string
+	meshClient    *http.Client
 	join          func(context.Context) (wire.MeshJoin, error)
 	paths         map[string]string
 	seen          time.Time
@@ -204,7 +207,7 @@ func (o *nodeOverlay) refreshRoutePeers(engine *Engine) {
 	}
 }
 
-func (o *nodeOverlay) discover(engine *Engine, exit bool, port int, autoJoin bool, meshDomain string) {
+func (o *nodeOverlay) discover(engine *Engine, exit bool, port int, meshOrigin, meshDomain string) {
 	ctx, cancel := context.WithTimeout(o.ctx, 2*time.Second)
 	defer cancel()
 	o.refreshRoutePeers(engine)
@@ -232,18 +235,18 @@ func (o *nodeOverlay) discover(engine *Engine, exit bool, port int, autoJoin boo
 		}
 	case status.CurrentTailnet == nil || status.Self == nil || status.BackendState != "Running":
 		next.Error = "Tailscale 尚未接入私网"
-		if status.BackendState == "NeedsLogin" && autoJoin {
-			next.Error = o.requestMeshJoin()
+		if status.BackendState == "NeedsLogin" && meshOrigin != "" && o.join != nil {
+			next.Error = o.requestMeshJoin(meshOrigin)
 		}
 	default:
 		next.Tailnet = status.CurrentTailnet.MagicDNSSuffix
 		if next.Tailnet == "" {
 			next.Tailnet = status.CurrentTailnet.Name
 		}
-		if o.joinStatus == "正在自动加入 HopX 私网" {
+		if !o.nextJoin.IsZero() {
 			_ = os.Remove(filepath.Join(o.directory, "tailscale.join"))
 		}
-		o.nextJoin, o.joinStatus = time.Time{}, ""
+		o.nextJoin, o.joinOrigin, o.joinStatus = time.Time{}, "", ""
 		for _, addr := range status.Self.TailscaleIPs {
 			if wire.TailscaleAddress(addr) && ownsTailscaleAddress(addr) {
 				next.Address = netip.MustParseAddr(addr).String()
@@ -362,12 +365,57 @@ func (o *nodeOverlay) discover(engine *Engine, exit bool, port int, autoJoin boo
 	o.mu.Unlock()
 }
 
-func (o *nodeOverlay) requestMeshJoin() string {
+const (
+	meshJoining   = "正在自动加入 HopX 私网"
+	meshJoinRetry = "自动入网超时，正在重试。请检查 Tailscale 协议升级转发"
+)
+
+func meshEndpointError(ctx context.Context, client *http.Client, origin string) string {
+	if wire.MeshDomain(origin) == "" {
+		return "组网控制地址无效，请检查站点设置"
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	endpoint := strings.TrimSuffix(origin, "/") + "/key?v=123"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "组网控制地址无效，请检查站点设置"
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		var nameErr x509.HostnameError
+		var trustErr x509.UnknownAuthorityError
+		var invalidErr x509.CertificateInvalidError
+		switch {
+		case errors.As(err, &nameErr):
+			return "组网域名与 HTTPS 证书不匹配"
+		case errors.As(err, &trustErr), errors.As(err, &invalidErr):
+			return "组网域名的 HTTPS 证书无效或不受信任"
+		default:
+			return "节点无法连接组网域名，请检查 DNS 和 HTTPS"
+		}
+	}
+	defer res.Body.Close()
+	if res.Header.Get("CF-Ray") != "" {
+		return "组网域名经过 Cloudflare 代理，请改为仅 DNS"
+	}
+	var key struct {
+		PublicKey string
+	}
+	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&key) != nil || !strings.HasPrefix(key.PublicKey, "mkey:") {
+		return "组网域名未返回控制服务公钥，请检查 HTTPS 反代"
+	}
+	return ""
+}
+
+func (o *nodeOverlay) requestMeshJoin(origin string) string {
 	now := time.Now()
-	if now.Before(o.nextJoin) {
+	sameOrigin := origin == o.joinOrigin
+	if sameOrigin && now.Before(o.nextJoin) {
 		return o.joinStatus
 	}
-	o.nextJoin = now.Add(30 * time.Second)
+	retrying := sameOrigin && (o.joinStatus == meshJoining || o.joinStatus == meshJoinRetry)
+	o.nextJoin, o.joinOrigin = now.Add(30*time.Second), origin
 	instance := filepath.Base(filepath.Dir(filepath.Clean(o.directory)))
 	_, controlErr := os.Stat(filepath.Join("/etc", instance, "mesh-control"))
 	if !tailscaleTriggerAvailable(o.directory) || controlErr != nil {
@@ -378,12 +426,19 @@ func (o *nodeOverlay) requestMeshJoin() string {
 		o.joinStatus = "本机已有独立安装的 Tailscale，等待私网授权"
 		return o.joinStatus
 	}
+	if problem := meshEndpointError(o.ctx, o.meshClient, origin); problem != "" {
+		o.joinStatus = problem
+		return problem
+	}
 	ctx, cancel := context.WithTimeout(o.ctx, 3*time.Second)
 	defer cancel()
 	result, err := o.join(ctx)
 	o.joinStatus = "自动入网暂不可用，节点将重试"
 	if err == nil && wire.ValidMeshKey(result.Key) && atomicFile(filepath.Join(o.directory, "tailscale.join"), []byte(result.Key), 0600) == nil {
-		o.joinStatus = "正在自动加入 HopX 私网"
+		o.joinStatus = meshJoining
+		if retrying {
+			o.joinStatus = meshJoinRetry
+		}
 	}
 	return o.joinStatus
 }
@@ -534,7 +589,7 @@ func (o *nodeOverlay) deactivate() {
 	o.status = wire.OverlayStatus{}
 	o.paths, o.seen = nil, time.Time{}
 	o.nextInstall = time.Time{}
-	o.nextJoin, o.joinStatus = time.Time{}, ""
+	o.nextJoin, o.joinOrigin, o.joinStatus = time.Time{}, "", ""
 	o.routePeers, o.routeRevision = nil, ""
 }
 

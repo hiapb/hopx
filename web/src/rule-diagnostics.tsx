@@ -1,25 +1,25 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
-import { Alert, Button, Modal, Pagination, Segmented, Select, Spin, Tag } from "antd";
+import { Alert, Button, Modal, Pagination, Segmented, Spin, Tag } from "antd";
 import { Activity, ChevronLeft, ChevronRight, Clock3, Crosshair, GitBranch, Radar, RadioTower, RefreshCw, Route, Server } from "lucide-react";
 import { api } from "./api";
 import type { Group, Rule } from "./api";
 import DismissibleTooltip from "./dismissible-tooltip";
 import { diagnosticEvents } from "./diagnostic-events";
-import { NodeFlag, nodeDisplayName } from "./node-location";
+import { NodeFlag, namedNode, nodeDisplayName } from "./node-location";
 import { probeLatency } from "./probe-latency";
 import { relayModeLabel } from "./relay-protocols";
 import TrafficRatio from "./traffic-ratio";
 
-type Step = { groupId?: number; transport?: string; overlayMode?: string; status: string; phase?: string; latencyMs: number; latencyUs?: number; timedOut?: boolean };
-type Trace = { steps: Step[]; target?: string; total?: Step; exit?: number; exitName?: string };
+type Step = { groupId?: number; transport?: string; status: string; phase?: string; latencyMs: number; latencyUs?: number; timedOut?: boolean };
+type Trace = { steps: Step[]; target?: string; total?: Step; exitName?: string };
 type Link = { network: string; lane: string; measuresTarget: boolean; traces: Trace[] | null };
-type Exit = { id: number; name: string; backup?: boolean };
 type LegacyRoute = { status: string; latencyMs: number; trace?: { reached: number; hops: number } };
 type Entry = { number: number; historySource?: string; id?: number; name: string; region?: string; countryCode?: string; online: boolean; status: string; applyError?: string; links?: Link[]; primary?: LegacyRoute; backup?: LegacyRoute;
-  recentRoutes?: { network: string; at: number; backup: boolean }[]; exits?: Exit[] };
+  recentRoutes?: { network: string; at: number; backup: boolean }[] };
 type Diagnostic = {
   entry: string;
+  managedLine?: boolean;
   nodes: Entry[];
   page: number;
   pageSize: number;
@@ -85,7 +85,8 @@ const calendar = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "nume
 const timestamp = (at: number) => calendar.format(at * 1000);
 const loss = (stats: Stats) => stats.attempts ? (stats.failed / stats.attempts * 100).toFixed(1).replace(/\.0$/, "") + "%" : "—";
 const totalLatency = (stats: Stats) => stats.totalMs + (stats.subMsUs ?? 0) / 1000;
-const average = (stats: Stats) => stats.attempts > stats.failed ? probeLatency(totalLatency(stats) / (stats.attempts - stats.failed)) : "—";
+const average = (stats: Stats) => stats.attempts > stats.failed
+  ? probeLatency(0, totalLatency(stats) * 1000 / (stats.attempts - stats.failed)) : "—";
 const periodLabels: Record<string, string> = {
   pending: "等待采样",
   awaiting: "等待回报",
@@ -116,10 +117,9 @@ function pointLabel(point: Point) {
   return (periodLabels[point.status] ?? periodLabels.unreported) + coverage;
 }
 const transportLabel = (transport?: string) => transport === "dtls" ? "DTLS" : transport === "reverse" ? "反向 TLS" : transport ? relayModeLabel(transport) : "";
-const overlayModeLabel: Record<string, string> = { direct: "Tailscale 直连", "peer-relay": "Tailscale Peer Relay", derp: "Tailscale DERP" };
 const entryDisplayName = (node: Entry) => nodeDisplayName(node, `入口 ${node.number}`);
-const exitLabel = (exit: Exit) => `${exit.name || `出口 #${exit.id}`}${exit.backup ? " · 备用" : ""}`;
-const probeValue = (step: Step) => step.status === "ok" ? probeLatency(step.latencyMs, step.latencyUs)
+const probeValue = (step: Step, summed = false) => step.status === "ok"
+  ? probeLatency(step.latencyMs, step.latencyUs ?? (summed ? step.latencyMs * 1000 : undefined))
   : step.status === "failed" ? step.timedOut ? "超时" : "失败" : step.status === "skipped" ? "未到达" : "未测量";
 
 function Status({ status }: { status: string }) {
@@ -178,17 +178,16 @@ function HistoryChart({ points, range, label }: {
   );
 }
 
-export default function RuleDiagnostics({ rule, entryGroup, describePath, renderPath, onClose, onProbeLatency, showTransport }: {
+export default function RuleDiagnostics({ rule, entryGroup, describePath, renderPath, onClose, onProbeLatency }: {
   rule: Rule;
   entryGroup?: Group;
-  showTransport: boolean;
   describePath: (path: number[] | null) => string;
   renderPath: (path: number[] | null) => ReactNode;
   onClose: () => void;
   onProbeLatency: () => void;
 }) {
   const [snapshot, setSnapshot] = useState<{ key: string; revision: number; data: Diagnostic }>();
-  const [probed, setProbed] = useState<{ number: number; source?: string; exit?: number; revision: number; data: Diagnostic; at: number }>();
+  const [probed, setProbed] = useState<{ number: number; source?: string; revision: number; data: Diagnostic; at: number }>();
   const [historyResponse, setHistoryResponse] = useState<{ key: string; data: History }>();
   const [range, setRange] = useState<TimeRange>("live");
   const [page, setPage] = useState(1);
@@ -198,7 +197,6 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   const [liveError, setLiveError] = useState("");
   const [historyFailure, setHistoryFailure] = useState<{ key: string; message: string }>();
   const [selectedEntry, setSelectedEntry] = useState<string>();
-  const [selectedExit, setSelectedExit] = useState<number>();
   const [selectedLane, setSelectedLane] = useState<string>();
   const [selectedSegment, setSelectedSegment] = useState<string>();
   const [attempt, setAttempt] = useState(0);
@@ -212,8 +210,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   const history = historyResponse?.key === historyKey ? historyResponse.data : undefined;
   const historyError = historyFailure?.key === historyKey ? historyFailure.message : "";
   const waitingHistory = !!historySource && (historyBusy || !history && !historyError);
-  const exit = selected?.exits?.some(item => item.id === selectedExit) ? selectedExit : undefined;
-  const currentProbe = probed && probed.number === selectedNumber && probed.source === historySource && probed.exit === exit && probed.revision === snapshot?.revision &&
+  const currentProbe = probed && probed.number === selectedNumber && probed.source === historySource && probed.revision === snapshot?.revision &&
     probed.data.page === status?.page ? probed : undefined;
   const result = currentProbe?.data ?? status;
   const entry = result?.nodes.find(node => node.number === selectedNumber);
@@ -250,20 +247,19 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
     setLiveError("");
     const params = new URLSearchParams({ detail: "1", page: String(status?.page ?? page), node: String(selectedNumber) });
     if (historySource) params.set("source", historySource);
-    if (exit) params.set("exit", String(exit));
     if (historySource) params.set("stream", "1");
     streamDiagnostic(`/rules/${rule.id}/diagnose?${params}`, request.signal, stage => {
       if (!request.signal.aborted) setProbeStage(stage);
     })
       .then(data => {
         if (!request.signal.aborted && data.nodes.some(node => node.number === selectedNumber && node.historySource === historySource)) {
-          setProbed({ number: selectedNumber, source: historySource, exit, revision, data, at: Math.floor(Date.now() / 1000) });
+          setProbed({ number: selectedNumber, source: historySource, revision, data, at: Math.floor(Date.now() / 1000) });
         }
       })
       .catch((error: Error) => { if (!request.signal.aborted) setLiveError(error.message); })
       .finally(() => { if (!request.signal.aborted) setProbeStage(undefined); });
     return () => request.abort();
-  }, [rule.id, page, revision, status?.page, snapshot, selectedNumber, historySource, selected?.status, liveRange, exit, noProbe]);
+  }, [rule.id, page, revision, status?.page, snapshot, selectedNumber, historySource, selected?.status, liveRange, noProbe]);
 
   useEffect(() => {
     if (!historySource || noProbe) {
@@ -301,10 +297,8 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
     };
   }, [rule.id, range, historySource, historyKey, liveRange ? checkedAt : 0, noProbe]);
 
-  const managedLine = entryGroup?.kind === "overlay";
-  const liveLinks = (entry?.links ?? []).filter(link => {
-    return (link.network !== "udp" || udpEnabled && link.measuresTarget) && (!exit || !!link.traces?.length);
-  });
+  const managedLine = result?.managedLine ?? (entryGroup?.kind === "overlay");
+  const liveLinks = (entry?.links ?? []).filter(link => link.network !== "udp" || udpEnabled && link.measuresTarget);
   const lanes = new Map<string, LaneChoice>();
   const historyLanes = new Map<string, Lane>();
   for (const link of history?.lanes ?? []) {
@@ -326,20 +320,16 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   const stats = segment ?? summary;
   const points = segment?.points ?? summary?.points ?? history?.points;
   const entryName = result?.entry || entryGroup?.name;
-  const showPathDetails = showTransport || !managedLine;
   const probeNetwork = noProbe ? "" : network === "both" ? udpEnabled ? "TCP + UDP" : "TCP" : network.toUpperCase();
   const header = [rule.tlsSharedPort || rule.port, probeNetwork].filter(Boolean).join(" · ");
   const nameFor = (step: { groupId?: number }, index: number, target: boolean) => target ? "目标地址"
-    : !showPathDetails ? "出口" : step.groupId ? describePath([step.groupId]) : "第 " + (index + 1) + " 跳";
+    : managedLine ? entryName || "线路" : step.groupId ? describePath([step.groupId]) : "第 " + (index + 1) + " 跳";
   const activeChoice = activeLane ? lanes.get(activeLane) : undefined;
   const backup = activeChoice?.lane === "backup";
   const isUDP = activeChoice?.network === "udp";
-  const totalLabel = isUDP ? "全程回包耗时" : "全程建连耗时";
-  const timingNote = isUDP ? "全程耗时从入口发起探测计时，包含传输握手、转发和目标回包。"
-    : "全程耗时从入口发起连接计时，包含中继建连、传输握手和连接目标。各段独立测量。";
-  const historyLabel = ["line", "split", "chain"].includes(summary?.measurement ?? "") ? totalLabel : "端到端";
-  const segmentName = (item: Segment) => summary?.measurement === "line"
-    ? item.target ? "出口到目标" : "端内延迟"
+  const totalLabel = "全程延迟";
+  const segmentName = (item: Segment) => managedLine
+    ? item.target ? "到目标延迟" : "端内延迟"
     : summary?.measurement === "split" ? item.target ? "出口到目标" : "入口到出口"
     : summary?.measurement === "chain" ? item.target ? "出口到目标" : `第 ${item.index + 1} 跳 · ${nameFor(item, item.index, false)}`
     : nameFor(item, item.index, item.target);
@@ -353,20 +343,19 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   const timedOut = trace?.steps.at(-1)?.timedOut ? "目标探测超时"
     : lastStep?.timedOut || trace?.steps.some(step => step.timedOut) ? "链路探测超时" : "";
   const routeStatus = !trace ? states[checkedRoute?.status ?? entry?.status ?? ""]?.[0] :
-    failedStep ? timedOut || "链路未接通" : lastStep?.status === "unknown" ? "目标未测量" : lastStep?.status === "ok" ? "链路已接通"
+    failedStep ? timedOut || "链路未接通" : lastStep?.status === "unknown" ? "有链路分段未测量" : lastStep?.status === "ok" ? "链路已接通"
       : trace.steps[0]?.phase === "direct_policy" || trace.steps[0]?.phase === "route_unavailable" ? "线路暂不可用" : "暂无探测结果";
-  const actualExit = trace?.exit && selected?.exits?.find(item => item.id === trace.exit);
   const pathGroups = configuredPath?.length ? configuredPath : currentPath;
   const lastGroup = pathGroups?.at(-1);
   const routed = !!trace && trace.steps.length > 1;
-  const exitName = routed ? trace.exitName || (actualExit ? actualExit.name : "") ||
-    (managedLine ? "出口" : lastGroup ? describePath([lastGroup]) : nameFor(trace.steps.at(-2)!, trace.steps.length - 2, false)) : "";
+  const exitName = routed && !managedLine ? namedNode(trace.exitName) ||
+    (lastGroup ? describePath([lastGroup]) : nameFor(trace.steps.at(-2)!, trace.steps.length - 2, false)) : "";
   const split = trace?.total && trace.steps.length === 2;
   const lineMetrics = split && trace?.total ? [
     { label: managedLine ? "端内延迟" : "入口到出口",
-      description: ["链路往返", showPathDetails && (overlayModeLabel[trace.steps[0].overlayMode ?? ""] || transportLabel(trace.steps[0].transport))].filter(Boolean).join(" · "), step: trace.steps[0] },
-    { label: "出口到目标", description: isUDP ? "UDP 回包" : "TCP 建连", step: trace.steps[1] },
-    { label: totalLabel, description: "实际连接计时", step: trace.total },
+      description: ["链路往返", !managedLine && transportLabel(trace.steps[0].transport)].filter(Boolean).join(" · "), step: trace.steps[0] },
+    { label: managedLine ? "到目标延迟" : "出口到目标", description: isUDP ? "UDP 回包" : "TCP 建连", step: trace.steps[1] },
+    { label: totalLabel, description: "两段延迟相加", step: trace.total },
   ] : [];
 
   return (
@@ -410,7 +399,6 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
                 <button key={node.number} type="button" className="diagnostic-entry-choice"
                   aria-pressed={entry?.number === node.number} onClick={() => {
                     setSelectedEntry(node.historySource);
-                    setSelectedExit(undefined);
                     setSelectedLane(undefined);
                     setSelectedSegment(undefined);
                     setAttempt(0);
@@ -421,17 +409,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
           </div>}
           {result && result.total > result.pageSize && <div className="diagnostic-entry">
             <Pagination simple size="small" current={result.page} pageSize={result.pageSize}
-              total={result.total} onChange={value => { setPage(value); setSelectedEntry(undefined); setSelectedExit(undefined); setSelectedLane(undefined); setSelectedSegment(undefined); setAttempt(0); }} disabled={busy} />
-          </div>}
-          {liveRange && showTransport && !!selected?.exits?.length && <div className="diagnostic-exit-select">
-            <Select<number> aria-label="选择探测出口" size="small" allowClear showSearch optionFilterProp="label"
-              placeholder="自动选择出口" value={exit} disabled={busy}
-              options={selected.exits.map(item => ({ value: item.id, label: exitLabel(item) }))} onChange={value => {
-                setSelectedExit(value);
-                setSelectedLane(undefined);
-                setSelectedSegment(undefined);
-                setAttempt(0);
-              }} />
+              total={result.total} onChange={value => { setPage(value); setSelectedEntry(undefined); setSelectedLane(undefined); setSelectedSegment(undefined); setAttempt(0); }} disabled={busy} />
           </div>}
           {liveRange && entry && <dl className="diagnostic-link-summary">
             <div><dt>节点心跳</dt><dd><span className={entry.online ? "diagnostic-dot online" : "diagnostic-dot"} />{entry.online ? "在线" : "离线"}</dd></div>
@@ -443,10 +421,10 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
               {route.network.toUpperCase()} · {route.backup ? "备用链路" : "主链路"} · {timestamp(route.at)}
             </Tag>) : <span className="muted">暂无连接记录</span>}
           </div>}
-          {liveRange && entry?.applyError && <Alert type="error" showIcon message={entry.applyError} />}
+          {liveRange && !managedLine && entry?.applyError && <Alert type="error" showIcon message={entry.applyError} />}
           {result && !entry && <p className="diagnostic-empty">入口组尚未接入设备</p>}
           {liveRange && entry?.status === "running" && !busy && !entry.links?.length && <p className="diagnostic-empty">
-            {noProbe ? "当前规则未启用可用的探测方式。" : entry.primary ? <><Status status={entry.primary.status} />{probeLatency(entry.primary.latencyMs)}</>
+            {noProbe ? "当前规则未启用可用的探测方式。" : entry.primary ? <Status status={entry.primary.status} />
               : !rule.enabled ? "启用规则后可探测链路。" : rule.tlsShared ? "共享 TLS 的目标链路在各 SNI 子规则中查看。" : "等待入口发回逐跳探测结果。"}
           </p>}
         </section>
@@ -480,11 +458,10 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
             <div className="diagnostic-metrics diagnostic-line-metrics">
               {lineMetrics.map(({ label, description, step }) => (
                 <div key={label} data-state={step.status}>
-                  <span>{label}</span><strong>{probeValue(step)}</strong><small>{description}</small>
+                  <span>{label}</span><strong>{probeValue(step, step === trace.total)}</strong><small>{description}</small>
                 </div>
               ))}
             </div>
-            <p className="diagnostic-caption">{timingNote}</p>
           </> : trace && entry ? <><ol className="diagnostic-steps">
             <li data-state="ok">
               <span className="diagnostic-step-icon"><Server size={16} /></span>
@@ -496,9 +473,9 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
               const source = index > 0 ? nameFor(trace.steps[index - 1], index - 1, false) : entryDisplayName(entry);
               return <li key={index} data-state={step.status}>
                 <span className="diagnostic-step-icon">{target ? <Crosshair size={16} /> : <GitBranch size={16} />}</span>
-                <div><strong>{trace.total ? `${source} → ${destination}` : destination}</strong>
-                  <small>{[showPathDetails && ((step.overlayMode && overlayModeLabel[step.overlayMode]) || transportLabel(step.transport)),
-                    phaseLabels[!showPathDetails && step.phase === "direct_policy" ? "route_unavailable" : step.phase ?? ""]].filter(Boolean).join(" · ") ||
+                <div><strong>{source} → {destination}</strong>
+                  <small>{[!managedLine && transportLabel(step.transport),
+                    phaseLabels[managedLine && (step.phase === "direct_policy" || step.phase === "exit_connect") ? "route_unavailable" : step.phase ?? ""]].filter(Boolean).join(" · ") ||
                     (step.status === "unknown" ? "未取得独立测量" : "等待上游链路")}</small></div>
                 <span className="diagnostic-step-result">
                   {probeValue(step)}
@@ -506,8 +483,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
               </li>;
             })}
           </ol>{trace.total && <div className="diagnostic-total">
-            <div className="diagnostic-section-head"><span>{totalLabel}</span><strong>{probeValue(trace.total)}</strong></div>
-            <p className="diagnostic-caption">{timingNote}</p>
+            <div className="diagnostic-section-head"><span>{totalLabel} · 各段相加</span><strong>{probeValue(trace.total, true)}</strong></div>
           </div>}
           </> : <p className="diagnostic-empty">当前没有可探测的出站路径。</p>}
         </section>
@@ -534,23 +510,22 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
             <div><span>失败 / 探测</span><strong>{stats.failed} / {stats.attempts}</strong></div>
           </div>}
           <HistoryChart key={historyKey + activeLane + selectedSegment} points={points} range={range}
-            label={segment ? segmentName(segment) : historyLabel} />
+            label={segment ? segmentName(segment) : totalLabel} />
           {!!summary?.segments?.length && <div className="diagnostic-segments">
             <button type="button" className="diagnostic-segment" aria-pressed={!segment} onClick={() => setSelectedSegment(undefined)}>
-              <span>{historyLabel}</span><strong>{loss(summary)}</strong><span>{average(summary)}</span><ChevronRight size={14} />
+              <span>{totalLabel}</span><strong>{loss(summary)}</strong><span>{average(summary)}</span><ChevronRight size={14} />
             </button>
             {summary.segments.map(item => (
               <button type="button" key={segmentKey(item)} className="diagnostic-segment" aria-pressed={segment === item}
                 onClick={() => setSelectedSegment(segmentKey(item))}>
-                <span>{segmentName(item)}{showPathDetails && item.transport && <small>{transportLabel(item.transport)}</small>}</span>
+                <span>{segmentName(item)}{!managedLine && item.transport && <small>{transportLabel(item.transport)}</small>}</span>
                 <strong>{loss(item)}</strong><span>{average(item)}</span><ChevronRight size={14} />
               </button>
             ))}
           </div>}
           {!stats && !waitingHistory && <p className="diagnostic-empty">该入口在这个时间范围暂无探测样本。</p>}
         </> : !historyError && <p className="diagnostic-empty">{waitingHistory ? "正在读取样本" : "这个时间范围暂无探测样本。"}</p>}
-        <p className="diagnostic-caption">样本保留 7 天。丢包率按有测量结果的探测统计。{(status?.total ?? 0) > 1 && "每台入口按同一间隔独立采样。"}
-          {(selected?.exits?.length ?? 0) > 1 && "历史按入口统计，包含该入口采样时使用的各个出口。"}</p>
+        <p className="diagnostic-caption">样本保留 7 天。丢包率按有测量结果的探测统计。{(status?.total ?? 0) > 1 && "每台入口按同一间隔独立采样。"}</p>
       </section>}
     </Modal>
   );

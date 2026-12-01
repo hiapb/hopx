@@ -167,7 +167,7 @@ export function portChanges(input: string, entry?: Group) {
 
 export function ruleExport(rows: Rule[]) {
   return [...rows].sort((a, b) => a.id - b.id).map(row => {
-    const { in: _, out: __, runtime, reportedAt, effectiveNetwork, ownerName, serviceBlock, ...rule } = row;
+    const { in: _, out: __, runtime, reportedAt, effectiveNetwork, ownerName, serviceBlock, displayId, ...rule } = row;
     return rule;
   });
 }
