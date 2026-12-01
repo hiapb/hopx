@@ -51,6 +51,7 @@ type Server struct {
 	version            string
 	diagnostics        map[int64]probeCheck
 	diagnosticPolls    map[int64]chan struct{}
+	diagnosticRate     diagnosticRateLimit
 	probeOverviews     int
 	guard              authGuard
 	captcha            captchaStore

@@ -397,16 +397,17 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 	end := min(start+ruleDiagnosticPageSize, len(devices))
 	var results []entryDiagnostic
 	var overviewJobs []probeOverviewJob
+	var revisions []string
 	if overview {
 		start, end = 0, len(devices)
 		overviewJobs = make([]probeOverviewJob, 0, end)
 	} else {
 		results = make([]entryDiagnostic, end-start)
+		revisions = make([]string, end-start)
 	}
 	showTopology := u.Admin || group.Kind != "overlay"
 	showName := showTopology && group.Routing.StatusVisibility != "none" && (u.Admin || group.Owner == u.ID ||
 		(!group.HideStatus && group.Routing.StatusVisibility != "admin" && s.setting("showNodeStatus", "true") != "false"))
-	var checks sync.WaitGroup
 	detailed, statusOnly := query.Get("detail") == "1", query.Get("status") == "1"
 	selected, _ := strconv.Atoi(query.Get("node"))
 	source := query.Get("source")
@@ -468,21 +469,32 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		if out.Status == "failed" && u.Admin {
 			out.ApplyError = device.ApplyError
 		}
-		if out.Status == "running" && !statusOnly && (!query.Has("node") || selected == number) {
-			if stream {
-				s.diagnoseEntry(r.Context(), device, true, id, entryID, interval, deviceConfig.Revision, selectedExit, out, func(stage string) {
-					writeStream(map[string]string{"stage": stage})
-				})
-			} else {
-				checks.Go(func() {
-					s.diagnoseEntry(r.Context(), device, detailed, id, entryID, interval, deviceConfig.Revision, selectedExit, out, nil)
-				})
-			}
-		}
+		revisions[i] = deviceConfig.Revision
+	}
+	if !statusOnly && !s.allowManualRuleProbe(w, u.ID) {
+		return
 	}
 	if overview {
 		s.serveProbeOverview(w, r, id, rule.Targets, overviewJobs, writeStream)
 		return
+	}
+	var checks sync.WaitGroup
+	if !statusOnly {
+		for i, device := range devices[start:end] {
+			out := &results[i]
+			if out.Status != "running" || query.Has("node") && selected != out.Number {
+				continue
+			}
+			if stream {
+				s.diagnoseEntry(r.Context(), device, true, id, entryID, interval, revisions[i], selectedExit, out, func(stage string) {
+					writeStream(map[string]string{"stage": stage})
+				})
+			} else {
+				checks.Go(func() {
+					s.diagnoseEntry(r.Context(), device, detailed, id, entryID, interval, revisions[i], selectedExit, out, nil)
+				})
+			}
+		}
 	}
 	checks.Wait()
 	if !showTopology {
