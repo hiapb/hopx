@@ -597,6 +597,7 @@ button.probe-meter { width: 100%; border: 0; border-radius: 4px; background: non
   .probe-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .probe-overview > div:nth-child(odd) { border-inline-start: 0; }
   .probe-overview > div:nth-child(n + 3) { border-top: 1px solid var(--line); }
+  .probe-overview-total { flex-basis: 100%; }
   .node-table .probe-actions { gap: 0; }
   .node-table .node-name { gap: 4px; }
   .probe-node .data-title > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; }
