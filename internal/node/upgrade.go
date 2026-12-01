@@ -117,5 +117,6 @@ func confirmUpgrade(s Settings) error {
 	_ = os.Remove(filepath.Join(s.Directory, "update.attempted"))
 	_ = os.Remove(filepath.Join(s.Directory, "update.error"))
 	_ = os.Remove(filepath.Join(s.Directory, "update.check"))
+	_ = os.Remove(s.Executable + ".previous")
 	return nil
 }

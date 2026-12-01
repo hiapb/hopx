@@ -175,7 +175,7 @@ func (s *Server) overlayCatalog(w http.ResponseWriter, r *http.Request, _ User) 
 	groupOptions = slices.DeleteFunc(groupOptions, func(g groupOption) bool {
 		return g.Kind == "monitor" && !boundGroups[g.ID] && g.Nodes == 0
 	})
-	respond(w, 200, map[string]any{"lines": lines, "groups": groupOptions, "devices": options})
+	respond(w, 200, map[string]any{"lines": lines, "groups": groupOptions, "devices": options, "autoJoin": s.mesh != nil})
 }
 
 func overlayGroupRole(kind, role string) bool {
@@ -1003,19 +1003,20 @@ func (s *Server) overlayIngressMembership() (map[int64][]int64, error) {
 	return memberships, rows.Err()
 }
 
-func (s *Server) overlayRole(ctx context.Context, id int64) (wire.OverlayRole, error) {
-	var entry, exit bool
-	err := s.db.QueryRowContext(ctx, `SELECT coalesce(max(m.role='entry'),0),coalesce(max(m.role<>'entry'),0)
-		FROM overlay_effective_members m JOIN overlay_lines l ON l.group_id=m.line WHERE m.device=? AND l.enabled`, id).Scan(&entry, &exit)
+func (s *Server) overlayRole(ctx context.Context, id int64) (wire.OverlayRole, bool, error) {
+	var entry, exit, configured bool
+	err := s.db.QueryRowContext(ctx, `SELECT coalesce(max(l.enabled AND m.role='entry'),0),
+		coalesce(max(l.enabled AND m.role<>'entry'),0), count(*)>0
+		FROM overlay_effective_members m JOIN overlay_lines l ON l.group_id=m.line WHERE m.device=?`, id).Scan(&entry, &exit, &configured)
 	switch {
 	case entry && exit:
-		return wire.OverlayBoth, err
+		return wire.OverlayBoth, configured, err
 	case entry:
-		return wire.OverlayEntry, err
+		return wire.OverlayEntry, configured, err
 	case exit:
-		return wire.OverlayExit, err
+		return wire.OverlayExit, configured, err
 	default:
-		return wire.OverlayOff, err
+		return wire.OverlayOff, configured, err
 	}
 }
 

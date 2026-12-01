@@ -13,11 +13,63 @@ need() { command -v "$1" >/dev/null || die "缺少命令 $1"; }
 recorded() { [[ -f $state_file ]] && cat "$state_file" || true; }
 instance() { workdir=$(recorded); [[ -n $workdir && -f $workdir/.env ]] || die '未检测到部署'; }
 compose() {
-  local project
+  local project HOPX_MESH_BACKEND=''
   local -a options=()
   project=$(getenv HOPX_COMPOSE_PROJECT)
   if [[ -n $project ]]; then options=(-p "$project"); fi
+  if [[ -s $workdir/data/mesh/config.yaml ]]; then
+    options+=(--profile mesh)
+    HOPX_MESH_BACKEND=http://headscale:8080
+  fi
+  export HOPX_MESH_BACKEND
   docker compose ${options[@]+"${options[@]}"} --project-directory "$workdir" --env-file "$workdir/.env" -f "$workdir/compose.yaml" "$@"
+}
+
+configure_mesh() {
+  local public domain mesh="$workdir/data/mesh"
+  public=$(getenv HOPX_PUBLIC_URL)
+  [[ $public =~ ^https://([A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\])(:[0-9]{1,5})?$ ]] || return 0
+  domain=$(printf '%s' "$public" | openssl dgst -sha256 | awk '{print "hopx-" substr($NF,1,16) ".internal"}')
+  install -d -m 0700 "$mesh"
+  cat > "$mesh/policy.next" <<'EOF'
+{
+  "tagOwners": {"tag:hopx": []},
+  "acls": [{"action": "accept", "proto": "tcp", "src": ["tag:hopx"], "dst": ["tag:hopx:38473-38504"]}]
+}
+EOF
+  cat > "$mesh/config.next" <<EOF
+server_url: "$public"
+listen_addr: 0.0.0.0:8080
+metrics_listen_addr: ""
+unix_socket: /data/mesh/headscale.sock
+unix_socket_permission: "0600"
+noise:
+  private_key_path: /data/mesh/noise.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+database:
+  type: sqlite
+  sqlite:
+    path: /data/mesh/db.sqlite
+    write_ahead_log: true
+dns:
+  magic_dns: true
+  base_domain: "$domain"
+  override_local_dns: false
+policy:
+  mode: file
+  path: /data/mesh/policy.json
+derp:
+  server:
+    enabled: false
+  urls:
+    - https://controlplane.tailscale.com/derpmap/default
+  auto_update_enabled: true
+  update_frequency: 24h
+EOF
+  mv -f -- "$mesh/policy.next" "$mesh/policy.json"
+  mv -f -- "$mesh/config.next" "$mesh/config.yaml"
 }
 compose_project() {
   printf '%s' "$workdir" | openssl dgst -sha256 | awk '{print "hopx-" substr($NF,1,20)}'
@@ -255,6 +307,7 @@ HOPX_ADMIN=$name
 HOPX_PUBLIC_URL=$public
 HOPX_PAYMENT_SECRET=$(secret 32)
 ENV
+  configure_mesh
   printf '%s' "$pass" | HOPX_ADMIN="$name" HOPX_PASSWORD= compose run --rm -T --no-deps hopx --init-admin
   mkdir -p "$(dirname -- "$state_file")"
   printf '%s\n' "$workdir" > "$state_file"
@@ -268,25 +321,32 @@ ENV
 backup_archive() (
   set -e
   instance
-  local tmp stamp key enc mac target
+  local tmp stamp key enc mac target snapshot
+  local -a mesh_flags=() members=(hopx.db env release.pem)
   tmp=$(mktemp -d "$workdir/backups/.prepare-XXXXXX")
-  trap 'rm -rf -- "$tmp"' EXIT
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  snapshot="/data/.snapshot-$stamp-$$.db"
+  trap 'rm -rf -- "$tmp" "$workdir$snapshot" "$workdir$snapshot.mesh"' EXIT
   key=$(tr -d '\r\n' < "$workdir/keys/backup.key")
   [[ $key =~ ^[0-9a-f]{128}$ ]] || die '备份密钥格式无效'
   enc=${key:0:64}
   mac=${key:64:64}
+  if [[ -s $workdir/data/mesh/config.yaml && -s $workdir/data/mesh/db.sqlite ]]; then
+    mesh_flags=(--backup-mesh "$snapshot.mesh")
+    members+=(mesh.db mesh.noise)
+  fi
   if [[ -n $(compose ps --status running -q hopx) ]]; then
-    local snapshot="/data/.snapshot-$stamp-$$.db"
-    compose exec -T hopx /usr/local/bin/hopx-panel --backup "$snapshot" </dev/null
-    mv -- "$workdir$snapshot" "$tmp/hopx.db"
+    compose exec -T hopx /usr/local/bin/hopx-panel --backup "$snapshot" ${mesh_flags[@]+"${mesh_flags[@]}"} </dev/null
   else
-    compose run --rm -T --no-deps hopx --backup "/data/.snapshot-$stamp-$$.db" </dev/null
-    mv -- "$workdir/data/.snapshot-$stamp-$$.db" "$tmp/hopx.db"
+    compose run --rm -T --no-deps hopx --backup "$snapshot" ${mesh_flags[@]+"${mesh_flags[@]}"} </dev/null
+  fi
+  mv -- "$workdir$snapshot" "$tmp/hopx.db"
+  if [[ -d $workdir$snapshot.mesh ]]; then
+    mv -- "$workdir$snapshot.mesh/mesh.db" "$workdir$snapshot.mesh/mesh.noise" "$tmp/"
   fi
   awk '!/^HOPX_PASSWORD=/' "$workdir/.env" > "$tmp/env"
   cp -- "$workdir/keys/release.pem" "$tmp/release.pem"
-  tar -C "$tmp" -czf "$tmp/state.tgz" hopx.db env release.pem
+  tar -C "$tmp" -czf "$tmp/state.tgz" "${members[@]}"
   HOPX_ENCRYPTION_KEY=$enc openssl enc -aes-256-cbc -pbkdf2 -iter 250000 -salt -in "$tmp/state.tgz" -out "$tmp/state.enc" -pass env:HOPX_ENCRYPTION_KEY
   target="$workdir/backups/hopx-$stamp-$$.hopx"
   {
@@ -295,6 +355,21 @@ backup_archive() (
   } > "$target"
   say "$target"
 )
+
+restore_mesh() {
+  local backup=$1 previous=${2:-} file
+  if [[ -s $backup/mesh.db && -s $backup/mesh.noise ]]; then
+    install -d -m 0700 "$workdir/data/mesh"
+    install -m 0600 "$backup/mesh.db" "$workdir/data/mesh/db.sqlite"
+    install -m 0600 "$backup/mesh.noise" "$workdir/data/mesh/noise.key"
+  elif [[ -n $previous && -s $previous/db.sqlite ]]; then
+    install -d -m 0700 "$workdir/data/mesh"
+    for file in db.sqlite db.sqlite-wal noise.key; do
+      if [[ -f $previous/$file ]]; then install -m 0600 "$previous/$file" "$workdir/data/mesh/$file"; fi
+    done
+  fi
+  configure_mesh
+}
 
 restore_archive() (
   set -e
@@ -326,6 +401,12 @@ restore_archive() (
   for name in hopx.db env release.pem; do
     tar -xzOf "$tmp/state.tgz" "$name" > "$tmp/$name"
   done
+  if tar -tzf "$tmp/state.tgz" | grep -Fx 'mesh.db' >/dev/null; then
+    for name in mesh.db mesh.noise; do
+      tar -xzOf "$tmp/state.tgz" "$name" > "$tmp/$name"
+    done
+    [[ $(head -c 15 "$tmp/mesh.db") == 'SQLite format 3' && -s $tmp/mesh.noise ]] || die '备份组网数据格式无效'
+  fi
   [[ $(head -c 15 "$tmp/hopx.db") == 'SQLite format 3' ]] || die '备份数据库格式无效'
   if [[ -z $workdir ]]; then
     read -r -p "恢复目标路径 [默认: $default_dir]: " target
@@ -367,6 +448,7 @@ restore_archive() (
       mv -- "$tmp/new-env" "$workdir/.env"
     fi
     cp -- "$source/compose.yaml" "$workdir/compose.yaml"
+    restore_mesh "$tmp"
     save_management_script
     make_release "$image" "$version" "$workdir/releases/manifest.json" "$source"
     publish_bootstrap "$version"
@@ -405,6 +487,7 @@ restore_archive() (
   mkdir "$workdir/data"
   cp -- "$tmp/hopx.db" "$workdir/data/hopx.db"
   cp -- "$tmp/release.pem" "$workdir/keys/release.pem"
+  if grep -q '^  headscale:' "$workdir/compose.yaml"; then restore_mesh "$tmp" "$saved/data/mesh"; fi
   if ! compose up -d --wait --wait-timeout 100; then
     compose stop
     mv -- "$workdir/data" "$saved/failed-data"
@@ -460,13 +543,22 @@ upgrade_service() (
     make_release "$image" "$version" "$staged" "$source"
   fi
   cp -- "$workdir/.env" "$workdir/.env.previous"
+  cp -- "$workdir/compose.yaml" "$workdir/compose.yaml.previous"
+  cp -- "$source/compose.yaml" "$workdir/compose.yaml"
   awk -v image="$image" '/^HOPX_IMAGE=/{print "HOPX_IMAGE=" image;next}!/^HOPX_PASSWORD=/' "$workdir/.env.previous" > "$workdir/.env"
+  configure_mesh
   if ! HOPX_PASSWORD= compose up -d --wait --wait-timeout 100; then
+    if ! grep -q '^  headscale:' "$workdir/compose.yaml.previous" && [[ -s $workdir/data/mesh/config.yaml ]]; then
+      compose stop headscale || true
+      compose rm -f headscale || true
+      mv -- "$workdir/data/mesh/config.yaml" "$workdir/data/mesh/config.disabled"
+    fi
     mv -- "$workdir/.env.previous" "$workdir/.env"
+    mv -- "$workdir/compose.yaml.previous" "$workdir/compose.yaml"
     compose up -d --wait --wait-timeout 100
     die '新版未通过就绪检查，已恢复上一版本镜像'
   fi
-  rm -f -- "$workdir/.env.previous"
+  rm -f -- "$workdir/.env.previous" "$workdir/compose.yaml.previous"
   save_management_script
   if $publish_nodes; then
     mv -- "$staged" "$workdir/releases/manifest.json"

@@ -378,23 +378,25 @@ type Release struct {
 }
 
 type Sync struct {
-	OverlayRole     OverlayRole       `json:"overlayRole,omitempty"`
-	OverlayRevision string            `json:"overlayRevision,omitempty"`
-	OverlayAccess   []OverlayAccess   `json:"overlayAccess,omitempty"`
-	LiveBandwidth   bool              `json:"liveBandwidth,omitempty"`
-	MeterKey        []byte            `json:"meterKey,omitempty"`
-	MeterGroup      int64             `json:"meterGroup,omitempty"`
-	RelayMode       string            `json:"relayMode,omitempty"`
-	EnableNativeUDP bool              `json:"enableNativeUDP,omitempty"`
-	Reverse         []ReverseEndpoint `json:"reverse,omitempty"`
-	Diagnostic      *DiagnosticTask   `json:"diagnostic,omitempty"`
-	DiagnosticPoll  bool              `json:"diagnosticPoll,omitempty"`
-	Delta           *ConfigDelta      `json:"delta,omitempty"`
-	QuotaGrants     []QuotaGrant      `json:"quotaGrants,omitempty"`
-	ClosedGrants    []string          `json:"closedGrants,omitempty"`
-	Config          *Config           `json:"config,omitempty"`
-	Release         *Release          `json:"release,omitempty"`
-	Ack             string            `json:"ack,omitempty"`
+	OverlayRole       OverlayRole       `json:"overlayRole,omitempty"`
+	OverlayConfigured *bool             `json:"overlayConfigured,omitempty"`
+	MeshAvailable     bool              `json:"meshAvailable,omitempty"`
+	OverlayRevision   string            `json:"overlayRevision,omitempty"`
+	OverlayAccess     []OverlayAccess   `json:"overlayAccess,omitempty"`
+	LiveBandwidth     bool              `json:"liveBandwidth,omitempty"`
+	MeterKey          []byte            `json:"meterKey,omitempty"`
+	MeterGroup        int64             `json:"meterGroup,omitempty"`
+	RelayMode         string            `json:"relayMode,omitempty"`
+	EnableNativeUDP   bool              `json:"enableNativeUDP,omitempty"`
+	Reverse           []ReverseEndpoint `json:"reverse,omitempty"`
+	Diagnostic        *DiagnosticTask   `json:"diagnostic,omitempty"`
+	DiagnosticPoll    bool              `json:"diagnosticPoll,omitempty"`
+	Delta             *ConfigDelta      `json:"delta,omitempty"`
+	QuotaGrants       []QuotaGrant      `json:"quotaGrants,omitempty"`
+	ClosedGrants      []string          `json:"closedGrants,omitempty"`
+	Config            *Config           `json:"config,omitempty"`
+	Release           *Release          `json:"release,omitempty"`
+	Ack               string            `json:"ack,omitempty"`
 }
 
 type Device struct {

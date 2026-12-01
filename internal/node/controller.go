@@ -218,9 +218,13 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	}
 	startupPath := filepath.Join(settings.Directory, "startup.status")
 	_ = os.Remove(startupPath)
+	_ = os.Remove(filepath.Join(settings.Directory, "tailscale.join"))
 	startupStatus := ""
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	if _, err := os.Stat(filepath.Join(settings.Directory, "revoked")); err == nil {
+		if tailscaleLifecycleAvailable(settings.Directory) {
+			_ = setTailscaleUse(settings.Directory, tailscaleUnused)
+		}
 		return nil
 	}
 	if settings.RelayAutoPort < 0 || settings.RelayAutoPort > 65535 {
@@ -253,6 +257,9 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	var overlay *nodeOverlay
 	var overlayDiscovery sync.WaitGroup
 	role := wire.OverlayOff
+	var meshAvailable bool
+	var previousTailscaleUse tailscaleUse
+	var nextTailscaleUseSync time.Time
 	defer func() {
 		stopData()
 		overlayDiscovery.Wait()
@@ -380,6 +387,7 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	if e = os.MkdirAll(spool, 0700); e != nil {
 		return e
 	}
+	var nextMaintenance time.Time
 	quotaPath := filepath.Join(settings.Directory, "quota-closing.json")
 	defer func() {
 		stopData()
@@ -468,6 +476,12 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 			return nil
 		}
 		delay := settings.Period
+		if now := time.Now(); !now.Before(nextMaintenance) {
+			if err := cleanNodeFiles(settings, spool, now); err != nil {
+				slog.Warn("node storage cleanup", "error", err)
+			}
+			nextMaintenance = now.Add(nodeMaintenanceInterval)
+		}
 		if now := time.Now(); !now.Before(nextAddressCheck) {
 			addresses = nodeAddresses(settings, addresses)
 			nextAddressCheck = now.Add(30 * time.Second)
@@ -522,16 +536,26 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 		if role != wire.OverlayOff {
 			if overlay == nil {
 				overlay = openOverlay(dataContext, settings.Directory)
+				if domain := wire.MeshDomain(settings.Panel); domain != "" {
+					overlay.meshDomain = domain
+					identity := state.Identity
+					overlay.join = func(ctx context.Context) (wire.MeshJoin, error) {
+						var reply wire.MeshJoin
+						err := api(ctx, client, settings.Panel, "/api/node/overlay-join", identity.Token, identity.ID, struct{}{}, &reply)
+						return reply, err
+					}
+				}
 				engine.mu.Lock()
 				engine.overlay = overlay
 				engine.mu.Unlock()
 			}
 			if time.Now().After(nextOverlayCheck) {
 				exit := role == wire.OverlayBoth || role == wire.OverlayExit
+				autoJoin := meshAvailable && overlay.join != nil
 				if overlay.discovering.CompareAndSwap(false, true) {
 					overlayDiscovery.Go(func() {
 						defer overlay.discovering.Store(false)
-						overlay.discover(engine, exit, settings.TailscalePort)
+						overlay.discover(engine, exit, settings.TailscalePort, autoJoin)
 					})
 				}
 				nextOverlayCheck = time.Now().Add(5 * time.Second)
@@ -554,6 +578,14 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 				_ = atomicFile(filepath.Join(settings.Directory, "revoked"), []byte("registration revoked\n"), 0600)
 				_ = os.Remove(cached)
 				_ = os.Remove(legacyCached)
+				overlayDiscovery.Wait()
+				if overlay != nil {
+					overlay.deactivate()
+					overlay = nil
+				}
+				if tailscaleLifecycleAvailable(settings.Directory) {
+					_ = setTailscaleUse(settings.Directory, tailscaleUnused)
+				}
 				slog.Warn("node registration revoked")
 				return nil
 			}
@@ -640,6 +672,7 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 			}
 			engine.quota.apply(reply.QuotaGrants, reply.ClosedGrants)
 			nextRole := reply.OverlayRole
+			meshAvailable = reply.MeshAvailable
 			if nextRole == "" && settings.TailscalePort > 0 {
 				nextRole = wire.OverlayBoth // Compatibility with panels that do not assign roles.
 			}
@@ -655,6 +688,27 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 					}
 				}
 				delay = min(delay, time.Second)
+			}
+			if reply.OverlayConfigured != nil {
+				use := tailscaleActive
+				if role == wire.OverlayOff {
+					use = tailscaleUnused
+					if *reply.OverlayConfigured {
+						use = tailscalePaused
+					}
+				}
+				if use == previousTailscaleUse {
+					nextTailscaleUseSync = time.Time{}
+				} else if now := time.Now(); !now.Before(nextTailscaleUseSync) {
+					nextTailscaleUseSync = now.Add(time.Minute)
+					if tailscaleLifecycleAvailable(settings.Directory) {
+						if err := setTailscaleUse(settings.Directory, use); err != nil {
+							slog.Warn("sync Tailscale dependency", "error", err)
+						} else {
+							previousTailscaleUse, nextTailscaleUseSync = use, time.Time{}
+						}
+					}
+				}
 			}
 			if overlay != nil && (role == wire.OverlayBoth || role == wire.OverlayExit) {
 				overlay.syncPermissions(overlayGeneration, reply.OverlayRevision, reply.OverlayAccess)
@@ -838,16 +892,16 @@ func localMessage(dir, name string) string {
 }
 
 func prepareReport(engine *Engine, spool string) (*wire.Report, error) {
-	files, e := os.ReadDir(spool)
+	count, oldest, e := pendingReports(spool)
 	if e != nil {
 		return nil, e
 	}
 	const spoolLimit = 2048
-	if len(files) < spoolLimit {
+	if count < spoolLimit {
 		traffic := engine.Traffic()
 		now := time.Now()
 		var first *wire.Report
-		for i := range spoolLimit - len(files) {
+		for i := range spoolLimit - count {
 			if len(traffic) == 0 {
 				break
 			}
@@ -870,24 +924,46 @@ func prepareReport(engine *Engine, spool string) (*wire.Report, error) {
 		if len(traffic) != 0 {
 			engine.restore(traffic)
 		}
-		if len(files) == 0 {
+		if oldest == "" {
 			return first, nil
 		}
 	}
-	for _, f := range files {
-		if !strings.HasSuffix(f.Name(), ".json") {
-			continue
-		}
+	if oldest != "" {
 		var report wire.Report
-		if e = fromFile(filepath.Join(spool, f.Name()), &report); e != nil {
+		if e = fromFile(filepath.Join(spool, oldest), &report); e != nil {
 			return nil, e
 		}
-		if report.ID+".json" != f.Name() {
+		if report.ID+".json" != oldest {
 			return nil, errors.New("invalid traffic batch filename")
 		}
 		return &report, nil
 	}
 	return nil, nil
+}
+
+func pendingReports(spool string) (count int, oldest string, err error) {
+	directory, err := os.Open(spool)
+	if err != nil {
+		return 0, "", err
+	}
+	defer directory.Close()
+	for {
+		names, err := directory.Readdirnames(128)
+		for _, name := range names {
+			if strings.HasSuffix(name, ".json") {
+				count++
+				if oldest == "" || name < oldest {
+					oldest = name
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return count, oldest, nil
+		}
+		if err != nil {
+			return 0, "", err
+		}
+	}
 }
 
 func mergeDelta(previous wire.Config, delta wire.ConfigDelta) (wire.Config, error) {

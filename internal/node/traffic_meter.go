@@ -40,6 +40,9 @@ func (e *Engine) meterTarget(ctx context.Context, ticket string, target net.Conn
 		}
 		if traffic == nil {
 			traffic = &exitTraffic{}
+			if e.exitCounters == nil {
+				e.exitCounters = make(map[string]*exitTraffic)
+			}
 			e.exitCounters[ticket] = traffic
 		}
 		traffic.meter = meter
@@ -77,6 +80,9 @@ func (e *Engine) collectExitTraffic(values []wire.Traffic) []wire.Traffic {
 		if counters.refs == 0 {
 			delete(e.exitCounters, ticket)
 		}
+	}
+	if len(e.exitCounters) == 0 {
+		e.exitCounters = nil
 	}
 	return values
 }

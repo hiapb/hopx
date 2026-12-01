@@ -58,6 +58,7 @@ type Server struct {
 	db                 *sql.DB
 	ui                 fs.FS
 	publicURL          string
+	mesh               *meshControl
 	releaseDir         string
 	paymentSecret      string
 	mu                 sync.RWMutex
@@ -83,6 +84,7 @@ type Server struct {
 type Options struct {
 	CountryDatabase                                                          string
 	Version                                                                  string
+	MeshBackend                                                              string
 	Database, AdminName, AdminPassword, PublicURL, ReleaseDir, PaymentSecret string
 	UI                                                                       fs.FS
 }
@@ -184,7 +186,12 @@ func Open(o Options) (*Server, error) {
 		db.Close()
 		return nil, err
 	}
-	s := &Server{db: db, ui: o.UI, publicURL: o.PublicURL, releaseDir: o.ReleaseDir, paymentSecret: o.PaymentSecret, version: o.Version, warmUntil: time.Now().Add(15 * time.Second), devices: make(map[int64]wire.Device), configs: make(map[int64]cachedConfig), probeStored: make(map[int64]int64), diagnostics: make(map[int64]probeCheck), guard: authGuard{clients: make(map[string]attempt), bcrypt: make(chan struct{}, 4)}, captcha: captchaStore{items: make(map[string]challenge)}}
+	mesh, err := openMesh(o.PublicURL, o.MeshBackend)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	s := &Server{db: db, ui: o.UI, publicURL: o.PublicURL, mesh: mesh, releaseDir: o.ReleaseDir, paymentSecret: o.PaymentSecret, version: o.Version, warmUntil: time.Now().Add(15 * time.Second), devices: make(map[int64]wire.Device), configs: make(map[int64]cachedConfig), probeStored: make(map[int64]int64), diagnostics: make(map[int64]probeCheck), guard: authGuard{clients: make(map[string]attempt), bcrypt: make(chan struct{}, 4)}, captcha: captchaStore{items: make(map[string]challenge)}}
 	if err = s.loadMeterKey(); err != nil {
 		db.Close()
 		return nil, err
@@ -607,6 +614,12 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /api/register/challenge", s.makeChallenge)
 	m.HandleFunc("POST /api/node/register", s.registerNode)
 	m.HandleFunc("POST /api/node/sync", s.syncNode)
+	if s.mesh != nil {
+		m.Handle("GET /key", s.mesh.proxy)
+		m.Handle("POST /ts2021", s.mesh.proxy)
+		m.Handle("HEAD /machine/ping-response", s.mesh.proxy)
+		m.HandleFunc("POST /api/node/overlay-join", s.meshJoin)
+	}
 	m.HandleFunc("POST /api/node/diagnostic", s.pollNodeDiagnostic)
 	m.HandleFunc("POST /api/node/bandwidth", s.updateNodeBandwidth)
 	m.HandleFunc("POST /api/payment/webhook", s.payment)

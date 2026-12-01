@@ -30,12 +30,303 @@ lock_instance() {
   flock -n 9 || die '该节点实例正在安装或卸载，请稍后再试。'
 }
 
+managed_tailscale=/var/lib/hopx-tailscale
+tailscale_repo_files=(
+  /etc/apt/sources.list.d/tailscale.list
+  /usr/share/keyrings/tailscale-archive-keyring.gpg
+  /etc/yum.repos.d/tailscale.repo
+  /etc/zypp/repos.d/tailscale.repo
+)
+
+lock_tailscale() {
+  install -d -m 0700 /run/hopx-node
+  exec 8>/run/hopx-node/tailscale.lock
+  flock -w 30 8
+}
+
+has_tailscale_demand() {
+  local unit state
+  for unit in /etc/systemd/system/hopx-node{,-*}.service; do
+    [[ -f $unit ]] || continue
+    state=${unit##*/}
+    [[ ! -f /opt/${state%.service}/state/tailscale.install ]] || return 0
+  done
+  return 1
+}
+
+can_idle_tailscale() {
+  local action=$1
+  local unit state
+  [[ -d $managed_tailscale ]] || return 1
+  for unit in /etc/systemd/system/hopx-node{,-*}.service; do
+    [[ -f $unit ]] || continue
+    state=${unit##*/}
+    state=/opt/${state%.service}/state
+    [[ ! -e $state/tailscale.install && ! -L $state/tailscale.install ]] || return 1
+    # A paused line can resume with its saved identity. Unknown instances may still be using the host service.
+    if [[ -f $state/tailscale.paused ]]; then
+      [[ $action == stop ]] || return 1
+    elif [[ ! -f $state/tailscale.inactive ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+record_tailscale_ownership() {
+  local file key
+  [[ ! -d $managed_tailscale ]] || return 0
+  if command -v tailscaled >/dev/null || [[ -e /var/lib/tailscale || -L /var/lib/tailscale || -e /etc/default/tailscaled ||
+      -d /etc/systemd/system/tailscaled.service.d ]] ||
+      systemctl cat tailscaled.service >/dev/null 2>&1; then return 0; fi
+  if command -v dpkg-query >/dev/null && dpkg-query -W tailscale >/dev/null 2>&1; then return 0; fi
+  if command -v rpm >/dev/null && rpm -q tailscale >/dev/null 2>&1; then return 0; fi
+  if command -v pacman >/dev/null && pacman -Q tailscale >/dev/null 2>&1; then return 0; fi
+  install -d -m 0700 "$managed_tailscale"
+  for file in "${tailscale_repo_files[@]}"; do
+    key=${file//\//_}
+    if [[ ! -e $file && ! -L $file ]]; then touch "$managed_tailscale/$key.owned"; fi
+  done
+  if command -v dpkg-query >/dev/null && ! dpkg-query -W tailscale-archive-keyring >/dev/null 2>&1; then
+    touch "$managed_tailscale/keyring.owned"
+  fi
+}
+
+join_managed_tailscale() (
+  [[ -d $managed_tailscale ]] || return 0
+  local unit name account state control origin previous key last=0 now keyfile
+  for unit in /etc/systemd/system/hopx-node{,-*}.service; do
+    [[ -f $unit ]] || continue
+    name=${unit##*/}
+    name=${name%.service}
+    account=hopx-node
+    if [[ $name != hopx-node ]]; then
+      [[ $name =~ ^hopx-node-[a-z][a-z0-9-]{0,19}$ ]] || continue
+      account=hx-node-${name#hopx-node-}
+    fi
+    state=/opt/$name/state
+    control=/etc/$name/mesh-control
+    [[ -f $state/tailscale.install && -f $state/tailscale.join && -s $control ]] || continue
+    IFS= read -r origin < "$control"
+    [[ $origin =~ ^https://([A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\])(:[0-9]{1,5})?$ ]] || continue
+    key=$(runuser -u "$account" -- timeout 2s head -c 112 -- "$state/tailscale.join") || continue
+    [[ $key =~ ^hskey-auth-[A-Za-z0-9_-]{32,100}$ ]] || continue
+    if ! timeout 3s tailscale status --json --peers=false | grep -E '"BackendState"[[:space:]]*:[[:space:]]*"NeedsLogin"' >/dev/null; then return 0; fi
+    previous=$(timeout 3s tailscale debug prefs | sed -n 's/^[[:space:]]*"ControlURL":[[:space:]]*"\([^"[:space:]]*\)".*$/\1/p') || return 0
+    [[ -z $previous || $previous == "$origin" ]] || continue
+    now=$(date +%s)
+    if [[ -f /run/hopx-node/tailscale-join-attempt ]]; then
+      IFS= read -r last < /run/hopx-node/tailscale-join-attempt || true
+    fi
+    if [[ $last =~ ^[0-9]+$ ]] && (( now >= last && now - last < 25 )); then return 0; fi
+    [[ -f $state/tailscale.install ]] || continue
+    printf '%s\n' "$now" > /run/hopx-node/tailscale-join-attempt
+    keyfile=$(mktemp)
+    trap 'rm -f -- "$keyfile"' EXIT
+    printf '%s' "$key" > "$keyfile"
+    if ! tailscale up --login-server="$origin" --auth-key="file:$keyfile" --accept-dns=false --accept-routes=false \
+      --ssh=false --advertise-exit-node=false --timeout=20s >/dev/null 2>&1; then
+      printf '%s\n' 'HopX 自动入网失败，请检查面板 HTTPS 地址和反代的 Tailscale 协议升级。' >&2
+    fi
+    return 0
+  done
+)
+
+prepare_tailscale() (
+  require_systemd
+  lock_tailscale || return 0
+  if ! has_tailscale_demand; then
+    if can_idle_tailscale stop; then systemctl start --no-block hopx-tailscale-cleanup.timer; fi
+    return 0
+  fi
+  systemctl stop --no-block hopx-tailscale-cleanup.timer
+  if command -v tailscale >/dev/null; then
+    if ! systemctl is-active --quiet tailscaled.service; then systemctl enable --now tailscaled.service; fi
+    join_managed_tailscale
+    return
+  fi
+  local now last=0
+  now=$(date +%s)
+  if [[ -f /run/hopx-node/tailscale-attempt ]]; then
+    IFS= read -r last < /run/hopx-node/tailscale-attempt || true
+  fi
+  if [[ $last =~ ^[0-9]+$ ]] && (( now >= last && now - last < 120 )); then return; fi
+  printf '%s\n' "$now" > /run/hopx-node/tailscale-attempt
+  local installer result=0 file key
+  installer=$(mktemp)
+  trap 'rm -f -- "$installer"; if can_idle_tailscale stop; then systemctl start --no-block hopx-tailscale-cleanup.timer; fi' EXIT
+  curl --proto '=https' --tlsv1.2 -fsSL --max-time 30 https://tailscale.com/install.sh -o "$installer"
+  record_tailscale_ownership
+  bash "$installer" || result=$?
+  for file in "${tailscale_repo_files[@]}"; do
+    key=${file//\//_}
+    if [[ -f $managed_tailscale/$key.owned && -f $file && ! -L $file ]]; then
+      sha256sum -- "$file" > "$managed_tailscale/$key.sha256"
+      rm -f -- "$managed_tailscale/$key.owned"
+    fi
+  done
+  (( result == 0 )) || return "$result"
+  systemctl enable --now tailscaled.service
+  join_managed_tailscale
+)
+
+cleanup_tailscale() (
+  require_systemd
+  lock_tailscale || return 1
+  if ! can_idle_tailscale stop; then
+    systemctl stop --no-block hopx-tailscale-cleanup.timer
+    return 0
+  fi
+  if systemctl cat tailscaled.service >/dev/null 2>&1; then
+    systemctl disable --now tailscaled.service
+  fi
+  if ! can_idle_tailscale remove; then
+    systemctl stop --no-block hopx-tailscale-cleanup.timer
+    return 0
+  fi
+  if command -v dpkg-query >/dev/null && dpkg-query -W tailscale >/dev/null 2>&1; then
+    dpkg --purge tailscale
+  elif command -v rpm >/dev/null && rpm -q tailscale >/dev/null 2>&1; then
+    rpm -e tailscale
+  elif command -v pacman >/dev/null && pacman -Q tailscale >/dev/null 2>&1; then
+    pacman -R --noconfirm tailscale
+  elif command -v tailscale >/dev/null; then
+    die '无法识别 HopX 安装的 Tailscale 软件包。'
+  fi
+  if [[ -f $managed_tailscale/keyring.owned ]] && dpkg-query -W tailscale-archive-keyring >/dev/null 2>&1; then
+    dpkg --purge tailscale-archive-keyring
+  fi
+  local file digest
+  for file in "${tailscale_repo_files[@]}"; do
+    digest=$managed_tailscale/${file//\//_}.sha256
+    if [[ -f $digest && -f $file && ! -L $file ]] && sha256sum --check --status "$digest"; then rm -f -- "$file"; fi
+  done
+  rm -rf --one-file-system -- /var/lib/tailscale "$managed_tailscale"
+  rm -f -- /run/hopx-node/tailscale-attempt /run/hopx-node/tailscale-join-attempt
+  systemctl daemon-reload
+  systemctl stop --no-block hopx-tailscale-cleanup.timer
+)
+
+install_tailscale_units() {
+  cat > "$tmp/hopx-tailscale.service" <<'UNIT'
+[Unit]
+Description=Prepare the host Tailscale service for HopX
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/hopx-node-manage prepare-tailscale
+TimeoutStartSec=10min
+PrivateTmp=yes
+UNIT
+  cat > "$tmp/hopx-tailscale@.path" <<'UNIT'
+[Unit]
+Description=Watch for Tailscale requests from %i
+
+[Path]
+PathChanged=/opt/%i/state/tailscale.install
+PathChanged=/opt/%i/state/tailscale.inactive
+PathChanged=/opt/%i/state/tailscale.paused
+PathChanged=/opt/%i/state/tailscale.join
+Unit=hopx-tailscale.service
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  cat > "$tmp/hopx-tailscale-cleanup.service" <<'UNIT'
+[Unit]
+Description=Remove unused HopX-managed Tailscale dependencies
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/hopx-node-manage cleanup-tailscale
+TimeoutStartSec=5min
+Restart=on-failure
+RestartSec=5min
+PrivateTmp=yes
+UNIT
+  cat > "$tmp/hopx-tailscale-cleanup.timer" <<'UNIT'
+[Unit]
+Description=Wait for HopX instances to settle before removing Tailscale
+ConditionPathIsDirectory=/var/lib/hopx-tailscale
+
+[Timer]
+OnActiveSec=60s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+UNIT
+  local name staged
+  for name in hopx-tailscale.service hopx-tailscale@.path hopx-tailscale-cleanup.service hopx-tailscale-cleanup.timer; do
+    staged=$(mktemp /etc/systemd/system/.hopx-tailscale.XXXXXX)
+    install -m 0644 -- "$tmp/$name" "$staged"
+    mv -fT -- "$staged" "/etc/systemd/system/$name"
+  done
+  systemctl daemon-reload
+  systemctl enable hopx-tailscale-cleanup.timer >/dev/null
+}
+
+enable_tailscale_trigger() {
+  systemctl enable "hopx-tailscale@$service.path" >/dev/null
+  systemctl restart "hopx-tailscale@$service.path"
+}
+
 require_systemd() {
   [[ $EUID -eq 0 ]] || die '请使用 sudo 执行。'
   for name in systemctl flock; do
     command -v "$name" >/dev/null || die "系统缺少 $name。"
   done
 }
+
+configure_mesh_node() {
+  local origin=${1%/}
+  if [[ $origin =~ ^https://([A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\])(:[0-9]{1,5})?$ ]]; then
+    printf '%s\n' "$origin" > "$tmp/mesh-control"
+    install -m 0644 -- "$tmp/mesh-control" "$config/mesh-control"
+  fi
+}
+
+publish_node_manager() (
+  install -d -m 0755 /usr/local/bin
+  local manager
+  manager=$(mktemp /usr/local/bin/.hopx-node-manage.XXXXXX)
+  trap 'rm -f -- "$manager"' EXIT
+  install -m 0755 -- "${BASH_SOURCE[0]}" "$manager"
+  mv -fT -- "$manager" /usr/local/bin/hopx-node-manage
+)
+
+refresh_node_system() (
+  require_systemd
+  local tmp unit service config origin
+  local found=false
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  heading '系统组网组件'
+  for unit in /etc/systemd/system/hopx-node{,-*}.service; do
+    [[ -f $unit ]] || continue
+    service=${unit##*/}
+    service=${service%.service}
+    [[ $service == hopx-node || $service =~ ^hopx-node-[a-z][a-z0-9-]{0,19}$ ]] || continue
+    config=/etc/$service
+    [[ -f $config/node.env && -d /opt/$service/state ]] || continue
+    origin=$(sed -n 's/^HOPX_PANEL="\(.*\)"$/\1/p' "$config/node.env")
+    if ! $found; then
+      publish_node_manager
+      install_tailscale_units
+      found=true
+    fi
+    configure_mesh_node "$origin"
+    enable_tailscale_trigger
+    if [[ ! -s $config/mesh-control ]]; then
+      notice "$service 需使用面板的 HTTPS 地址才能自动入网。"
+    else
+      ok '组件已就绪' "$service"
+    fi
+  done
+  $found || notice '本机没有已安装的 HopX 节点。'
+)
 
 manage() {
   local operation=$1 file name response group state choice instance_name
@@ -85,21 +376,28 @@ manage() {
   lock_instance
   [[ -f $unit ]] || die "实例 $instance 已卸载。"
   systemctl disable --now "$service.service" >/dev/null 2>&1 || die '停止或禁用服务失败，请检查 systemd。'
+  if [[ -f /etc/systemd/system/hopx-tailscale@.path ]]; then
+    systemctl disable --now "hopx-tailscale@$service.path" >/dev/null 2>&1
+  fi
   ok '停止服务' "$service.service"
   for file in "$dir" "$config" "${runner%/*}"; do
     [[ ! -e $file && ! -L $file ]] || find "$file" -xdev -depth -delete
   done
   rm -f -- "$unit"
   systemctl daemon-reload
+  if [[ -d $managed_tailscale ]]; then systemctl start --no-block hopx-tailscale-cleanup.timer; fi
   ok '卸载完成' "$instance"
   notice '可在面板的设备组中移除对应节点记录。'
 }
 
 case "${1:-}" in
+  prepare-tailscale) prepare_tailscale; exit ;;
+  cleanup-tailscale) cleanup_tailscale; exit ;;
+  refresh-system) [[ $# == 1 ]] || die '用法：node-install.sh refresh-system'; refresh_node_system; exit ;;
   list|uninstall) manage "$@"; exit ;;
   --help|-h)
     heading '节点管理'
-    printf '  list                          查看本机实例\n  uninstall [--instance 名称]  卸载节点实例\n  PANEL_URL TOKEN [安装选项]    接入节点\n\n'
+    printf '  list                          查看本机实例\n  uninstall [--instance 名称]  卸载节点实例\n  refresh-system                补装本机组网组件\n  PANEL_URL TOKEN [安装选项]    接入节点\n\n'
     printf '  --tailscale                   启用 Tailscale 组网\n  --tailscale-port 端口         私网中继端口，默认 38473\n  --tailscale-auth-file 路径    从本机文件读取 Tailscale 短期密钥\n'
     printf '  --relay-auto                  自动识别出口公网 IP，优先监听 46666\n  --relay-port 端口             指定本机中继监听端口\n  --relay-address 主机:端口     自定义出口连接地址\n'
     exit ;;
@@ -240,13 +538,12 @@ if [[ -n $tailscale_port ]]; then
   fi
   ok '组网服务' "仅绑定 Tailscale 私网 · TCP $tailscale_port"
 fi
-install -d -m 0755 /usr/local/bin
-manager=$(mktemp /usr/local/bin/.hopx-node-manage.XXXXXX)
-trap 'rm -f -- "$manager"; rm -rf -- "$tmp"' EXIT
-install -m 0755 -- "${BASH_SOURCE[0]}" "$manager"
-mv -fT -- "$manager" /usr/local/bin/hopx-node-manage
+publish_node_manager
+install_tailscale_units
+enable_tailscale_trigger
 write_environment HOPX_RELEASE_KEY "$config/release.pem" >> "$tmp/node.env"
 if $already_registered; then
+  configure_mesh_node "$(sed -n 's/^HOPX_PANEL="\(.*\)"$/\1/p' "$config/node.env")"
   if [[ -n $tailscale_port ]] && ! grep -Fxq "HOPX_TAILSCALE_PORT=\"$tailscale_port\"" "$config/node.env"; then
     node_env=$(mktemp "$config/.node.env.XXXXXX")
     sed '/^HOPX_TAILSCALE_PORT=/d' "$config/node.env" > "$node_env"
@@ -351,6 +648,7 @@ install_node() {
   fi
   install -d -m 0755 "${runner%/*}"
   install -d -m 0755 "$config"
+  configure_mesh_node "$base"
   install -d -o "$account" -g "$account" -m 0750 "$dir" "$dir/state"
   install -m 0444 "$tmp/release.pem" "$config/release.pem"
   install -m 0755 "$tmp/node-runner.sh" "$runner"

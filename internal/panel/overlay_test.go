@@ -386,7 +386,7 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkRole := func(nodeID int64, credential string, want wire.OverlayRole) {
+	checkRole := func(nodeID int64, credential string, want wire.OverlayRole, configured bool) {
 		t.Helper()
 		var reply wire.Sync
 		testRequest(t, admin, "POST", base+"/node/sync",
@@ -395,9 +395,12 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 		if reply.OverlayRole != want {
 			t.Fatalf("node %d received role %q, want %q", nodeID, reply.OverlayRole, want)
 		}
+		if reply.OverlayConfigured == nil || *reply.OverlayConfigured != configured {
+			t.Fatalf("node %d did not report configured=%t", nodeID, configured)
+		}
 	}
-	checkRole(5, "entry-a", wire.OverlayEntry)
-	checkRole(6, "exit-a", wire.OverlayExit)
+	checkRole(5, "entry-a", wire.OverlayEntry, true)
+	checkRole(6, "exit-a", wire.OverlayExit, true)
 	for id, group := range map[int64]int64{5: 1, 6: 2, 7: 1, 8: 2} {
 		address := fmt.Sprintf("100.64.0.%d", id)
 		s.mu.Lock()
@@ -406,7 +409,7 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 		s.mu.Unlock()
 	}
 	for id, role := range map[int64]wire.OverlayRole{5: wire.OverlayEntry, 6: wire.OverlayExit, 7: wire.OverlayEntry, 8: wire.OverlayExit} {
-		if got, err := s.overlayRole(t.Context(), id); err != nil || got != role {
+		if got, configured, err := s.overlayRole(t.Context(), id); err != nil || got != role || !configured {
 			t.Fatalf("new member %d: %s, %v", id, got, err)
 		}
 	}
@@ -586,11 +589,16 @@ func TestOverlayTracksDeviceGroupsAndCleansUpMembership(t *testing.T) {
 	}
 	testRequest(t, admin, "DELETE", fmt.Sprintf("%s/admin/overlay-lines/%d", base, line.ID), nil, nil, 409, nil)
 	testRequest(t, admin, "DELETE", fmt.Sprintf("%s/rules/%d", base, rule.ID), nil, nil, 204, nil)
-	for _, id := range []int64{line.ID, sibling.ID} {
-		testRequest(t, admin, "DELETE", fmt.Sprintf("%s/admin/overlay-lines/%d", base, id), nil, nil, 204, nil)
-	}
-	checkRole(5, "entry-a", wire.OverlayOff)
-	checkRole(6, "exit-a", wire.OverlayOff)
+	testRequest(t, admin, "DELETE", fmt.Sprintf("%s/admin/overlay-lines/%d", base, line.ID), nil, nil, 204, nil)
+	checkRole(5, "entry-a", wire.OverlayEntry, true)
+	checkRole(6, "exit-a", wire.OverlayExit, true)
+	sibling.Enabled = false
+	testRequest(t, admin, "PUT", fmt.Sprintf("%s/admin/overlay-lines/%d", base, sibling.ID), nil, sibling, 200, nil)
+	checkRole(5, "entry-a", wire.OverlayOff, true)
+	checkRole(6, "exit-a", wire.OverlayOff, true)
+	testRequest(t, admin, "DELETE", fmt.Sprintf("%s/admin/overlay-lines/%d", base, sibling.ID), nil, nil, 204, nil)
+	checkRole(5, "entry-a", wire.OverlayOff, false)
+	checkRole(6, "exit-a", wire.OverlayOff, false)
 	var devices int
 	if err := s.db.QueryRow("SELECT count(*) FROM devices").Scan(&devices); err != nil || devices != 6 {
 		t.Fatalf("deleting lines changed physical devices: %d, %v", devices, err)

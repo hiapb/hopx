@@ -24,6 +24,7 @@ func main() {
 	addr := flag.String("listen", env("HOPX_LISTEN", ":38471"), "HTTP listen address")
 	database := flag.String("db", env("HOPX_DB", "data/hopx.db"), "SQLite database")
 	backup := flag.String("backup", "", "write a consistent SQLite backup and exit")
+	backupMesh := flag.String("backup-mesh", "", "include the managed private network database and identity in a backup directory")
 	check := flag.String("check-db", "", "check a database file without modifying it")
 	showVersion := flag.Bool("version", false, "print version")
 	initAdmin := flag.Bool("init-admin", false, "initialize the administrator with a password read from stdin")
@@ -92,7 +93,7 @@ func main() {
 	if err := os.MkdirAll(filepath.Dir(*database), 0700); err != nil {
 		log.Fatal(err)
 	}
-	s, err := panel.Open(panel.Options{Database: *database, CountryDatabase: os.Getenv("HOPX_GEOIP_DB"), AdminName: env("HOPX_ADMIN", "admin"), AdminPassword: password, PublicURL: os.Getenv("HOPX_PUBLIC_URL"), ReleaseDir: os.Getenv("HOPX_RELEASES"), PaymentSecret: os.Getenv("HOPX_PAYMENT_SECRET"), Version: version, UI: web.Assets()})
+	s, err := panel.Open(panel.Options{Database: *database, CountryDatabase: os.Getenv("HOPX_GEOIP_DB"), AdminName: env("HOPX_ADMIN", "admin"), AdminPassword: password, PublicURL: os.Getenv("HOPX_PUBLIC_URL"), ReleaseDir: os.Getenv("HOPX_RELEASES"), PaymentSecret: os.Getenv("HOPX_PAYMENT_SECRET"), MeshBackend: os.Getenv("HOPX_MESH_BACKEND"), Version: version, UI: web.Assets()})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -168,6 +169,11 @@ func main() {
 	if *backup != "" {
 		if err = s.Backup(*backup); err != nil {
 			log.Fatal(err)
+		}
+		if *backupMesh != "" {
+			if err = panel.BackupMesh(*backupMesh); err != nil {
+				log.Fatal(err)
+			}
 		}
 		return
 	}

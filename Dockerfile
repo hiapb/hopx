@@ -78,9 +78,12 @@ FROM alpine:3.22 AS geoip
 COPY assets/geoip/country.mmdb.gz /tmp/country.mmdb.gz
 RUN gzip -dc /tmp/country.mmdb.gz > /tmp/country.mmdb
 
+FROM headscale/headscale:0.29.8@sha256:f549a444481d7ab0ad8b506a7ee43cadb00001a20fbaec34b56f8ccb136735e0 AS headscale
+
 FROM alpine:3.22
 RUN apk add --no-cache ca-certificates openssl
 COPY --from=panel /out/hopx-panel /usr/local/bin/hopx-panel
+COPY --from=headscale /ko-app/headscale /usr/local/bin/headscale
 COPY --from=geoip /tmp/country.mmdb /usr/local/share/hopx/country.mmdb
 COPY assets/geoip/README.md /usr/local/share/hopx/geoip-attribution.md
 COPY scripts/node-install.sh scripts/node-runner.sh /usr/local/share/hopx/

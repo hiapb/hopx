@@ -1,11 +1,46 @@
 package wire
 
-import "net/netip"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"net/netip"
+	"net/url"
+	"strings"
+)
 
 var tailscaleIPv4 = netip.MustParsePrefix("100.64.0.0/10")
 var tailscaleIPv6 = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 
 const DefaultOverlayPort = 38473
+const LastManagedOverlayPort = 38504
+
+type MeshJoin struct {
+	Key string `json:"key"`
+}
+
+func MeshDomain(origin string) string {
+	origin = strings.TrimSuffix(origin, "/")
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(origin))
+	return "hopx-" + hex.EncodeToString(digest[:8]) + ".internal"
+}
+
+func ValidMeshKey(key string) bool {
+	value, found := strings.CutPrefix(key, "hskey-auth-")
+	if !found || len(value) < 32 || len(value) > 100 {
+		return false
+	}
+	for _, c := range value {
+		if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
 
 type OverlayRole string
 

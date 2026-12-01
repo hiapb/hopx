@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -12,6 +14,40 @@ import (
 	"hopx/internal/relay"
 	"hopx/internal/wire"
 )
+
+func TestTailscaleUseReleasesDependencyAfterLastMembership(t *testing.T) {
+	dir := t.TempDir()
+	for _, step := range []struct {
+		use      tailscaleUse
+		expected []string
+	}{
+		{tailscaleUnused, []string{"tailscale.inactive"}},
+		{tailscaleActive, []string{"tailscale-relay.json", "tailscale.install"}},
+		{tailscalePaused, []string{"tailscale-relay.json", "tailscale.paused"}},
+		{tailscaleUnused, []string{"tailscale.inactive"}},
+	} {
+		if step.use == tailscaleActive {
+			if err := os.WriteFile(filepath.Join(dir, "tailscale-relay.json"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := setTailscaleUse(dir, step.use); err != nil {
+			t.Fatal(err)
+		}
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(files) != len(step.expected) {
+			t.Fatalf("use %v produced %v, expected %v", step.use, files, step.expected)
+		}
+		for i, name := range step.expected {
+			if files[i].Name() != name {
+				t.Fatalf("use %v produced %q, expected %q", step.use, files[i].Name(), name)
+			}
+		}
+	}
+}
 
 func TestOverlayRenewsLeaseWithoutReplacingScopedPermission(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -68,7 +104,7 @@ func TestOverlayExitChoosesAnotherPortWhenDefaultIsInUse(t *testing.T) {
 	if err := overlay.loadIdentity(); err != nil {
 		t.Fatal(err)
 	}
-	listener, err := overlay.listenExit(t.Context(), engine, "127.0.0.1", 0)
+	listener, err := overlay.listenExit(t.Context(), engine, "127.0.0.1", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +112,7 @@ func TestOverlayExitChoosesAnotherPortWhenDefaultIsInUse(t *testing.T) {
 	if addr, ok := listener.Addr().(*net.TCPAddr); !ok || !addr.IP.IsLoopback() || addr.Port == wire.DefaultOverlayPort {
 		t.Fatalf("automatic listener used an unexpected address: %v", listener.Addr())
 	}
-	if listener, err := overlay.listenExit(t.Context(), engine, "127.0.0.1", wire.DefaultOverlayPort); err == nil {
+	if listener, err := overlay.listenExit(t.Context(), engine, "127.0.0.1", wire.DefaultOverlayPort, false); err == nil {
 		listener.Close()
 		t.Fatal("explicit port should report the conflict")
 	}

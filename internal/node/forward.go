@@ -243,7 +243,7 @@ func bindAddresses(value string) []string {
 }
 
 func NewEngine(bind string, maxListeners, maxConnections int) *Engine {
-	return &Engine{bind: bindAddresses(bind), maxListeners: maxListeners, slots: make(chan struct{}, maxConnections), listeners: make(map[listenerKey]*listener), exitCounters: make(map[string]*exitTraffic), counters: make(map[countKey]*counter), userAdmission: make(map[int64]*admission), ruleAdmission: make(map[int64]*admission), activeRules: make(map[int64]*ruleRuntime), quota: quotaBook{active: make(map[quotaKey]*localGrant), wake: make(chan struct{}, 1)}}
+	return &Engine{bind: bindAddresses(bind), maxListeners: maxListeners, slots: make(chan struct{}, maxConnections), listeners: make(map[listenerKey]*listener), counters: make(map[countKey]*counter), userAdmission: make(map[int64]*admission), ruleAdmission: make(map[int64]*admission), activeRules: make(map[int64]*ruleRuntime), quota: quotaBook{active: make(map[quotaKey]*localGrant), wake: make(chan struct{}, 1)}}
 }
 
 type pathCache struct {
@@ -801,6 +801,9 @@ func (e *Engine) restore(values []wire.Traffic) {
 			stats := e.exitCounters[v.ExitMeter]
 			if stats == nil {
 				stats = &exitTraffic{}
+				if e.exitCounters == nil {
+					e.exitCounters = make(map[string]*exitTraffic)
+				}
 				e.exitCounters[v.ExitMeter] = stats
 			}
 			stats.in.Add(v.In)

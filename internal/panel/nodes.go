@@ -1382,11 +1382,14 @@ func (s *Server) syncNode(w http.ResponseWriter, r *http.Request) {
 	}
 	out := wire.Sync{EnableNativeUDP: nativeUDP, LiveBandwidth: bandwidth != nil, DiagnosticPoll: input.AcceptDiagnosticPoll}
 	if input.AcceptOverlayRole {
-		out.OverlayRole, err = s.overlayRole(r.Context(), id)
+		var configured bool
+		out.OverlayRole, configured, err = s.overlayRole(r.Context(), id)
 		if err != nil {
 			dbFailure(w, err)
 			return
 		}
+		out.OverlayConfigured = &configured
+		out.MeshAvailable = s.mesh != nil && out.OverlayRole != wire.OverlayOff
 	}
 	if input.AcceptExitMeter {
 		out.MeterKey, out.MeterGroup = s.meterKey.Public().(ed25519.PublicKey), group

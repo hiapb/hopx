@@ -39,13 +39,13 @@ func (p *MuxPool) peer(hop wire.Hop) *muxPeer {
 	if p.closed {
 		return nil
 	}
-	if p.peers == nil {
-		p.peers = make(map[wire.Hop]*muxPeer)
-	}
 	now := time.Now()
 	p.sweepIdle(now)
 	peer := p.peers[hop]
 	if peer == nil && len(p.peers) < 32 {
+		if p.peers == nil {
+			p.peers = make(map[wire.Hop]*muxPeer)
+		}
 		peer = &muxPeer{gate: make(chan struct{}, 1)}
 		p.peers[hop] = peer
 	}
@@ -74,6 +74,9 @@ func (p *MuxPool) sweepIdle(now time.Time) {
 			}
 			delete(p.peers, key)
 		}
+	}
+	if len(p.peers) == 0 {
+		p.peers = nil
 	}
 }
 

@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { Alert, App, Button, Checkbox, Form, Input, InputNumber, Modal, Popover, Select, Space, Switch, Tag, Tooltip } from "antd";
-import { Activity, ArrowRight, Cable, GitBranch, Network, Plus, Server, SlidersHorizontal } from "lucide-react";
+import { Alert, App, Button, Checkbox, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tag } from "antd";
+import { Activity, ArrowRight, Network, Pencil, Plus, SlidersHorizontal, Trash2 } from "lucide-react";
 import { api, useData } from "./api";
 import { useConfirmAction } from "./confirm-action";
+import IconAction from "./icon-action";
 import MultiSelect from "./multi-select";
 import RefreshButton from "./refresh-button";
 import TrafficRatio from "./traffic-ratio";
@@ -28,12 +29,13 @@ const bindings = (line: Line): Binding[] => line.groups?.length
   : line.members.map(({ device, ...member }) => ({ ...member, id: device }));
 
 export default function OverlayLines() {
-  const catalog = useData<{ lines: Line[]; groups: Group[]; devices: Device[] }>("/admin/overlay-lines", { lines: [], groups: [], devices: [] });
+  const catalog = useData<{ lines: Line[]; groups: Group[]; devices: Device[]; autoJoin?: boolean }>("/admin/overlay-lines", { lines: [], groups: [], devices: [] });
   const groups = useData<{ id: number; name: string }[]>("/admin/user-groups", []);
   const [editor, setEditor] = useState<Line | null>();
   const [pending, setPending] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const [linkEntries, setLinkEntries] = useState<Record<number, number>>({});
+  const [linkID, setLinkID] = useState<number>();
   const [error, setError] = useState("");
   const [form] = Form.useForm<LineFields>();
   const strategy = Form.useWatch("strategy", form);
@@ -44,6 +46,8 @@ export default function OverlayLines() {
   const confirm = useConfirmAction();
   const devices = new Map(catalog.value.devices.map(device => [device.id, device]));
   const deviceGroups = new Map(catalog.value.groups.map(group => [group.id, group]));
+  const userGroups = new Map(groups.value.map(group => [group.id, group.name]));
+  const linkLine = catalog.value.lines.find(line => line.id === linkID);
   const groupName = (id: number) => deviceGroups.get(id)?.name ?? "设备 " + id;
   const name = (id: number) => {
     const device = devices.get(id);
@@ -76,21 +80,57 @@ export default function OverlayLines() {
     })
   ));
   useEffect(() => {
-    if (!waiting || editor !== undefined) return;
+    if ((!waiting && linkID === undefined) || editor !== undefined) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void catalog.reload();
     }, 10000);
     return () => window.clearInterval(timer);
-  }, [waiting, editor, catalog.reload]);
+  }, [waiting, linkID, editor, catalog.reload]);
   const members = (line: Line, role: Member["role"]) => line.members.filter(member => member.role === role);
+
+  function endpoints(line: Line, entrance: boolean) {
+    const grouped = !!line.groups?.length;
+    return <div className="rule-cell overlay-endpoints">
+      {bindings(line).filter(member => (member.role === "entry") === entrance).map(({ id, role, weight }) => {
+        const group = deviceGroups.get(id);
+        const device = devices.get(id);
+        const total = grouped ? group?.nodes ?? 0 : 1;
+        const ready = grouped ? (entrance ? group?.ready : group?.exitReady) ?? 0
+          : Number(!!device?.online && (entrance ? !!device.address : device.exitReady));
+        const detail = [role === "backup" ? "备用" : role === "primary" && line.strategy === "weighted" ? `权重 ${weight}` : "",
+          line.enabled ? total ? `${ready}/${total} 台就绪` : "待接入" : ""].filter(Boolean).join(" · ");
+        return <div className="overlay-endpoint" key={id}>
+          <span className="data-title">{grouped ? groupName(id) : name(id)}</span>
+          {detail && <span className="data-secondary">{detail}</span>}
+        </div>;
+      })}
+    </div>;
+  }
+
+  function lineStatus(line: Line) {
+    if (!line.enabled) return <Tag>已暂停</Tag>;
+    const expected = bindings(line).reduce((count, member) => count + (line.groups?.length ? deviceGroups.get(member.id)?.nodes || 1 : 1), 0);
+    const ready = line.members.filter(member => {
+      const device = devices.get(member.device);
+      return device?.online && device.address && (member.role === "entry" || device.exitReady);
+    }).length;
+    return <Tag color={ready && ready === expected ? "success" : "warning"}>
+      {ready && ready === expected ? "节点就绪" : ready ? "部分节点就绪" : "等待节点就绪"}
+    </Tag>;
+  }
 
   function linePaths(line: Line) {
     const exits = line.members.filter(member => member.role !== "entry");
     const entryOptions = members(line, "entry").map(({ device }) => ({ value: device, label: name(device) }));
     const entry = entryOptions.find(option => option.value === linkEntries[line.id])?.value ?? entryOptions[0]?.value;
+    const needsLogin = line.enabled && line.members.some(({ device }) => {
+      const status = devices.get(device);
+      return status?.online && status.error === "Tailscale 尚未接入私网";
+    });
     return <div className="overlay-paths">
-      {entryOptions.length > 1 && <Select aria-label="查看入口链路" showSearch optionFilterProp="label" size="small"
-        options={entryOptions} value={entry} onChange={value => setLinkEntries(current => ({ ...current, [line.id]: value }))} />}
+      {needsLogin && !catalog.value.autoJoin && <Alert type="info" showIcon message="请将待授权节点加入同一个 Tailscale 私网" />}
+      {entryOptions.length > 1 && <label className="overlay-path-source"><span>入口机器</span><Select aria-label="查看入口链路" showSearch optionFilterProp="label"
+        options={entryOptions} value={entry} onChange={value => setLinkEntries(current => ({ ...current, [line.id]: value }))} /></label>}
       {entry === undefined || !exits.length ? <span className="muted">等待配置入口和出口</span> : exits.map(({ device: exit }) => {
         const from = devices.get(entry);
         const to = devices.get(exit);
@@ -99,8 +139,8 @@ export default function OverlayLines() {
         const sameAddress = from?.address && from.address === to?.address;
         const ready = from?.address && to?.address && to.exitReady;
         const mode = online && ready && to.address && !differentTailnet && !sameAddress ? from.peers?.[to.address] : undefined;
-        const status = !online ? "离线" : differentTailnet ? "私网不同" : sameAddress ? "同一私网地址"
-          : !ready ? "待准备" : mode ? pathLabels[mode] : "待采样";
+        const status = !line.enabled ? "已暂停" : !online ? "离线" : differentTailnet ? "私网不同" : sameAddress ? "同一私网地址"
+          : !ready ? "待准备" : pathLabels[mode ?? ""] ?? "待采样";
         const errors = status === "待准备" ? [
           !from?.address && from?.error ? `${name(entry)} · ${from.error}` : "",
           !to?.exitReady && to?.error ? `${name(exit)} · ${to.error}` : "",
@@ -108,12 +148,30 @@ export default function OverlayLines() {
         return <div className="overlay-path-details" key={entry + "/" + exit}>
           <div className="overlay-path">
             <span>{name(entry)} <ArrowRight size={13} /> {name(exit)}</span>
-            <Tag color={mode === "direct" ? "success" : mode ? "processing" : "default"}>{status}</Tag>
+            <Tag color={!line.enabled ? "default" : status === "直连" ? "success" : mode ? "processing" : "default"}>{status}</Tag>
           </div>
           {errors.map(error => <small className="muted" key={error}>{error}</small>)}
         </div>;
       })}
     </div>;
+  }
+
+  function remove(line: Line) {
+    confirm({
+      title: "删除 " + line.name + "？",
+      content: "节点同步后会释放这条线路的私网中继。机器上的最后一条线路移除后，HopX 自动安装的 Tailscale 也会清理。",
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        try {
+          await api("/admin/overlay-lines/" + line.id, "DELETE");
+          await catalog.reload();
+          return true;
+        } catch (error) {
+          message.error((error as Error).message);
+          return false;
+        }
+      },
+    });
   }
 
   function edit(line: Line | null) {
@@ -167,64 +225,36 @@ export default function OverlayLines() {
       </Space>
     </header>
     {(catalog.error || groups.error) && <Alert className="alert-gap" showIcon type="error" message={catalog.error || groups.error} />}
-    <div className="overlay-line-grid">
-      {catalog.value.lines.map(line => <article key={line.id} className="overlay-line">
-        <header>
-          <span className="overlay-line-icon"><Network size={19} aria-hidden="true" /></span>
-          <div><h2>{line.name}</h2><span className="muted">{strategies.find(item => item.value === line.strategy)?.label} · {line.rules} 条规则</span></div>
-          <Tag color={line.enabled ? "success" : "default"}>{line.enabled ? "已启用" : "已暂停"}</Tag>
-        </header>
-        <dl className="overlay-branches">
-          {([["entry", "入口", Cable], ["primary", "主用出口", Server], ["backup", "备用出口", GitBranch]] as const)
-            .filter(([role]) => role !== "backup" || bindings(line).some(member => member.role === role))
-            .map(([role, label, Icon]) => <div key={role}>
-              <dt><Icon size={14} aria-hidden="true" />{label}</dt>
-              <dd>{bindings(line).filter(member => member.role === role).map(member => {
-                const grouped = !!line.groups?.length;
-                const group = deviceGroups.get(member.id);
-                const device = devices.get(member.id);
-                const total = grouped ? group?.nodes ?? 0 : 1;
-                const ready = grouped ? (role === "entry" ? group?.ready : group?.exitReady) ?? 0
-                  : Number(!!device?.online && (role === "entry" ? !!device.address : device.exitReady));
-                return <span className="overlay-group-chip" key={member.id}>
-                  <span>{grouped ? groupName(member.id) : name(member.id)}</span>
-                  {line.enabled && <span className={ready && ready === total ? "is-ready" : undefined}>{total ? `${ready} / ${total} 台就绪` : "待接入"}</span>}
-                  {role === "primary" && line.strategy === "weighted" && <span>权重 {member.weight}</span>}
-                </span>;
-              })}</dd>
-            </div>)}
-        </dl>
-        <footer>
-          <Space wrap size={6}>
-            <TrafficRatio ratio={line.ratio} />
-            <span className="muted">{line.directOnly ? "Tailscale 仅直连" : "Tailscale 允许中继"} · {line.userGroups.length ? line.userGroups.map(id => groups.value.find(group => group.id === id)?.name ?? "用户组 " + id).join("、") : "仅管理员"}</span>
-          </Space>
-          <Space size={6}>
-            <Popover content={() => linePaths(line)} title="组网链路" trigger="click" destroyOnHidden>
-              <Button size="small" icon={<Activity size={13} />}>链路</Button>
-            </Popover>
-            <Button size="small" onClick={() => edit(line)}>编辑</Button>
-            <Tooltip title={line.rules > 0 ? "请先迁移或删除该线路上的转发规则" : undefined}>
-            <span><Button size="small" danger disabled={line.rules > 0} onClick={() => confirm({
-              title: "删除 " + line.name + "？",
-              content: "在线节点会自动释放这条线路使用的私网中继。",
-              okButtonProps: { danger: true },
-              onOk: async () => {
-                try {
-                  await api("/admin/overlay-lines/" + line.id, "DELETE");
-                  await catalog.reload();
-                  return true;
-                } catch (error) {
-                  message.error((error as Error).message);
-                  return false;
-                }
-              },
-            })}>删除</Button></span>
-            </Tooltip>
-          </Space>
-        </footer>
-      </article>)}
-    </div>
+    {(catalog.busy || catalog.value.lines.length > 0) && <Table<Line>
+      className="overlay-table"
+      size="middle"
+      loading={catalog.busy && !catalog.value.lines.length}
+      rowKey="id"
+      dataSource={catalog.value.lines}
+      pagination={false}
+      tableLayout="fixed"
+      scroll={{ x: 1018 }}
+      columns={[
+        { title: "线路名称", key: "name", width: 174, render: (_, line) => <div className="rule-cell">
+          <button type="button" className="button-link rule-name" onClick={() => setLinkID(line.id)}>{line.name}</button>
+          <span className="data-secondary">{strategies.find(item => item.value === line.strategy)?.label} · {line.directOnly ? "仅直连" : "允许中继"}</span>
+        </div> },
+        { title: "入口", key: "entry", render: (_, line) => endpoints(line, true) },
+        { title: "出口", key: "exit", render: (_, line) => endpoints(line, false) },
+        { title: "倍率", key: "ratio", width: 78, render: (_, line) => <TrafficRatio ratio={line.ratio} /> },
+        { title: "授权用户组", key: "userGroups", width: 144, render: (_, line) => <span className="overlay-user-groups">
+          {line.userGroups?.length ? line.userGroups.map(id => userGroups.get(id) ?? "用户组 " + id).join("、") : "仅管理员"}
+        </span> },
+        { title: "规则数", dataIndex: "rules", width: 76, align: "right" },
+        { title: "状态", key: "status", width: 116, render: (_, line) => lineStatus(line) },
+        { title: "操作", key: "actions", width: 126, render: (_, line) => <Space className="row-actions" size={2}>
+          <IconAction label="查看链路" icon={<Activity size={15} />} onClick={() => setLinkID(line.id)} />
+          <IconAction label="编辑" icon={<Pencil size={15} />} onClick={() => edit(line)} />
+          <IconAction danger label={line.rules > 0 ? "请先迁移或删除该线路上的转发规则" : "删除"}
+            icon={<Trash2 size={15} />} disabled={line.rules > 0} onClick={() => remove(line)} />
+        </Space> },
+      ]}
+    />}
     {!catalog.busy && !catalog.error && !catalog.value.lines.length && <div className="overlay-empty">
       <div className="overlay-empty-card">
         <span className="overlay-empty-icon"><Network size={28} aria-hidden="true" /></span>
@@ -232,6 +262,10 @@ export default function OverlayLines() {
         <Button type="primary" icon={<Plus size={16} />} onClick={() => edit(null)}>添加线路</Button>
       </div>
     </div>}
+    <Modal title={linkLine ? linkLine.name + " · 链路状态" : "链路状态"} open={Boolean(linkLine)} centered destroyOnHidden width={530}
+      footer={<Button onClick={() => setLinkID(undefined)}>关闭</Button>} onCancel={() => setLinkID(undefined)}>
+      {linkLine && linePaths(linkLine)}
+    </Modal>
     <Modal className="overlay-dialog" title={editor ? "编辑线路" : "添加线路"} open={editor !== undefined} forceRender centered width={640}
       confirmLoading={pending} okText="保存" onOk={() => form.submit()} onCancel={() => { if (!pending) setEditor(undefined); }}>
       <Form form={form} layout="vertical" onFinish={save} disabled={pending}>
@@ -255,7 +289,8 @@ export default function OverlayLines() {
         </div>
         {entries.length > 0 && exits.length > 0 && <div className="overlay-route-summary muted">
           {entryCount > 0 && exitCount > 0 && <span><Network size={14} aria-hidden="true" />{entryCount} 台入口机器 × {exitCount} 台出口机器</span>}
-          <p>保存后，已加入同一 Tailscale 私网的节点会自动启用线路。</p>
+          <p>{catalog.value.autoJoin ? "启用后，节点会自动准备 Tailscale 并加入 HopX 私网。"
+            : "启用后，节点会按需准备 Tailscale。加入同一私网后，线路自动生效。"}</p>
         </div>}
         <Form.Item name="userGroups" label="授权用户组">
           <MultiSelect showSearch optionFilterProp="label" options={groups.value.filter(group => group.id > 0).map(group => ({ value: group.id, label: group.name }))}

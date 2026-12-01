@@ -63,6 +63,11 @@ type nodeOverlay struct {
 	timer         *time.Timer
 	lease         time.Time
 	nextExpiry    time.Time
+	nextInstall   time.Time
+	nextJoin      time.Time
+	joinStatus    string
+	meshDomain    string
+	join          func(context.Context) (wire.MeshJoin, error)
 	paths         map[string]string
 	seen          time.Time
 	pinging       atomic.Bool
@@ -200,7 +205,7 @@ func (o *nodeOverlay) refreshRoutePeers(engine *Engine) {
 	}
 }
 
-func (o *nodeOverlay) discover(engine *Engine, exit bool, port int) {
+func (o *nodeOverlay) discover(engine *Engine, exit bool, port int, autoJoin bool) {
 	ctx, cancel := context.WithTimeout(o.ctx, 2*time.Second)
 	defer cancel()
 	o.refreshRoutePeers(engine)
@@ -218,16 +223,28 @@ func (o *nodeOverlay) discover(engine *Engine, exit bool, port int) {
 		}
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound) || errors.Is(err, syscall.ECONNREFUSED) {
 			next.Error = "Tailscale 未安装或服务未启动"
+			if o.requestTailscale() {
+				next.Error = "正在准备 Tailscale 服务"
+			} else if autoJoin && !tailscaleTriggerAvailable(o.directory) {
+				next.Error = "节点需补装系统组网组件"
+			}
 		} else {
 			next.Error = "无法读取 Tailscale 状态"
 		}
 	case status.CurrentTailnet == nil || status.Self == nil || status.BackendState != "Running":
 		next.Error = "Tailscale 尚未接入私网"
+		if status.BackendState == "NeedsLogin" && autoJoin {
+			next.Error = o.requestMeshJoin()
+		}
 	default:
 		next.Tailnet = status.CurrentTailnet.MagicDNSSuffix
 		if next.Tailnet == "" {
 			next.Tailnet = status.CurrentTailnet.Name
 		}
+		if o.joinStatus == "正在自动加入 HopX 私网" {
+			_ = os.Remove(filepath.Join(o.directory, "tailscale.join"))
+		}
+		o.nextJoin, o.joinStatus = time.Time{}, ""
 		for _, addr := range status.Self.TailscaleIPs {
 			if wire.TailscaleAddress(addr) && ownsTailscaleAddress(addr) {
 				next.Address = netip.MustParseAddr(addr).String()
@@ -299,7 +316,8 @@ func (o *nodeOverlay) discover(engine *Engine, exit bool, port int) {
 				next.Error = "无法准备私网中继证书"
 			} else {
 				listenerContext, stop := context.WithCancel(o.ctx)
-				o.listener, err = o.listenExit(listenerContext, engine, next.Address, port)
+				managed := o.meshDomain != "" && next.Tailnet == o.meshDomain
+				o.listener, err = o.listenExit(listenerContext, engine, next.Address, port, managed)
 				if err != nil {
 					stop()
 					next.Error = "私网监听启动失败，请检查端口和证书"
@@ -345,10 +363,140 @@ func (o *nodeOverlay) discover(engine *Engine, exit bool, port int) {
 	o.mu.Unlock()
 }
 
-func (o *nodeOverlay) listenExit(ctx context.Context, engine *Engine, host string, port int) (net.Listener, error) {
+func (o *nodeOverlay) requestMeshJoin() string {
+	now := time.Now()
+	if now.Before(o.nextJoin) {
+		return o.joinStatus
+	}
+	o.nextJoin = now.Add(30 * time.Second)
+	instance := filepath.Base(filepath.Dir(filepath.Clean(o.directory)))
+	_, controlErr := os.Stat(filepath.Join("/etc", instance, "mesh-control"))
+	if !tailscaleTriggerAvailable(o.directory) || controlErr != nil {
+		o.joinStatus = "节点需补装系统组网组件"
+		return o.joinStatus
+	}
+	if _, err := os.Stat("/var/lib/hopx-tailscale"); err != nil {
+		o.joinStatus = "本机已有独立安装的 Tailscale，等待私网授权"
+		return o.joinStatus
+	}
+	ctx, cancel := context.WithTimeout(o.ctx, 3*time.Second)
+	defer cancel()
+	result, err := o.join(ctx)
+	o.joinStatus = "自动入网暂不可用，节点将重试"
+	if err == nil && wire.ValidMeshKey(result.Key) && atomicFile(filepath.Join(o.directory, "tailscale.join"), []byte(result.Key), 0600) == nil {
+		o.joinStatus = "正在自动加入 HopX 私网"
+	}
+	return o.joinStatus
+}
+
+func (o *nodeOverlay) requestTailscale() bool {
+	if o.ctx.Err() != nil {
+		return false
+	}
+	now := time.Now()
+	if now.Before(o.nextInstall) {
+		return true
+	}
+	if !tailscaleTriggerAvailable(o.directory) || setTailscaleUse(o.directory, tailscaleActive) != nil {
+		return false
+	}
+	o.nextInstall = now.Add(time.Minute)
+	return true
+}
+
+func tailscaleTriggerAvailable(directory string) bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	directory = filepath.Clean(directory)
+	instance := filepath.Base(filepath.Dir(directory))
+	if directory != filepath.Join("/opt", instance, "state") || (instance != "hopx-node" && !strings.HasPrefix(instance, "hopx-node-")) {
+		return false
+	}
+	unit := "hopx-tailscale@" + instance + ".path"
+	_, err := os.Stat(filepath.Join("/etc/systemd/system/multi-user.target.wants", unit))
+	return err == nil
+}
+
+type tailscaleUse uint8
+
+const (
+	tailscaleActive tailscaleUse = iota + 1
+	tailscalePaused
+	tailscaleUnused
+)
+
+func setTailscaleUse(directory string, use tailscaleUse) error {
+	active := filepath.Join(directory, "tailscale.install")
+	idle := filepath.Join(directory, "tailscale.inactive")
+	paused := filepath.Join(directory, "tailscale.paused")
+	remove := func(path string) error {
+		err := os.Remove(path)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	switch use {
+	case tailscaleActive:
+		// Register demand before clearing the previous idle state.
+		if err := atomicFile(active, nil, 0600); err != nil {
+			return err
+		}
+		return errors.Join(remove(idle), remove(paused))
+	case tailscalePaused:
+		if err := remove(filepath.Join(directory, "tailscale.join")); err != nil {
+			return err
+		}
+		if err := atomicFile(paused, nil, 0600); err != nil {
+			return err
+		}
+		if err := remove(idle); err != nil {
+			return err
+		}
+		return remove(active)
+	case tailscaleUnused:
+		if err := remove(filepath.Join(directory, "tailscale.join")); err != nil {
+			return err
+		}
+		if err := remove(filepath.Join(directory, "tailscale-relay.json")); err != nil {
+			return err
+		}
+		if err := remove(active); err != nil {
+			return err
+		}
+		if err := atomicFile(idle, nil, 0600); err != nil {
+			return err
+		}
+		return remove(paused)
+	}
+	return nil
+}
+
+func tailscaleLifecycleAvailable(directory string) bool {
+	if !tailscaleTriggerAvailable(directory) {
+		return false
+	}
+	_, err := os.Stat("/etc/systemd/system/hopx-tailscale-cleanup.timer")
+	return err == nil
+}
+
+func (o *nodeOverlay) listenExit(ctx context.Context, engine *Engine, host string, port int, managed bool) (net.Listener, error) {
 	listen := func(port int) (net.Listener, error) {
 		address := net.JoinHostPort(host, strconv.Itoa(port))
 		return relay.ListenOverlay(ctx, address, o.identity.Cert, o.identity.Key, o.identity.Token, engine.slots, engine.meterTarget, o.authorize)
+	}
+	if managed {
+		if port >= wire.DefaultOverlayPort && port <= wire.LastManagedOverlayPort {
+			return listen(port)
+		}
+		for candidate := wire.DefaultOverlayPort; candidate <= wire.LastManagedOverlayPort; candidate++ {
+			listener, err := listen(candidate)
+			if !errors.Is(err, syscall.EADDRINUSE) {
+				return listener, err
+			}
+		}
+		return nil, syscall.EADDRINUSE
 	}
 	if port != 0 {
 		return listen(port)
@@ -382,6 +530,8 @@ func (o *nodeOverlay) deactivate() {
 	}
 	o.status = wire.OverlayStatus{}
 	o.paths, o.seen = nil, time.Time{}
+	o.nextInstall = time.Time{}
+	o.nextJoin, o.joinStatus = time.Time{}, ""
 	o.routePeers, o.routeRevision = nil, ""
 }
 
@@ -507,6 +657,9 @@ func (o *nodeOverlay) expirePermissions(now time.Time) {
 		} else if o.nextExpiry.IsZero() || expires.Before(o.nextExpiry) {
 			o.nextExpiry = expires
 		}
+	}
+	if len(o.active) == 0 {
+		o.active = nil
 	}
 	o.scheduleExpiry()
 }
