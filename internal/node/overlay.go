@@ -224,7 +224,7 @@ func (o *nodeOverlay) discover(engine *Engine, exit bool, port int, autoJoin boo
 			next.Error = "Tailscale 未安装或服务未启动"
 			if o.requestTailscale() {
 				next.Error = "正在准备 Tailscale 服务"
-			} else if autoJoin && !tailscaleTriggerAvailable(o.directory) {
+			} else if !tailscaleTriggerAvailable(o.directory) {
 				next.Error = "节点需补装系统组网组件"
 			}
 		} else {
@@ -413,8 +413,12 @@ func tailscaleTriggerAvailable(directory string) bool {
 		return false
 	}
 	unit := "hopx-tailscale@" + instance + ".path"
-	_, err := os.Stat(filepath.Join("/etc/systemd/system/multi-user.target.wants", unit))
-	return err == nil
+	if _, err := os.Stat(filepath.Join("/etc/systemd/system/multi-user.target.wants", unit)); err != nil {
+		return false
+	}
+	// Old installations can have the path unit without its root-owned helper.
+	info, err := os.Stat("/usr/local/bin/hopx-node-manage")
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0
 }
 
 type tailscaleUse uint8

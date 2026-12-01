@@ -292,6 +292,20 @@ configure_mesh_node() {
   fi
 }
 
+configured_panel_origin() {
+  local line origin=''
+  while IFS= read -r line || [[ -n $line ]]; do
+    case "$line" in
+      HOPX_PANEL=*) origin=${line#HOPX_PANEL=} ;;
+    esac
+  done < "$1"
+  case "$origin" in
+    \"*\") origin=${origin:1:${#origin}-2} ;;
+    \'*\') origin=${origin:1:${#origin}-2} ;;
+  esac
+  printf '%s\n' "$origin"
+}
+
 publish_node_manager() (
   install -d -m 0755 /usr/local/bin
   local manager
@@ -308,6 +322,7 @@ refresh_node_system() (
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   heading '系统组网组件'
+  lock_tailscale || die '系统组网组件正在准备，请稍后重试。'
   for unit in /etc/systemd/system/hopx-node{,-*}.service; do
     [[ -f $unit ]] || continue
     service=${unit##*/}
@@ -315,7 +330,7 @@ refresh_node_system() (
     [[ $service == hopx-node || $service =~ ^hopx-node-[a-z][a-z0-9-]{0,19}$ ]] || continue
     config=/etc/$service
     [[ -f $config/node.env && -d /opt/$service/state ]] || continue
-    origin=$(sed -n 's/^HOPX_PANEL="\(.*\)"$/\1/p' "$config/node.env")
+    origin=$(configured_panel_origin "$config/node.env")
     if ! $found; then
       publish_node_manager
       install_tailscale_units
@@ -329,7 +344,11 @@ refresh_node_system() (
       ok '组件已就绪' "$service"
     fi
   done
-  $found || notice '本机没有已安装的 HopX 节点。'
+  if ! $found; then
+    notice '本机没有已安装的 HopX 节点。'
+  elif has_tailscale_demand; then
+    systemctl start --no-block hopx-tailscale.service
+  fi
 )
 
 manage() {
@@ -544,10 +563,10 @@ if [[ -n $tailscale_port ]]; then
 fi
 publish_node_manager
 install_tailscale_units
-enable_tailscale_trigger
 write_environment HOPX_RELEASE_KEY "$config/release.pem" >> "$tmp/node.env"
 if $already_registered; then
-  configure_mesh_node "$(sed -n 's/^HOPX_PANEL="\(.*\)"$/\1/p' "$config/node.env")"
+  configure_mesh_node "$(configured_panel_origin "$config/node.env")"
+  enable_tailscale_trigger
   if [[ -n $tailscale_port ]] && ! grep -Fxq "HOPX_TAILSCALE_PORT=\"$tailscale_port\"" "$config/node.env"; then
     node_env=$(mktemp "$config/.node.env.XXXXXX")
     sed '/^HOPX_TAILSCALE_PORT=/d' "$config/node.env" > "$node_env"
@@ -687,6 +706,7 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 WantedBy=multi-user.target
 UNIT
   systemctl daemon-reload
+  enable_tailscale_trigger
   systemctl enable --now "$service.service" >/dev/null
 }
 

@@ -1944,6 +1944,24 @@ button.diagnostic-entry-choice:hover { border-color: var(--accent); }
 .diagnostic-total .diagnostic-section-head, .diagnostic-caption { margin-bottom: 0; }
 .mesh-settings .settings-footer { margin-top: 16px; }
 .mesh-settings-note { margin: 10px 0 0; color: var(--muted); font-size: 12px; }
+.mesh-domain-label { display: inline-flex; align-items: center; gap: 4px; }
+.mesh-domain-label .mesh-help-button { color: var(--dialog-action, var(--accent)); }
+.mesh-proxy-steps { display: grid; gap: 8px; margin: 0 0 16px; padding-inline-start: 20px; line-height: 1.65; }
+.mesh-proxy-config { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.mesh-proxy-guide pre, .overlay-repair pre {
+  overflow: auto;
+  scrollbar-width: thin;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--dialog-line);
+  border-radius: 9px;
+  background: var(--dialog-soft);
+  font-size: 12px;
+  line-height: 1.6;
+}
+@media (max-width: 575px) {
+  .mesh-proxy-guide pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
 .diagnostic-chart { border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; }
 .diagnostic-chart-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 3px 8px; font-size: 12px; margin-bottom: 7px; }
 .diagnostic-chart-head > span, .diagnostic-axis { color: var(--muted); font-size: 10px; }
@@ -2060,6 +2078,9 @@ button.diagnostic-entry-choice:hover { border-color: var(--accent); }
 .overlay-advanced[open] summary::after { content: "−"; }
 .overlay-advanced-fields { padding: 4px 12px 0; }
 .overlay-paths { display: grid; gap: 8px; max-height: min(54vh, 480px); overflow: auto; }
+.overlay-repair details { margin-top: 6px; }
+.overlay-repair summary { cursor: pointer; color: var(--accent); }
+.overlay-repair pre { margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .overlay-path-source { display: grid; gap: 5px; font-size: 13px; }
 .overlay-path { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .overlay-path > span:first-child { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; font-size: 13px; overflow-wrap: anywhere; }

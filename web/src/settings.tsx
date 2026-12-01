@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { Alert, App, Button, Collapse, Form, Grid, Input, InputNumber, Radio, Select, Space, Spin, Tabs } from "antd";
-import { Activity, Network, Plus, Trash2 } from "lucide-react";
+import { Alert, App, Button, Collapse, Form, Grid, Input, InputNumber, Modal, Radio, Select, Space, Spin, Tabs } from "antd";
+import { Activity, CircleHelp, Copy, Network, Plus, Trash2 } from "lucide-react";
 import { api, useData } from "./api";
 import type { HomeLink } from "./api";
+import DismissibleTooltip from "./dismissible-tooltip";
 import PaymentChannels from "./payment-channels";
 
 type Field = {
@@ -168,12 +169,23 @@ function restoreSettings(values: Record<string, string>): SettingsValues {
 
 function MeshControlSettings({ origin, status, reload }: { origin: string; status: string; reload: () => Promise<unknown> }) {
   const { message } = App.useApp();
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [localPort, setLocalPort] = useState<number | null>(38571);
   const [saving, setSaving] = useState(false);
   const [value, setValue] = useState(origin);
   const readonly = status === "external" || status === "unsupported";
   const dirty = value.trim() !== origin;
   const label = status === "running" ? "本机服务运行中"
     : status === "unavailable" ? "服务暂未就绪" : status === "external" ? "使用外部服务" : "未启用";
+  const validPort = localPort !== null && Number.isInteger(localPort) && localPort >= 1 && localPort <= 65535;
+  const nginxConfig = `location = /ts2021 {
+    proxy_pass http://127.0.0.1:${validPort ? localPort : 38571};
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 3600s;
+}`;
 
   async function save() {
     setSaving(true);
@@ -194,8 +206,15 @@ function MeshControlSettings({ origin, status, reload }: { origin: string; statu
       <div><h2 id="mesh-settings-title">组网控制</h2><p role="status">{label}</p></div>
     </header>
     <Form layout="vertical" onFinish={save}>
-      <Form.Item label="组网控制域名" htmlFor="mesh-control-origin"
-        extra="使用已反代到面板的 HTTPS 域名，并开启 Tailscale 协议升级转发。Cloudflare DNS 记录请设为仅 DNS。">
+      <Form.Item label={<span className="mesh-domain-label">组网控制域名
+        <DismissibleTooltip title={guideOpen ? undefined : "查看宝塔反代教程"}>
+          <Button type="text" size="small" className="mesh-help-button" aria-label="查看宝塔反代教程"
+            aria-haspopup="dialog" icon={<CircleHelp size={16} />} onClick={event => {
+              event.preventDefault();
+              setGuideOpen(true);
+            }} />
+        </DismissibleTooltip>
+      </span>} htmlFor="mesh-control-origin" extra="使用可直连的 HTTPS 域名。Cloudflare DNS 记录请选择「仅 DNS」。">
         <Input id="mesh-control-origin" value={value} onChange={event => setValue(event.target.value)}
           disabled={readonly || saving} placeholder="mesh.example.com" autoCapitalize="none" spellCheck={false} maxLength={300} />
       </Form.Item>
@@ -211,6 +230,30 @@ function MeshControlSettings({ origin, status, reload }: { origin: string; statu
         </Space>
       </div>
     </Form>
+    <Modal open={guideOpen} centered width={640} className="mesh-proxy-guide" title="宝塔 Nginx 反代教程"
+      onCancel={() => setGuideOpen(false)} footer={<>
+        <Button onClick={() => setGuideOpen(false)}>关闭</Button>
+        <Button type="primary" disabled={!validPort} icon={<Copy size={15} />} onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(nginxConfig);
+            message.success("反代配置已复制");
+          } catch {
+            message.error("请选择下面的配置手动复制");
+          }
+        }}>复制反代配置</Button>
+      </>}>
+      <ol className="mesh-proxy-steps">
+        <li>将组网域名设为「仅 DNS」，并使用节点可直接信任的 HTTPS 证书。使用新域名时，先在宝塔的 HopX 站点绑定该域名。</li>
+        <li>在宝塔打开「网站 → HopX 站点 → 配置文件」。将下面的配置放进 HTTPS 的 <code>server {"{ }"}</code>，和现有的 <code>location /</code> 并列。已有 <code>location = /ts2021</code> 时，更新原配置。</li>
+        <li>保存配置并重载 Nginx，然后回到 HopX 保存组网控制域名。</li>
+      </ol>
+      <div className="mesh-proxy-config">
+        <label htmlFor="mesh-proxy-port">HopX 本机端口</label>
+        <InputNumber id="mesh-proxy-port" value={localPort} min={1} max={65535} precision={0}
+          onChange={setLocalPort} controls={false} />
+      </div>
+      <pre tabIndex={0} aria-label="Nginx 反代配置"><code>{nginxConfig}</code></pre>
+    </Modal>
   </section>;
 }
 
