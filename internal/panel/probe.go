@@ -436,7 +436,14 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		(!group.HideStatus && group.Routing.StatusVisibility != "admin" && s.setting("showNodeStatus", "true") != "false"))
 	detailed, statusOnly := query.Get("detail") == "1", query.Get("status") == "1"
 	network := group.RuleNetwork(rule)
-	udpProbe := rule.UDPProbe && network != "tcp" && !group.Ingress.BlocksUDP()
+	if group.Kind == "overlay" && rule.Protocol == "inherit" {
+		network, err = s.overlayNetworkForDevices(rule, devices)
+		if err != nil {
+			dbFailure(w, err)
+			return
+		}
+	}
+	udpProbe := rule.UDPProbe && network != "tcp" && (group.Kind == "overlay" || !group.Ingress.BlocksUDP())
 	noProbe := network == "udp" && !udpProbe
 	var exitNames map[string]string
 	var routeNames []map[string]string
@@ -580,7 +587,7 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 	output := map[string]any{
 		"entry": group.Name, "nodes": results, "total": len(devices), "page": page, "pageSize": ruleDiagnosticPageSize,
 		"enabled": rule.Enabled, "compiled": compiled, "primaryPath": rule.Path, "backupPath": rule.BackupPath, "managedLine": managedLine,
-		"tcp": group.RuleNetwork(rule) != "udp" && !rule.TLSShared,
+		"tcp": network != "udp" && !rule.TLSShared,
 	}
 	if stream {
 		writeStream(map[string]any{"result": output})

@@ -340,6 +340,91 @@ func TestOverlayLineProjectsSharedNodesAndPreservesBilling(t *testing.T) {
 	}
 }
 
+func TestOverlayInheritedProtocolFollowsEachEntryGroup(t *testing.T) {
+	s, err := Open(Options{Database: filepath.Join(t.TempDir(), "overlay-inherit.db"), AdminPassword: "fixture-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	giveFixtureUsersActivePlan(t, s)
+	if _, err := s.db.Exec(`
+		INSERT INTO groups(id,name,kind,first_port,last_port,ratio,user_group,offline_seconds,default_network) VALUES
+			(1,'entry-tcp-udp','entry',10000,65525,1000,0,30,'both'),
+			(2,'entry-udp','entry',10000,65525,1000,0,30,'udp'),
+			(3,'exit','exit',10000,65525,1000,0,30,'tcp'),
+			(4,'mesh','overlay',10000,65525,1000,0,30,'tcp');
+		INSERT INTO overlay_lines(group_id,enabled,strategy) VALUES(4,1,'fixed');
+		INSERT INTO overlay_groups(line,device_group,role,weight) VALUES
+			(4,1,'entry',1),(4,2,'entry',1),(4,3,'primary',1);
+		INSERT INTO devices(id,group_id,token,registration) VALUES
+			(1,1,'entry-both','{"name":"Entry both"}'),(2,2,'entry-udp','{"name":"Entry UDP"}'),
+			(3,3,'exit','{"name":"Exit"}');
+		INSERT INTO rules(id,owner,entry,port,json) VALUES
+			(1,1,4,19000,'{"name":"inherited","owner":1,"entry":4,"port":19000,"protocol":"inherit","targets":["target.test:443"],"enabled":true}');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	for id, group := range map[int64]int64{1: 1, 2: 2, 3: 3} {
+		address := fmt.Sprintf("100.64.0.%d", id)
+		device := wire.Device{ID: id, GroupID: group, Online: true, LastSeen: time.Now(),
+			Overlay: &wire.OverlayStatus{Address: address, Tailnet: "test.ts.net"}}
+		if id == 3 {
+			device.Overlay.Hop = &wire.Hop{Addr: address + ":38473", Transport: "tls-mux"}
+		}
+		s.devices[id] = device
+	}
+	virtual, err := s.nodeConfig(4)
+	if err != nil || len(virtual.value.Rules) != 1 || virtual.value.Rules[0].Protocol != "inherit" {
+		t.Fatalf("virtual line resolved inheritance before selecting a physical entry: %+v, %v", virtual.value.Rules, err)
+	}
+	var listed []ruleRow
+	request := httptest.NewRequest(http.MethodGet, "/api/rules?id=1", nil)
+	response := httptest.NewRecorder()
+	s.listRules(response, request, User{ID: 1, Admin: true})
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &listed) != nil ||
+		len(listed) != 1 || listed[0].EffectiveNetwork != "inherit" {
+		t.Fatalf("rule list did not preserve inherited protocol label: %s", response.Body.String())
+	}
+	entryBoth, _, err := s.projectOverlay(s.devices[1], cachedConfig{})
+	if err != nil || len(entryBoth.value.Rules) != 1 || entryBoth.value.Rules[0].Protocol != "both" {
+		t.Fatalf("TCP+UDP entry did not inherit its device group default: %+v, %v", entryBoth.value.Rules, err)
+	}
+	entryUDP, _, err := s.projectOverlay(s.devices[2], cachedConfig{})
+	if err != nil || len(entryUDP.value.Rules) != 1 || entryUDP.value.Rules[0].Protocol != "udp" {
+		t.Fatalf("UDP entry did not inherit its device group default: %+v, %v", entryUDP.value.Rules, err)
+	}
+	_, access, err := s.projectOverlay(s.devices[3], cachedConfig{})
+	if err != nil || len(access) != 2 {
+		t.Fatalf("exit did not receive permissions for both entries: %+v, %v", access, err)
+	}
+	networks := make(map[string]string)
+	for _, permission := range access {
+		networks[permission.Source] = permission.Network
+	}
+	if networks["100.64.0.1"] != "both" || networks["100.64.0.2"] != "udp" {
+		t.Fatalf("exit permissions do not match each entry protocol: %+v", networks)
+	}
+	entryBothDevice := s.devices[1]
+	entryBothDevice.Metrics = wire.Metrics{ListenerLimit: 1, BindAddresses: 1, UDPBindAddresses: 1}
+	s.devices[1] = entryBothDevice
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.checkGroupCapacity(tx, 4); err == nil || !strings.Contains(err.Error(), "需要 2 个监听") {
+		t.Fatalf("capacity check ignored the inherited UDP listener: %v", err)
+	}
+	_ = tx.Rollback()
+	if _, err = s.db.Exec("UPDATE groups SET default_network='tcp' WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	updated, _, err := s.projectOverlay(s.devices[1], cachedConfig{})
+	if err != nil || len(updated.value.Rules) != 1 || updated.value.Rules[0].Protocol != "tcp" ||
+		updated.value.Revision == entryBoth.value.Revision {
+		t.Fatalf("entry default change was not projected automatically: %+v, %v", updated.value.Rules, err)
+	}
+}
+
 func TestOverlayQuotaPreservesStandbyHeadroom(t *testing.T) {
 	s, err := Open(Options{Database: filepath.Join(t.TempDir(), "quota.db"), AdminPassword: "fixture-password"})
 	if err != nil {

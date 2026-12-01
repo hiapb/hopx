@@ -366,6 +366,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
       ? "共享 TLS"
       : rule.protocol === "haproxy-tcp" ? "HAProxy TCP"
         : rule.protocol === "haproxy-both" ? "HAProxy TCP + UDP"
+        : rule.effectiveNetwork === "inherit" ? "继承入口设备组"
         : (rule.effectiveNetwork || rule.protocol).replace("both", "TCP + UDP").toUpperCase();
   const detail = list.value.find((rule) => rule.id === detailID);
   const detailExit = detail && describeRuleExit(detail);

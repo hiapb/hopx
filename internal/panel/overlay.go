@@ -524,7 +524,15 @@ func (s *Server) checkOverlayMembershipPorts(ctx context.Context, line overlayLi
 		return 0, nil
 	}
 	rows.Close()
-	return s.checkDevicePorts(ctx, checked, entry, u, added)
+	plans := make([]devicePortPlan, 0, len(added))
+	for _, device := range added {
+		plan, err := s.overlayDevicePortPlan(ctx, device, checked)
+		if err != nil {
+			return http.StatusConflict, err
+		}
+		plans = append(plans, plan)
+	}
+	return s.checkDevicePortPlans(ctx, u, plans)
 }
 
 func (s *Server) deleteOverlayLine(w http.ResponseWriter, r *http.Request, _ User) {
@@ -627,6 +635,56 @@ type overlayTopology struct {
 	line    overlayLine
 	members []overlayMember
 	ratios  map[int64]int64
+}
+
+func overlayEntryNetwork(rule wire.Rule, group wire.DeviceGroup) (string, bool) {
+	network := group.RuleNetwork(rule)
+	if group.Ingress.BlocksUDP() {
+		if network == "udp" {
+			return network, false
+		}
+		if network == "both" {
+			network = "tcp"
+		}
+	}
+	return network, true
+}
+
+func mergeOverlayNetworks(networks []string) string {
+	hasTCP, hasUDP := false, false
+	for _, network := range networks {
+		hasTCP = hasTCP || network == "tcp" || network == "both"
+		hasUDP = hasUDP || network == "udp" || network == "both"
+	}
+	switch {
+	case hasTCP && hasUDP:
+		return "both"
+	case hasUDP:
+		return "udp"
+	default:
+		return "tcp"
+	}
+}
+
+func (s *Server) overlayNetworkForDevices(rule wire.Rule, devices []wire.Device) (string, error) {
+	networks := make([]string, 0, len(devices))
+	groups := make(map[int64]wire.DeviceGroup)
+	for _, device := range devices {
+		group, ok := groups[device.GroupID]
+		if !ok {
+			var err error
+			group, err = scanGroup(s.db.QueryRow(groupSelect+" WHERE id=?", device.GroupID))
+			if err != nil {
+				return "", err
+			}
+			groups[device.GroupID] = group
+		}
+		network, allowed := overlayEntryNetwork(rule, group)
+		if allowed {
+			networks = append(networks, network)
+		}
+	}
+	return mergeOverlayNetworks(networks), nil
 }
 
 func (s *Server) overlayTopology(node int64) ([]overlayTopology, error) {
@@ -749,11 +807,12 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 
 	type endpoint struct {
 		overlayMember
-		Group   int64
-		Ratio   int64
-		Address string
-		Hop     *wire.Hop
-		MeterV2 bool
+		Group        int64
+		Ratio        int64
+		Address      string
+		Hop          *wire.Hop
+		MeterV2      bool
+		EntryNetwork string
 	}
 	type projectionLine struct {
 		ID         int64
@@ -765,6 +824,18 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 		Base, Address, Tailnet string
 		Lines                  []projectionLine
 	}{Base: base.value.Revision, Address: node.Overlay.Address, Tailnet: node.Overlay.Tailnet}
+	deviceGroups := make(map[int64]wire.DeviceGroup)
+	loadDeviceGroup := func(device wire.Device) (wire.DeviceGroup, error) {
+		if group, ok := deviceGroups[device.GroupID]; ok {
+			return group, nil
+		}
+		group, err := scanGroup(s.db.QueryRow(groupSelect+" WHERE id=?", device.GroupID))
+		if err != nil {
+			return wire.DeviceGroup{}, err
+		}
+		deviceGroups[device.GroupID] = group
+		return group, nil
+	}
 	lineConfigs := make(map[int64]wire.Config, len(lines))
 	for i := range lines {
 		line := &lines[i]
@@ -778,9 +849,17 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 		item := projectionLine{ID: line.line.ID, DirectOnly: line.line.DirectOnly, Revision: compiled.value.Revision}
 		for _, member := range line.members {
 			d := devices[member.Device]
+			entryNetwork := ""
+			if member.Role == "entry" {
+				group, err := loadDeviceGroup(d)
+				if err != nil {
+					return base, nil, err
+				}
+				entryNetwork, _ = overlayEntryNetwork(wire.Rule{Protocol: "inherit"}, group)
+			}
 			item.Endpoints = append(item.Endpoints, endpoint{
 				overlayMember: member, Group: d.GroupID, Ratio: line.ratios[member.Device], Address: d.Overlay.Address,
-				Hop: d.Overlay.Hop, MeterV2: d.Overlay.AcceptMeterV2,
+				Hop: d.Overlay.Hop, MeterV2: d.Overlay.AcceptMeterV2, EntryNetwork: entryNetwork,
 			})
 		}
 		key.Lines = append(key.Lines, item)
@@ -838,12 +917,30 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 		for _, rule := range lineConfigs[line.ID].Rules {
 			if rule.TLSShared {
 				if role == "entry" {
+					group, err := loadDeviceGroup(node)
+					if err != nil {
+						return base, nil, err
+					}
+					network, allowed := overlayEntryNetwork(rule.Rule, group)
+					if !allowed {
+						continue
+					}
+					rule.Protocol = network
 					rule.OverlayLine = true
 					config.Rules = append(config.Rules, rule)
 				}
 				continue
 			}
 			if role == "entry" {
+				group, err := loadDeviceGroup(node)
+				if err != nil {
+					return base, nil, err
+				}
+				network, allowed := overlayEntryNetwork(rule.Rule, group)
+				if !allowed {
+					continue
+				}
+				rule.Protocol = network
 				rule.OverlayLine = true
 				rule.Path = []int64{line.ID}
 				rule.Routes, rule.Backup = routes, backup
@@ -868,10 +965,20 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 				for _, entry := range entries {
 					d := devices[entry.Device]
 					if d.Overlay.Address != node.Overlay.Address {
+						group, err := loadDeviceGroup(d)
+						if err != nil {
+							return base, nil, err
+						}
+						network, allowed := overlayEntryNetwork(rule.Rule, group)
+						if !allowed {
+							continue
+						}
 						if meter == "" {
 							meter = s.overlayMeter(rule, node, ratio)
 						}
-						permit := s.overlayAccess(rule, d, node, ratio)
+						entryRule := rule
+						entryRule.Protocol = network
+						permit := s.overlayAccess(entryRule, d, node, ratio)
 						permit.Meter = meter
 						access = append(access, permit)
 					}

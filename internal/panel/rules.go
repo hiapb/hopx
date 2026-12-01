@@ -588,7 +588,7 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 	if u.Admin && r.URL.Query().Get("owners") == "1" {
 		ownerName = "u.name"
 	}
-	q := "SELECT r.id,r.owner,r.json,coalesce(r.display_id,0),coalesce(t.inbound,0),coalesce(t.outbound,0),g.default_network,g.ingress," + ownerName + "," + ruleServiceBlockSQL +
+	q := "SELECT r.id,r.owner,r.json,coalesce(r.display_id,0),coalesce(t.inbound,0),coalesce(t.outbound,0),g.kind,g.default_network,g.ingress," + ownerName + "," + ruleServiceBlockSQL +
 		" FROM rules r JOIN users u ON u.id=r.owner JOIN groups g ON g.id=r.entry LEFT JOIN traffic t ON r.id=t.rule_id" + where + " AND r.id<?"
 	args = append(args, cursor)
 	order := "r.id DESC"
@@ -628,7 +628,7 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 		var raw, ingress string
 		var group wire.DeviceGroup
 		var id, owner int64
-		if e = rows.Scan(&id, &owner, &raw, &row.DisplayID, &row.In, &row.Out, &group.DefaultNetwork, &ingress, &row.OwnerName, &row.ServiceBlock); e == nil {
+		if e = rows.Scan(&id, &owner, &raw, &row.DisplayID, &row.In, &row.Out, &group.Kind, &group.DefaultNetwork, &ingress, &row.OwnerName, &row.ServiceBlock); e == nil {
 			e = json.Unmarshal([]byte(raw), &row.Rule)
 		}
 		if e == nil {
@@ -642,7 +642,11 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 		if row.RouteRepair != nil && row.RouteRepair.Entry {
 			row.Port = 0
 		}
-		row.EffectiveNetwork = group.RuleNetwork(row.Rule)
+		if group.Kind == "overlay" && row.Protocol == "inherit" {
+			row.EffectiveNetwork = "inherit"
+		} else {
+			row.EffectiveNetwork = group.RuleNetwork(row.Rule)
+		}
 		if group.Ingress.BlocksUDP() && row.EffectiveNetwork == "both" {
 			row.EffectiveNetwork = "tcp"
 		}
@@ -1064,16 +1068,38 @@ func (s *Server) checkGroupCapacity(tx *sql.Tx, group int64) error {
 		SELECT r.entry, CASE WHEN json_extract(r.json,'$.protocol')='haproxy-both' THEN 'both'
 			WHEN json_extract(r.json,'$.protocol')='inherit' THEN
 			CASE WHEN json_extract(r.json,'$.proxyIn')=1 OR (json_extract(r.json,'$.proxyOut')=1 AND coalesce(json_extract(r.json,'$.proxyOutVersion'),0)<>2)
-				OR coalesce(json_extract(r.json,'$.tlsCert'),'')<>'' OR json_extract(r.json,'$.tlsShared')=1 THEN 'tcp' ELSE g.default_network END
+				OR coalesce(json_extract(r.json,'$.tlsCert'),'')<>'' OR json_extract(r.json,'$.tlsShared')=1 THEN 'tcp'
+			WHEN g.kind='overlay' THEN 'inherit' ELSE g.default_network END
 			ELSE json_extract(r.json,'$.protocol') END AS network,
 			coalesce(json_extract(g.ingress,'$.disableUDP'),0)=1 OR coalesce(json_array_length(g.ingress,'$.allowedHosts'),0)>0 AS no_udp
 		FROM rules r JOIN groups g ON g.id=r.entry LEFT JOIN overlay_lines l ON l.group_id=r.entry
 		WHERE r.entry IN (SELECT entry FROM scopes) AND coalesce(l.enabled,1)=1 AND json_extract(r.json,'$.enabled')=1
 			AND `+ruleRouteReadySQL+` AND coalesce(json_extract(r.json,'$.tlsSharedPort'),0)=0
 	), totals AS (
-		SELECT entry,sum(network<>'udp') tcp,sum(NOT no_udp AND network IN ('udp','both')) udp FROM per_rule GROUP BY entry
-	) SELECT scopes.node,coalesce(sum(totals.tcp),0),coalesce(sum(totals.udp),0)
-		FROM scopes LEFT JOIN totals USING(entry) GROUP BY scopes.node ORDER BY scopes.node DESC`, group)
+		SELECT entry,sum(network NOT IN ('udp','inherit')) tcp,sum(NOT no_udp AND network IN ('udp','both')) udp FROM per_rule GROUP BY entry
+	), overlay_inherited AS (
+		SELECT r.entry,m.device AS node,CASE
+			WHEN json_extract(r.json,'$.proxyIn')=1 OR (json_extract(r.json,'$.proxyOut')=1 AND coalesce(json_extract(r.json,'$.proxyOutVersion'),0)<>2)
+				OR coalesce(json_extract(r.json,'$.tlsCert'),'')<>'' OR json_extract(r.json,'$.tlsShared')=1 THEN 'tcp'
+			WHEN coalesce(json_extract(entry_group.ingress,'$.disableUDP'),0)=1 OR coalesce(json_array_length(entry_group.ingress,'$.allowedHosts'),0)>0
+				THEN CASE entry_group.default_network WHEN 'both' THEN 'tcp' WHEN 'udp' THEN 'blocked' ELSE coalesce(entry_group.default_network,'tcp') END
+			ELSE coalesce(entry_group.default_network,'tcp') END AS network
+		FROM rules r JOIN groups g ON g.id=r.entry AND g.kind='overlay'
+		JOIN overlay_effective_members m ON m.line=r.entry AND m.role='entry'
+		JOIN nodes n ON n.id=m.device JOIN devices d ON d.id=m.device AND d.token NOT LIKE 'revoked:%'
+		JOIN groups entry_group ON entry_group.id=d.group_id
+		WHERE r.entry IN (SELECT entry FROM scopes) AND json_extract(r.json,'$.protocol')='inherit'
+			AND coalesce(json_extract(r.json,'$.enabled'),0)=1 AND coalesce(json_extract(g.ingress,'$.disableUDP'),0)=0
+			AND coalesce(json_array_length(g.ingress,'$.allowedHosts'),0)=0
+			AND `+ruleRouteReadySQL+` AND coalesce(json_extract(r.json,'$.tlsSharedPort'),0)=0
+	), overlay_totals AS (
+		SELECT entry,node,sum(network NOT IN ('udp','blocked')) tcp,sum(network IN ('udp','both')) udp
+		FROM overlay_inherited GROUP BY entry,node
+	) SELECT scopes.node,coalesce(sum(totals.tcp),0)+coalesce(sum(overlay_totals.tcp),0),
+		coalesce(sum(totals.udp),0)+coalesce(sum(overlay_totals.udp),0)
+		FROM scopes LEFT JOIN totals ON totals.entry=scopes.entry
+		LEFT JOIN overlay_totals ON overlay_totals.entry=scopes.entry AND overlay_totals.node=scopes.node
+		GROUP BY scopes.node ORDER BY scopes.node DESC`, group)
 	if err != nil {
 		return err
 	}

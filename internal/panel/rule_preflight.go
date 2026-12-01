@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,8 @@ type rulePortCheck struct {
 
 func forwardingPortCheck(rule wire.Rule, group wire.DeviceGroup) wire.PortCheck {
 	check := wire.PortCheck{Port: rule.Port, Network: group.RuleNetwork(rule), HAProxy: rule.UsesHAProxy()}
+	check.InheritNetwork = group.Kind == "overlay" && rule.Protocol == "inherit" &&
+		!rule.ProxyIn && !(rule.ProxyOut && rule.ProxyOutVersion != 2) && rule.TLSCert == "" && !rule.UsesSharedTLS()
 	if group.Ingress.BlocksUDP() && check.Network == "both" {
 		check.Network = "tcp"
 	}
@@ -48,6 +51,11 @@ func (s *Server) hasPortCheckNode(group int64) bool {
 }
 
 func (s *Server) checkRulePort(ctx context.Context, id int64, check wire.PortCheck, group wire.DeviceGroup, user User) (int, error) {
+	if group.Kind == "overlay" {
+		return s.checkOverlayPortPlan(ctx, user, map[int64][]wire.RulePortCheck{
+			group.ID: {{RuleID: id, PortCheck: check}},
+		})
+	}
 	devices, err := s.deviceGroupSnapshot(false, group.ID)
 	if err != nil {
 		return http.StatusInternalServerError, err
@@ -166,18 +174,17 @@ func (s *Server) checkDevicePortPlans(ctx context.Context, user User, plans []de
 func (s *Server) checkOverlayPortPlan(ctx context.Context, user User, checks map[int64][]wire.RulePortCheck) (int, error) {
 	plans := make(map[int64]devicePortPlan)
 	for groupID, ports := range checks {
-		group, err := scanGroup(s.db.QueryRowContext(ctx, groupSelect+" WHERE id=?", groupID))
-		if err != nil {
-			return http.StatusInternalServerError, err
-		}
 		devices, err := s.deviceGroupSnapshot(false, groupID)
 		if err != nil {
 			return http.StatusInternalServerError, err
 		}
 		for _, device := range devices {
-			plan := plans[device.ID]
-			plan.device, plan.group = device, group
-			plan.checks = append(plan.checks, ports...)
+			plan, err := s.overlayDevicePortPlan(ctx, device, ports)
+			if err != nil {
+				return http.StatusConflict, err
+			}
+			previous := plans[device.ID]
+			plan.checks = append(previous.checks, plan.checks...)
 			plans[device.ID] = plan
 		}
 	}
@@ -186,6 +193,28 @@ func (s *Server) checkOverlayPortPlan(ctx context.Context, user User, checks map
 		ordered = append(ordered, plan)
 	}
 	return s.checkDevicePortPlans(ctx, user, ordered)
+}
+
+func (s *Server) overlayDevicePortPlan(ctx context.Context, device wire.Device, checks []wire.RulePortCheck) (devicePortPlan, error) {
+	group, err := scanGroup(s.db.QueryRowContext(ctx, groupSelect+" WHERE id=?", device.GroupID))
+	if err != nil {
+		return devicePortPlan{}, err
+	}
+	resolved := slices.Clone(checks)
+	for i := range resolved {
+		if !resolved[i].InheritNetwork {
+			continue
+		}
+		network, allowed := overlayEntryNetwork(wire.Rule{Protocol: "inherit"}, group)
+		if !allowed {
+			resolved[i].Network = ""
+			continue
+		}
+		resolved[i].Network = network
+		resolved[i].InheritNetwork = false
+	}
+	resolved = slices.DeleteFunc(resolved, func(check wire.RulePortCheck) bool { return check.Network == "" })
+	return devicePortPlan{device: device, group: group, checks: resolved}, nil
 }
 
 func (s *Server) preflightRule(w http.ResponseWriter, r *http.Request, u User) {

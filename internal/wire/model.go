@@ -561,9 +561,10 @@ type RecentRoute struct {
 }
 
 type PortCheck struct {
-	Port    int    `json:"port"`
-	Network string `json:"network"`
-	HAProxy bool   `json:"haProxy,omitempty"`
+	Port           int    `json:"port"`
+	Network        string `json:"network"`
+	HAProxy        bool   `json:"haProxy,omitempty"`
+	InheritNetwork bool   `json:"inheritNetwork,omitempty"`
 }
 
 type RulePortCheck struct {

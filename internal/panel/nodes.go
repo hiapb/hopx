@@ -840,7 +840,9 @@ func (s *Server) compileGroupWithTickets(group int64, previous, tickets map[wire
 		if f.HAProxy {
 			f.HAProxyRatio = f.Ratio
 		}
-		f.Protocol = entry.RuleNetwork(f.Rule)
+		if entry.Kind != "overlay" || f.Protocol != "inherit" {
+			f.Protocol = entry.RuleNetwork(f.Rule)
+		}
 		if entry.Ingress.BlocksUDP() {
 			if f.Protocol == "udp" {
 				continue
