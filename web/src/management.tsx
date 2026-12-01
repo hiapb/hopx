@@ -1682,6 +1682,25 @@ export default function Management({ page, user, refresh }: Props) {
       ? `sudo env HOPX_OFFLINE_DIR="$PWD" bash ./node-install.sh ${commandArgs}`
       : `curl -fsSLo hopx-node-install.sh ${quote(panelAddress + "/releases/node-install.sh")} && sudo bash hopx-node-install.sh ${commandArgs}`
     : "";
+  const uninstallScript = panelAddress ? quote(panelAddress + "/releases/node-install.sh") : "";
+  const runUninstall = (args: string) =>
+    "tmp=$(mktemp) && curl -fsSLo \"$tmp\" " + uninstallScript + " && sudo bash \"$tmp\" uninstall " + args +
+    "; status=$?; [ -z \"${tmp:-}\" ] || rm -f -- \"$tmp\"; exit \"$status\"";
+  const uninstallCurrentCommand = uninstallScript && validInstance
+    ? runUninstall("--instance " + quote(instance || "default"))
+    : "";
+  const uninstallAllCommand = uninstallScript
+    ? runUninstall("--all")
+    : "";
+
+  async function copyText(value: string, description: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      message.success(description + "已复制");
+    } catch {
+      message.error("请选择命令文本手动复制");
+    }
+  }
 
   const routingMode = Form.useWatch(["routing", "addressMode"], form);
   const groupTransport = Form.useWatch("relayMode", form);
@@ -2006,6 +2025,21 @@ export default function Management({ page, user, refresh }: Props) {
             <label htmlFor="enroll-command"><Terminal size={16} aria-hidden="true" />安装命令</label>
             <Input.TextArea id="enroll-command" readOnly value={command} spellCheck={false} rows={4}
               placeholder="修正接入选项后生成命令" onFocus={event => event.target.select()} />
+          </div>
+          <div className="enroll-uninstall-heading">卸载命令</div>
+          <div className="enroll-command">
+            <label htmlFor="uninstall-current-command">仅卸载当前节点</label>
+            <Input.TextArea id="uninstall-current-command" readOnly value={uninstallCurrentCommand} spellCheck={false} rows={2}
+              placeholder="设置有效的节点实例名后生成命令" onFocus={event => event.target.select()} />
+            <div className="enroll-command-actions"><Button size="small" disabled={!uninstallCurrentCommand}
+              onClick={() => void copyText(uninstallCurrentCommand, "单节点卸载命令")}>复制命令</Button></div>
+          </div>
+          <div className="enroll-command">
+            <label htmlFor="uninstall-all-command">卸载本机全部 HopX 节点</label>
+            <Input.TextArea id="uninstall-all-command" readOnly value={uninstallAllCommand} spellCheck={false} rows={2}
+              placeholder="面板地址无效" onFocus={event => event.target.select()} />
+            <div className="enroll-command-actions"><Button size="small" danger disabled={!uninstallAllCommand}
+              onClick={() => void copyText(uninstallAllCommand, "全部卸载命令")}>复制命令</Button></div>
           </div>
         </div>
       </Modal>

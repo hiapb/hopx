@@ -30,6 +30,12 @@ lock_instance() {
   flock -n 9 || die '该节点实例正在安装或卸载，请稍后再试。'
 }
 
+lock_node_registry() {
+  install -d -m 0700 /run/hopx-node
+  exec 7>/run/hopx-node/registry.lock
+  flock -w 30 7 || die '本机正在安装或卸载 HopX 节点，请稍后重试。'
+}
+
 managed_tailscale=/var/lib/hopx-tailscale
 tailscale_repo_files=(
   /etc/apt/sources.list.d/tailscale.list
@@ -351,16 +357,65 @@ refresh_node_system() (
   fi
 )
 
+has_node_instances() {
+  local file
+  for file in /etc/systemd/system/hopx-node{,-*}.service; do
+    [[ ! -f $file ]] || return 0
+  done
+  return 1
+}
+
+remove_instance() {
+  local target=$1 file
+  instance=$target
+  instance_paths
+  [[ -f $unit ]] || die "找不到已安装的实例 $instance。"
+  lock_instance
+  [[ -f $unit ]] || die "实例 $instance 已卸载。"
+  systemctl disable --now "$service.service" >/dev/null 2>&1 || die "停止或禁用 $service.service 失败，请检查 systemd。"
+  if [[ -f /etc/systemd/system/hopx-tailscale@.path ]]; then
+    systemctl disable --now "hopx-tailscale@$service.path" >/dev/null 2>&1 || true
+  fi
+  ok '停止服务' "$service.service"
+  for file in "$dir" "$config" "${runner%/*}"; do
+    [[ ! -e $file && ! -L $file ]] || find "$file" -xdev -depth -delete
+  done
+  rm -f -- "$unit"
+  if id "$account" >/dev/null 2>&1; then
+    userdel "$account" >/dev/null 2>&1 || die "节点文件已删除，但服务账户 $account 未能清理。"
+  fi
+  ok '清理实例' "$instance"
+}
+
+cleanup_shared_node_files() {
+  has_node_instances && return 0
+  if [[ -d $managed_tailscale ]]; then cleanup_tailscale; fi
+  local unit
+  for unit in hopx-tailscale.service hopx-tailscale@.path hopx-tailscale-cleanup.service hopx-tailscale-cleanup.timer; do
+    systemctl disable --now "$unit" >/dev/null 2>&1 || true
+    rm -f -- "/etc/systemd/system/$unit"
+  done
+  rm -f -- /usr/local/bin/hopx-node-manage
+  systemctl daemon-reload
+  rmdir /run/hopx-node 2>/dev/null || true
+}
+
 manage() {
-  local operation=$1 file name response group state choice instance_name
+  local operation=$1 file name response group state choice instance_name all=false
   shift
   instance=''
   if (( $# > 0 )); then
-    [[ $operation == uninstall && $# == 2 && $1 == --instance && $2 =~ ^[a-z][a-z0-9-]{0,19}$ ]] ||
-      die '用法：hopx-node-manage uninstall [--instance 实例名]'
-    instance=$2
+    [[ $operation == uninstall ]] || die '用法：hopx-node-manage list | uninstall [--instance 实例名 | --all]'
+    if [[ $# == 2 && $1 == --instance && $2 =~ ^[a-z][a-z0-9-]{0,19}$ ]]; then
+      instance=$2
+    elif [[ $# == 1 && $1 == --all ]]; then
+      all=true
+    else
+      die '用法：hopx-node-manage uninstall [--instance 实例名 | --all]'
+    fi
   fi
   require_systemd
+  [[ $operation != uninstall ]] || lock_node_registry
   heading '本机节点'
   local -a installed=()
   for file in /etc/systemd/system/hopx-node{,-*}.service; do
@@ -380,10 +435,31 @@ manage() {
     printf '  %d) %-20s %s · %s\n' "${#installed[@]}" "$instance_name" "$state" "$group"
   done
   if (( ${#installed[@]} == 0 )); then
+    if [[ $operation == uninstall ]] && $all; then
+      notice '本机没有节点实例，将检查并清理遗留的 HopX 组网组件。'
+      read -r -p '  输入“全部”确认清理： ' response || return 0
+      [[ $response == '全部' ]] || { notice '已取消清理。'; return; }
+      cleanup_shared_node_files
+      ok '清理完成' 'HopX 共享管理组件已清理'
+      return
+    fi
     notice '本机没有已安装的 HopX 节点。'
     return
   fi
   [[ $operation == uninstall ]] || return 0
+  if $all; then
+    notice '将卸载本机全部 HopX 节点实例及其组网组件。'
+    read -r -p '  输入“全部”确认卸载： ' response || return 0
+    [[ $response == '全部' ]] || { notice '已取消卸载。'; return; }
+    for instance in "${installed[@]}"; do
+      remove_instance "$instance"
+    done
+    systemctl daemon-reload
+    cleanup_shared_node_files
+    ok '卸载完成' '本机全部 HopX 节点及不再使用的组网组件已清理'
+    notice '面板中的节点记录会保留为离线状态。'
+    return
+  fi
   if [[ -z $instance ]]; then
     read -r -p '  选择要卸载的实例编号（0 取消）：' choice || return 0
     [[ $choice =~ ^[0-9]{1,5}$ ]] || die '请输入列表中的编号。'
@@ -391,36 +467,31 @@ manage() {
     (( 10#$choice <= ${#installed[@]} )) || die '请输入列表中的编号。'
     instance=${installed[10#$choice-1]}
   fi
-  instance_paths
-  [[ -f $unit ]] || die "找不到已安装的实例 $instance。"
-  notice "将停止 $service，并清理 $dir、$config 和该实例的服务文件。"
-  read -r -p "  请输入实例名 $instance 确认卸载： " response || return 0
-  if [[ $response != "$instance" ]]; then notice '已取消卸载。'; return; fi
-  lock_instance
-  [[ -f $unit ]] || die "实例 $instance 已卸载。"
-  systemctl disable --now "$service.service" >/dev/null 2>&1 || die '停止或禁用服务失败，请检查 systemd。'
-  if [[ -f /etc/systemd/system/hopx-tailscale@.path ]]; then
-    systemctl disable --now "hopx-tailscale@$service.path" >/dev/null 2>&1
+  if ! [[ " ${installed[*]} " == *" $instance "* ]]; then
+    die "本机没有实例 $instance。"
   fi
-  ok '停止服务' "$service.service"
-  for file in "$dir" "$config" "${runner%/*}"; do
-    [[ ! -e $file && ! -L $file ]] || find "$file" -xdev -depth -delete
-  done
-  rm -f -- "$unit"
+  notice "将仅卸载实例 $instance，不影响本机其他 HopX 节点。"
+  read -r -p "  输入实例名 $instance 确认卸载： " response || return 0
+  if [[ $response != "$instance" ]]; then notice '已取消卸载。'; return; fi
+  remove_instance "$instance"
   systemctl daemon-reload
-  if [[ -d $managed_tailscale ]]; then systemctl start --no-block hopx-tailscale-cleanup.timer; fi
+  if has_node_instances; then
+    if [[ -d $managed_tailscale ]]; then systemctl start --no-block hopx-tailscale-cleanup.timer; fi
+  else
+    cleanup_shared_node_files
+  fi
   ok '卸载完成' "$instance"
-  notice '可在面板的设备组中移除对应节点记录。'
+  notice '面板中的节点记录会保留为离线状态。'
 }
 
 case "${1:-}" in
-  prepare-tailscale) prepare_tailscale; exit ;;
-  cleanup-tailscale) cleanup_tailscale; exit ;;
+  prepare-tailscale) lock_node_registry; prepare_tailscale; exit ;;
+  cleanup-tailscale) lock_node_registry; cleanup_tailscale; exit ;;
   refresh-system) [[ $# == 1 ]] || die '用法：node-install.sh refresh-system'; refresh_node_system; exit ;;
   list|uninstall) manage "$@"; exit ;;
   --help|-h)
     heading '节点管理'
-    printf '  list                          查看本机实例\n  uninstall [--instance 名称]  卸载节点实例\n  refresh-system                补装本机组网组件\n  PANEL_URL TOKEN [安装选项]    接入节点\n\n'
+    printf '  list                          查看本机实例\n  uninstall --instance 名称    卸载单个节点\n  uninstall --all               卸载本机全部 HopX 节点\n  refresh-system                补装本机组网组件\n  PANEL_URL TOKEN [安装选项]    接入节点\n\n'
     printf '  --tailscale                   启用 Tailscale 组网\n  --tailscale-port 端口         私网中继端口，默认 38473\n  --tailscale-auth-file 路径    从本机文件读取 Tailscale 短期密钥\n'
     printf '  --relay-auto                  自动识别出口公网 IP，优先监听 46666\n  --relay-port 端口             指定本机中继监听端口\n  --relay-address 主机:端口     自定义出口连接地址\n'
     exit ;;
@@ -515,6 +586,7 @@ tailscale_auth=''
 
 instance_paths
 heading "节点接入 · $instance"
+lock_node_registry
 ok '系统检查' "Linux $arch · systemd"
 lock_instance
 group_name=$(printf '%s' "$group_name" | tr -d '[:cntrl:]')

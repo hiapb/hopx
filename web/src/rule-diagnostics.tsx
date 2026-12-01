@@ -454,11 +454,13 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
               const target = index === trace.steps.length - 1;
               const destination = target && trace.target ? trace.target : nameFor(step, index, target);
               const source = index > 0 ? nameFor(trace.steps[index - 1], index - 1, false) : entryDisplayName(entry);
+              const title = managedLine && step.phase === "line_rtt" ? "端内延迟" : `${source} → ${destination}`;
+              const phase = managedLine && step.phase === "line_rtt" ? "端内往返" :
+                phaseLabels[managedLine && (step.phase === "direct_policy" || step.phase === "exit_connect") ? "route_unavailable" : step.phase ?? ""];
               return <li key={index} data-state={step.status}>
                 <span className="diagnostic-step-icon">{target ? <Crosshair size={16} /> : <GitBranch size={16} />}</span>
-                <div><strong>{source} → {destination}</strong>
-                  <small>{[!managedLine && transportLabel(step.transport),
-                    phaseLabels[managedLine && (step.phase === "direct_policy" || step.phase === "exit_connect") ? "route_unavailable" : step.phase ?? ""]].filter(Boolean).join(" · ") ||
+                <div><strong>{title}</strong>
+                  <small>{[!managedLine && transportLabel(step.transport), phase].filter(Boolean).join(" · ") ||
                     (step.status === "unknown" ? "未取得独立测量" : "等待上游链路")}</small></div>
                 <span className="diagnostic-step-result">
                   {probeValue(step)}
