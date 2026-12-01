@@ -326,7 +326,6 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
     : managedLine ? entryName || "线路" : step.groupId ? describePath([step.groupId]) : "第 " + (index + 1) + " 跳";
   const activeChoice = activeLane ? lanes.get(activeLane) : undefined;
   const backup = activeChoice?.lane === "backup";
-  const isUDP = activeChoice?.network === "udp";
   const totalLabel = "全程延迟";
   const segmentName = (item: Segment) => managedLine
     ? item.target ? "到目标延迟" : "端内延迟"
@@ -350,14 +349,6 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   const routed = !!trace && trace.steps.length > 1;
   const exitName = routed && !managedLine ? namedNode(trace.exitName) ||
     (lastGroup ? describePath([lastGroup]) : nameFor(trace.steps.at(-2)!, trace.steps.length - 2, false)) : "";
-  const split = trace?.total && trace.steps.length === 2;
-  const lineMetrics = split && trace?.total ? [
-    { label: managedLine ? "端内延迟" : "入口到出口",
-      description: ["链路往返", !managedLine && transportLabel(trace.steps[0].transport)].filter(Boolean).join(" · "), step: trace.steps[0] },
-    { label: managedLine ? "到目标延迟" : "出口到目标", description: isUDP ? "UDP 回包" : "TCP 建连", step: trace.steps[1] },
-    { label: totalLabel, description: "两段延迟相加", step: trace.total },
-  ] : [];
-
   return (
     <Modal open title={<span className="diagnostic-title"><span className="dialog-title-icon"><Activity size={19} aria-hidden="true" /></span>规则诊断</span>} width={840}
       className="rule-diagnostics" onCancel={onClose}
@@ -439,9 +430,9 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
       </div>}
 
       {range === "live" && live && (
-        <section className="diagnostic-section" aria-label={split ? "分段探测" : "逐跳探测"}>
+        <section className="diagnostic-section" aria-label="链路探测">
           <div className="diagnostic-section-head">
-            <h3><Route size={17} />{split ? "分段探测" : "逐跳探测"}</h3><span className="muted">{path}</span>
+            <h3><Route size={17} />链路探测</h3><span className="muted">{path}</span>
           </div>
           {traces.length > 1 && <div className="diagnostic-attempts">
             {traces.map((sample, index) => (
@@ -454,15 +445,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
             {exitName && <div><dt>出口</dt><dd>{exitName}</dd></div>}
             {trace.target && <div><dt>目标</dt><dd className="mono">{trace.target}</dd></div>}
           </dl>}
-          {split ? <>
-            <div className="diagnostic-metrics diagnostic-line-metrics">
-              {lineMetrics.map(({ label, description, step }) => (
-                <div key={label} data-state={step.status}>
-                  <span>{label}</span><strong>{probeValue(step, step === trace.total)}</strong><small>{description}</small>
-                </div>
-              ))}
-            </div>
-          </> : trace && entry ? <><ol className="diagnostic-steps">
+          {trace && entry ? <><ol className="diagnostic-steps">
             <li data-state="ok">
               <span className="diagnostic-step-icon"><Server size={16} /></span>
               <div><strong className="diagnostic-node-name"><NodeFlag node={entry} />{entryDisplayName(entry)}</strong><small>探测起点</small></div>
@@ -483,7 +466,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
               </li>;
             })}
           </ol>{trace.total && <div className="diagnostic-total">
-            <div className="diagnostic-section-head"><span>{totalLabel} · 各段相加</span><strong>{probeValue(trace.total, true)}</strong></div>
+            <div className="diagnostic-section-head"><span>总延迟</span><strong>{probeValue(trace.total, true)}</strong></div>
           </div>}
           </> : <p className="diagnostic-empty">当前没有可探测的出站路径。</p>}
         </section>

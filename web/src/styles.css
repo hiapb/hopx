@@ -1923,9 +1923,6 @@ button.diagnostic-entry-choice:hover { border-color: var(--accent); }
 .diagnostic-metrics div + div { border-inline-start: 1px solid var(--line); }
 .diagnostic-metrics span, .diagnostic-caption { color: var(--muted); font-size: 11px; }
 .diagnostic-metrics strong { font-size: clamp(15px, 3vw, 23px); font-weight: 660; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.diagnostic-line-metrics small { color: var(--muted); font-size: 11px; }
-.diagnostic-line-metrics [data-state="failed"] strong { color: var(--error); }
-.diagnostic-line-metrics [data-state="skipped"] strong, .diagnostic-line-metrics [data-state="unknown"] strong { color: var(--muted); }
 .diagnostic-route-identity {
   display: flex;
   flex-wrap: wrap;
