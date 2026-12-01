@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Alert, App, Button, Collapse, Form, Grid, Input, InputNumber, Radio, Select, Space, Spin, Tabs } from "antd";
-import { Activity, Plus, Trash2 } from "lucide-react";
+import { Activity, Network, Plus, Trash2 } from "lucide-react";
 import { api, useData } from "./api";
 import type { HomeLink } from "./api";
 import PaymentChannels from "./payment-channels";
@@ -145,6 +145,7 @@ for (const [kind, name] of gateways) {
 
 const sections = [
   { key: "site", label: "基本与权限", match: /^(name|registration|personalTunnels|hide|show|lookingGlass|diagnoseIP)/ },
+  { key: "mesh", label: "组网控制", match: /^$/ },
   { key: "diagnostics", label: "链路诊断", match: /^ruleProbeInterval$/ },
   { key: "announcement", label: "公告与推广", match: /^announcement$/ },
   { key: "payment", label: "支付", match: /^minRecharge$/ },
@@ -155,13 +156,62 @@ const sections = [
 type SettingsValues = Record<string, string | HomeLink[] | undefined> & { name?: string; homeLinks?: HomeLink[] };
 
 function restoreSettings(values: Record<string, string>): SettingsValues {
+  const { meshControlOrigin, meshControlStatus, ...other } = values;
   return {
     minRecharge: "100",
     ruleProbeInterval: "300",
     registrationVerification: values.registrationChallenge === "true" ? "arithmetic" : "off",
-    ...values,
+    ...other,
     homeLinks: JSON.parse(values.homeLinks || "[]") as HomeLink[],
   };
+}
+
+function MeshControlSettings({ origin, status, reload }: { origin: string; status: string; reload: () => Promise<unknown> }) {
+  const { message } = App.useApp();
+  const [saving, setSaving] = useState(false);
+  const [value, setValue] = useState(origin);
+  const readonly = status === "external" || status === "unsupported";
+  const dirty = value.trim() !== origin;
+  const label = status === "running" ? "本机服务运行中"
+    : status === "unavailable" ? "服务暂未就绪" : status === "external" ? "使用外部服务" : "未启用";
+
+  async function save() {
+    setSaving(true);
+    try {
+      await api("/admin/settings/mesh", "PUT", { origin: value });
+      await reload();
+      message.success("组网设置已保存");
+    } catch (error) {
+      message.error((error as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <section className="probe-settings mesh-settings" aria-labelledby="mesh-settings-title">
+    <header className="probe-settings-heading">
+      <span className="probe-settings-icon"><Network size={19} aria-hidden="true" /></span>
+      <div><h2 id="mesh-settings-title">组网控制</h2><p role="status">{label}</p></div>
+    </header>
+    <Form layout="vertical" onFinish={save}>
+      <Form.Item label="组网控制域名" htmlFor="mesh-control-origin"
+        extra="使用已反代到面板的 HTTPS 域名，并开启 Tailscale 协议升级转发。Cloudflare DNS 记录请设为仅 DNS。">
+        <Input id="mesh-control-origin" value={value} onChange={event => setValue(event.target.value)}
+          disabled={readonly || saving} placeholder="mesh.example.com" autoCapitalize="none" spellCheck={false} maxLength={300} />
+      </Form.Item>
+      {!!origin && dirty && <p className="mesh-settings-note">{value.trim()
+        ? "已入网节点仍使用原域名。请保留原域名的 HTTPS 和反代。"
+        : "清空后会停止组网控制服务，保留既有组网数据。依赖组网的线路可能受影响。"}</p>}
+      <div className="settings-footer">
+        <span role="status">{dirty ? "有未保存的修改" : ""}</span>
+        <Space>
+          <Button disabled={!dirty || saving} onClick={() => setValue(origin)}>还原</Button>
+          <Button type="primary" htmlType="submit" loading={saving}
+            disabled={readonly || !dirty && status !== "unavailable"}>{!dirty && status === "unavailable" ? "重试启动" : "保存设置"}</Button>
+        </Space>
+      </div>
+    </Form>
+  </section>;
 }
 
 export default function Settings({ refresh, initialSection }: { refresh: () => Promise<void>; initialSection: string | null }) {
@@ -255,7 +305,10 @@ export default function Settings({ refresh, initialSection }: { refresh: () => P
           <Tabs tabPosition={desktop ? "left" : "top"} className="settings-sections" activeKey={section} onChange={setSection} items={[
             ...sections.map(({ key, label, match }) => ({
               key, label,
-              children: section === key && <>
+              children: section === key && (key === "mesh"
+                ? <MeshControlSettings key={data.value!.meshControlOrigin} origin={data.value!.meshControlOrigin || ""}
+                  status={data.value!.meshControlStatus} reload={() => data.reload({ throwOnError: true })} />
+                : <>
               <Form form={form} layout="vertical" onFinish={save} onValuesChange={() => setDirty(true)}>
                 {key === "diagnostics" ? <section className="probe-settings" aria-labelledby="probe-settings-title">
                   <header className="probe-settings-heading">
@@ -321,7 +374,7 @@ export default function Settings({ refresh, initialSection }: { refresh: () => P
                 <h2 className="section-title" id="payment-channels-title">支付通道</h2>
                 <PaymentChannels />
               </section>}
-              </>,
+              </>),
             })),
           ]} />
         </div>

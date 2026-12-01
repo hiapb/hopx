@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -27,6 +28,11 @@ func MeshDomain(origin string) string {
 	}
 	digest := sha256.Sum256([]byte(origin))
 	return "hopx-" + hex.EncodeToString(digest[:8]) + ".internal"
+}
+
+func ProbeExitKey(hop Hop) string {
+	sum := sha256.Sum256([]byte(strconv.FormatInt(hop.GroupID, 10) + "\x00" + hop.Addr + "\x00" + hop.ReverseID + "\x00" + hop.Cert))
+	return hex.EncodeToString(sum[:8])
 }
 
 func ValidMeshKey(key string) bool {

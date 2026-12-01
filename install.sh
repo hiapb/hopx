@@ -17,7 +17,7 @@ compose() {
   local -a options=()
   project=$(getenv HOPX_COMPOSE_PROJECT)
   if [[ -n $project ]]; then options=(-p "$project"); fi
-  if [[ -s $workdir/data/mesh/config.yaml ]]; then
+  if [[ -s $workdir/data/mesh/config.yaml ]] && grep -q '^  headscale:' "$workdir/compose.yaml"; then
     options+=(--profile mesh)
     HOPX_MESH_BACKEND=http://headscale:8080
     HOPX_MESH_URL=$(mesh_origin)
@@ -37,52 +37,6 @@ valid_mesh_origin() {
   [[ $1 =~ ^https://([A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\])(:[0-9]{1,5})?$ ]]
 }
 
-configure_mesh() {
-  local public domain mesh="$workdir/data/mesh"
-  public=$(mesh_origin)
-  valid_mesh_origin "$public" || return 0
-  domain=$(printf '%s' "$public" | openssl dgst -sha256 | awk '{print "hopx-" substr($NF,1,16) ".internal"}')
-  install -d -m 0700 "$mesh"
-  cat > "$mesh/policy.next" <<'EOF'
-{
-  "tagOwners": {"tag:hopx": []},
-  "acls": [{"action": "accept", "proto": "tcp", "src": ["tag:hopx"], "dst": ["tag:hopx:38473-38504"]}]
-}
-EOF
-  cat > "$mesh/config.next" <<EOF
-server_url: "$public"
-listen_addr: 0.0.0.0:8080
-metrics_listen_addr: ""
-unix_socket: /data/mesh/headscale.sock
-unix_socket_permission: "0600"
-noise:
-  private_key_path: /data/mesh/noise.key
-prefixes:
-  v4: 100.64.0.0/10
-  v6: fd7a:115c:a1e0::/48
-database:
-  type: sqlite
-  sqlite:
-    path: /data/mesh/db.sqlite
-    write_ahead_log: true
-dns:
-  magic_dns: true
-  base_domain: "$domain"
-  override_local_dns: false
-policy:
-  mode: file
-  path: /data/mesh/policy.json
-derp:
-  server:
-    enabled: false
-  urls:
-    - https://controlplane.tailscale.com/derpmap/default
-  auto_update_enabled: true
-  update_frequency: 24h
-EOF
-  mv -f -- "$mesh/policy.next" "$mesh/policy.json"
-  mv -f -- "$mesh/config.next" "$mesh/config.yaml"
-}
 compose_project() {
   printf '%s' "$workdir" | openssl dgst -sha256 | awk '{print "hopx-" substr($NF,1,20)}'
 }
@@ -134,20 +88,6 @@ save_management_script() {
 access() {
   say "访问地址：$(getenv HOPX_PUBLIC_URL)"
   say "数据目录：$workdir/data"
-  local origin headers
-  origin=$(mesh_origin)
-  if [[ ! -s $workdir/data/mesh/config.yaml ]]; then
-    say '自动组网未启用。可在升级时用 HOPX_MESH_URL 指定可直连的 HTTPS 控制地址。'
-    return 0
-  fi
-  say "组网控制地址：$origin"
-  if command -v curl >/dev/null && headers=$(curl --proto '=https' -sS --max-time 6 -o /dev/null -D - "$origin/key?v=123" 2>/dev/null); then
-    if grep -Eiq '^cf-ray:' <<< "$headers"; then
-      say '组网控制地址经过 Cloudflare 代理。请用 HOPX_MESH_URL 指定 DNS only 的 HTTPS 地址，反代须支持 Tailscale 协议升级。'
-    elif ! grep -Eiq '^content-type: application/json([[:space:];]|$)' <<< "$headers"; then
-      say '公网组网控制接口未返回 Headscale 响应，请检查该地址的 HTTPS 反代。'
-    fi
-  fi
 }
 
 image_label() { printf 'hopx:%s' "$1"; }
@@ -283,9 +223,6 @@ install_service() (
   public=${public:-http://127.0.0.1:$port}
   local url_pattern='^https?://([A-Za-z0-9._-]+|\[[A-Fa-f0-9:]+\])(:[0-9]{1,5})?$'
   [[ $public =~ $url_pattern ]] || die '面板访问 URL 格式无效'
-  local mesh_override=${HOPX_MESH_URL:-}
-  mesh_override=${mesh_override%/}
-  [[ -z $mesh_override ]] || valid_mesh_origin "$mesh_override" || die '组网控制地址必须是 HTTPS 域名或 IP，不能带路径。'
   if command -v lsof >/dev/null && lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
     die "端口 $port 已被占用"
   fi
@@ -334,10 +271,8 @@ HOPX_PORT=$port
 HOPX_HOST=$bind
 HOPX_ADMIN=$name
 HOPX_PUBLIC_URL=$public
-HOPX_MESH_URL=$mesh_override
 HOPX_PAYMENT_SECRET=$(secret 32)
 ENV
-  configure_mesh
   printf '%s' "$pass" | HOPX_ADMIN="$name" HOPX_PASSWORD= compose run --rm -T --no-deps hopx --init-admin
   mkdir -p "$(dirname -- "$state_file")"
   printf '%s\n' "$workdir" > "$state_file"
@@ -361,7 +296,7 @@ backup_archive() (
   [[ $key =~ ^[0-9a-f]{128}$ ]] || die '备份密钥格式无效'
   enc=${key:0:64}
   mac=${key:64:64}
-  if [[ -s $workdir/data/mesh/config.yaml && -s $workdir/data/mesh/db.sqlite ]]; then
+  if [[ -s $workdir/data/mesh/db.sqlite && -s $workdir/data/mesh/noise.key ]]; then
     mesh_flags=(--backup-mesh "$snapshot.mesh")
     members+=(mesh.db mesh.noise)
   fi
@@ -387,18 +322,27 @@ backup_archive() (
 )
 
 restore_mesh() {
-  local backup=$1 previous=${2:-} file
+  local backup=$1 previous=${2:-} file origin
   if [[ -s $backup/mesh.db && -s $backup/mesh.noise ]]; then
     install -d -m 0700 "$workdir/data/mesh"
     install -m 0600 "$backup/mesh.db" "$workdir/data/mesh/db.sqlite"
     install -m 0600 "$backup/mesh.noise" "$workdir/data/mesh/noise.key"
+    origin=$(sed -n 's/^HOPX_MESH_URL=//p' "$backup/env" | head -n 1)
+    if [[ -z $origin ]]; then origin=$(sed -n 's/^HOPX_PUBLIC_URL=//p' "$backup/env" | head -n 1); fi
+    if valid_mesh_origin "${origin%/}"; then
+      printf '%s\n' "${origin%/}" > "$workdir/data/mesh/legacy-origin"
+    fi
   elif [[ -n $previous && -s $previous/db.sqlite ]]; then
     install -d -m 0700 "$workdir/data/mesh"
     for file in db.sqlite db.sqlite-wal noise.key; do
       if [[ -f $previous/$file ]]; then install -m 0600 "$previous/$file" "$workdir/data/mesh/$file"; fi
     done
   fi
-  configure_mesh
+  if [[ -n $previous && -d $workdir/data/mesh ]] && grep -q '^  headscale:' "$workdir/compose.yaml"; then
+    for file in config.yaml policy.json; do
+      if [[ -f $previous/$file ]]; then install -m 0600 "$previous/$file" "$workdir/data/mesh/$file"; fi
+    done
+  fi
 }
 
 restore_archive() (
@@ -517,7 +461,7 @@ restore_archive() (
   mkdir "$workdir/data"
   cp -- "$tmp/hopx.db" "$workdir/data/hopx.db"
   cp -- "$tmp/release.pem" "$workdir/keys/release.pem"
-  if grep -q '^  headscale:' "$workdir/compose.yaml"; then restore_mesh "$tmp" "$saved/data/mesh"; fi
+  restore_mesh "$tmp" "$saved/data/mesh"
   if ! compose up -d --wait --wait-timeout 100; then
     compose stop
     mv -- "$workdir/data" "$saved/failed-data"
@@ -540,9 +484,6 @@ upgrade_service() (
   instance
   local source source_checkout source_tmp version image previous staged node_version='' arch script
   local publish_nodes=true
-  local mesh_override=${HOPX_MESH_URL:-}
-  mesh_override=${mesh_override%/}
-  [[ -z $mesh_override ]] || valid_mesh_origin "$mesh_override" || die '组网控制地址必须使用 HTTPS 且不能带路径。'
   version=$(get_version)
   image=$(image_label "$version")
   previous=$(getenv HOPX_IMAGE)
@@ -577,25 +518,26 @@ upgrade_service() (
   fi
   cp -- "$workdir/.env" "$workdir/.env.previous"
   cp -- "$workdir/compose.yaml" "$workdir/compose.yaml.previous"
-  if [[ -s $workdir/data/mesh/config.yaml ]]; then
-    cp -- "$workdir/data/mesh/config.yaml" "$source_tmp/mesh-config.previous"
+  local -a compose_flags=()
+  local mesh_takeover=false
+  if grep -q '^  headscale:' "$workdir/compose.yaml" && ! grep -q '^  headscale:' "$source/compose.yaml"; then
+    # Stop the old writer before the panel opens the same Headscale database.
+    if [[ -s $workdir/data/mesh/config.yaml ]]; then
+      if [[ -n $(compose ps --status running -q headscale) ]]; then mesh_takeover=true; fi
+      compose stop headscale
+    fi
+    compose_flags=(--remove-orphans)
   fi
   cp -- "$source/compose.yaml" "$workdir/compose.yaml"
   awk -v image="$image" '/^HOPX_IMAGE=/{print "HOPX_IMAGE=" image;next}!/^HOPX_PASSWORD=/' "$workdir/.env.previous" > "$workdir/.env"
-  if [[ -n $mesh_override ]]; then
-    awk '!/^HOPX_MESH_URL=/' "$workdir/.env" > "$source_tmp/env.mesh"
-    printf 'HOPX_MESH_URL=%s\n' "$mesh_override" >> "$source_tmp/env.mesh"
-    cp -- "$source_tmp/env.mesh" "$workdir/.env"
-  fi
-  configure_mesh
-  if ! HOPX_PASSWORD= compose up -d --wait --wait-timeout 100; then
-    if [[ -f $source_tmp/mesh-config.previous ]]; then
-      cp -- "$source_tmp/mesh-config.previous" "$workdir/data/mesh/config.yaml"
-    elif [[ -s $workdir/data/mesh/config.yaml ]]; then
-      compose stop headscale || true
-      compose rm -f headscale || true
-      mv -- "$workdir/data/mesh/config.yaml" "$workdir/data/mesh/config.disabled"
-    fi
+  if ! HOPX_PASSWORD= compose up -d --wait --wait-timeout 100 ${compose_flags[@]+"${compose_flags[@]}"} ||
+     { $mesh_takeover && ! compose exec -T hopx sh -c '
+        for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+          wget -q -T 2 -O /dev/null http://127.0.0.1:38471/api/mesh-control && exit 0
+          sleep 1
+        done
+        exit 1' </dev/null; }; then
+    compose stop hopx || true
     mv -- "$workdir/.env.previous" "$workdir/.env"
     mv -- "$workdir/compose.yaml.previous" "$workdir/compose.yaml"
     compose up -d --wait --wait-timeout 100

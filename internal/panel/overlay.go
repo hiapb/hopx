@@ -175,7 +175,7 @@ func (s *Server) overlayCatalog(w http.ResponseWriter, r *http.Request, _ User) 
 	groupOptions = slices.DeleteFunc(groupOptions, func(g groupOption) bool {
 		return g.Kind == "monitor" && !boundGroups[g.ID] && g.Nodes == 0
 	})
-	respond(w, 200, map[string]any{"lines": lines, "groups": groupOptions, "devices": options, "autoJoin": s.mesh != nil})
+	respond(w, 200, map[string]any{"lines": lines, "groups": groupOptions, "devices": options, "autoJoin": s.currentMesh() != nil})
 }
 
 func overlayGroupRole(kind, role string) bool {

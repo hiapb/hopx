@@ -129,6 +129,13 @@ func (s *Session) FirstAddress() string {
 
 func (s *Session) HopCount() int { return len(s.groups) }
 
+func (s *Session) ProbeExitKey() string {
+	if len(s.groups) == 0 {
+		return ""
+	}
+	return wire.ProbeExitKey(s.groups[len(s.groups)-1].hop)
+}
+
 func (s *Session) ProbeTCP(ctx context.Context, addr string) (wire.RouteTrace, error) {
 	trace := wire.RouteTrace{Hops: len(s.groups)}
 	conn, err := s.dial(ctx, "tcp", addr, &trace, "", nil, nil)

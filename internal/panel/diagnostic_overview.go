@@ -33,21 +33,25 @@ type probeOverviewRow struct {
 }
 
 type probeOverviewJob struct {
-	row       probeOverviewRow
-	device    int64
-	source    string
-	revision  string
-	exitNames map[int64]string
-	allPaths  bool
-	expected  int
+	row        probeOverviewRow
+	device     int64
+	source     string
+	revision   string
+	exitNames  map[int64]string
+	routeNames map[string]string
+	udpProbe   bool
+	allPaths   bool
+	expected   int
 }
 
-func (s *Server) probeOverviewJob(entry entryDiagnostic, device wire.Device, forward wire.Forward, revision string, sharedTLS, allPaths bool) probeOverviewJob {
+func (s *Server) probeOverviewJob(entry entryDiagnostic, device wire.Device, forward wire.Forward, revision string, sharedTLS, allPaths, udpProbe bool, names map[string]string) probeOverviewJob {
 	status := entry.Status
 	if status == "running" {
 		switch {
 		case sharedTLS:
 			status = "unsupported"
+		case forward.Protocol == "udp" && !udpProbe:
+			status = "no_probe"
 		case !device.AcceptLinkProbe:
 			status = "upgrade"
 		default:
@@ -55,9 +59,12 @@ func (s *Server) probeOverviewJob(entry entryDiagnostic, device wire.Device, for
 		}
 	}
 	job := probeOverviewJob{row: probeOverviewRow{Number: entry.Number, Name: entry.Name, Region: entry.Region, CountryCode: entry.CountryCode, Status: status},
-		device: device.ID, source: device.ProbeHistorySource, revision: revision, allPaths: allPaths}
+		device: device.ID, source: device.ProbeHistorySource, revision: revision, allPaths: allPaths, udpProbe: udpProbe}
 	if status != "pending" {
 		return job
+	}
+	if allPaths {
+		job.routeNames = probeRouteNames(forward, names)
 	}
 	if allPaths && forward.UsesOverlay() {
 		job.exitNames = make(map[int64]string)
@@ -66,15 +73,15 @@ func (s *Server) probeOverviewJob(entry entryDiagnostic, device wire.Device, for
 		}
 	}
 	for _, network := range []string{"tcp", "udp"} {
-		if forward.Protocol != network && forward.Protocol != "both" {
+		if (forward.Protocol != network && forward.Protocol != "both") || (network == "udp" && !udpProbe) {
 			continue
 		}
 		paths := 1
-		if allPaths && (network == "tcp" || forward.UDPProbe) && !(network == "tcp" && forward.HAProxy) {
+		if allPaths && !(network == "tcp" && forward.HAProxy) {
 			paths = max(1, len(forward.Routes))
 		}
 		if len(forward.BackupPath) > 0 && !(network == "tcp" && forward.HAProxy) {
-			if allPaths && (network == "tcp" || forward.UDPProbe) {
+			if allPaths {
 				paths += max(1, len(forward.Backup))
 			} else {
 				paths++
@@ -186,7 +193,7 @@ func overviewMeasurements(targets []string, job probeOverviewJob, result wire.Di
 					status, latency, precise = "unmeasured", 0, 0
 				}
 				measurements = append(measurements, wire.ProbeMeasurement{Network: lane.Network, Lane: lane.Lane,
-					Target: target, Exit: trace.Exit, Status: status, LatencyMS: latency, LatencyUS: precise})
+					Target: target, Exit: trace.Exit, ExitKey: trace.ExitKey, Status: status, LatencyMS: latency, LatencyUS: precise})
 			}
 		}
 	}
@@ -197,15 +204,21 @@ func overviewMeasurements(targets []string, job probeOverviewJob, result wire.Di
 	}
 	seen := make(map[probeKey]bool, len(measurements))
 	for _, measurement := range measurements {
-		if !slices.Contains([]string{"tcp", "udp"}, measurement.Network) || !slices.Contains([]string{"primary", "backup"}, measurement.Lane) ||
+		if !slices.Contains([]string{"tcp", "udp"}, measurement.Network) || (measurement.Network == "udp" && !job.udpProbe) ||
+			!slices.Contains([]string{"primary", "backup"}, measurement.Lane) ||
 			measurement.Target < 0 || measurement.Target >= len(targets) || measurement.Path < 0 || measurement.Path > wire.MaxProbeMeasurements ||
+			len(measurement.ExitKey) > 16 ||
 			measurement.LatencyMS < 0 || measurement.LatencyMS > 6000 ||
 			!validProbePrecision(measurement.LatencyMS, measurement.LatencyUS) ||
 			!slices.Contains([]string{"ok", "timeout", "failed", "unavailable", "unmeasured", "restricted", "busy", "not_run"}, measurement.Status) {
 			continue
 		}
 		exitName := job.exitNames[measurement.Exit]
+		if exitName == "" {
+			exitName = job.routeNames[measurement.ExitKey]
+		}
 		measurement.Exit = 0
+		measurement.ExitKey = ""
 		if !job.allPaths {
 			measurement.Path = 0
 		}

@@ -12,7 +12,7 @@ import { relayModeLabel } from "./relay-protocols";
 import TrafficRatio from "./traffic-ratio";
 
 type Step = { groupId?: number; transport?: string; overlayMode?: string; status: string; phase?: string; latencyMs: number; latencyUs?: number; timedOut?: boolean };
-type Trace = { steps: Step[]; target?: string; total?: Step; exit?: number };
+type Trace = { steps: Step[]; target?: string; total?: Step; exit?: number; exitName?: string };
 type Link = { network: string; lane: string; measuresTarget: boolean; traces: Trace[] | null };
 type Exit = { id: number; name: string; backup?: boolean };
 type LegacyRoute = { status: string; latencyMs: number; trace?: { reached: number; hops: number } };
@@ -77,8 +77,8 @@ const phaseLabels: Record<string, string> = {
   route_unavailable: "线路暂不可用", exit_connect: "连接出口",
 };
 
-const laneKey = (link: LaneChoice) => [link.network, link.lane, link.measurement ?? ""].join("-");
-const laneLabel = (link: LaneChoice) => link.network.toUpperCase() + (link.lane === "backup" ? " · 备用" : " · 主链路") + (link.measurement === "legacy" ? " · 旧版采样" : "");
+const laneKey = (link: LaneChoice) => [link.network, link.lane].join("-");
+const laneLabel = (link: LaneChoice) => link.network.toUpperCase() + (link.lane === "backup" ? " · 备用" : " · 主链路");
 const segmentKey = (step: Segment) => [step.index, step.groupId, step.transport, step.target].join("-");
 const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" });
 const calendar = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -118,7 +118,7 @@ function pointLabel(point: Point) {
 const transportLabel = (transport?: string) => transport === "dtls" ? "DTLS" : transport === "reverse" ? "反向 TLS" : transport ? relayModeLabel(transport) : "";
 const overlayModeLabel: Record<string, string> = { direct: "Tailscale 直连", "peer-relay": "Tailscale Peer Relay", derp: "Tailscale DERP" };
 const entryDisplayName = (node: Entry) => nodeDisplayName(node, `入口 ${node.number}`);
-const exitLabel = (exit: Exit) => `${exit.name || "出口"} · ${exit.id}${exit.backup ? " · 备用" : ""}`;
+const exitLabel = (exit: Exit) => `${exit.name || `出口 #${exit.id}`}${exit.backup ? " · 备用" : ""}`;
 const probeValue = (step: Step) => step.status === "ok" ? probeLatency(step.latencyMs, step.latencyUs)
   : step.status === "failed" ? step.timedOut ? "超时" : "失败" : step.status === "skipped" ? "未到达" : "未测量";
 
@@ -221,6 +221,9 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   const statusBusy = (!status || snapshot?.revision !== revision) && !liveError;
   const liveRange = range === "live";
   const busy = liveRange && (statusBusy || !!probeStage);
+  const network = rule.effectiveNetwork || rule.protocol;
+  const udpEnabled = !!rule.udpProbe && (network === "udp" || network === "both");
+  const noProbe = network === "udp" && !udpEnabled;
 
   useEffect(() => {
     const request = new AbortController();
@@ -238,7 +241,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   }, [rule.id, page, revision, statusKey]);
 
   useEffect(() => {
-    if (!liveRange || !selectedNumber || selected?.status !== "running" || snapshot?.revision !== revision) {
+    if (noProbe || !liveRange || !selectedNumber || selected?.status !== "running" || snapshot?.revision !== revision) {
       setProbeStage(undefined);
       return;
     }
@@ -260,10 +263,10 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
       .catch((error: Error) => { if (!request.signal.aborted) setLiveError(error.message); })
       .finally(() => { if (!request.signal.aborted) setProbeStage(undefined); });
     return () => request.abort();
-  }, [rule.id, page, revision, status?.page, snapshot, selectedNumber, historySource, selected?.status, liveRange, exit]);
+  }, [rule.id, page, revision, status?.page, snapshot, selectedNumber, historySource, selected?.status, liveRange, exit, noProbe]);
 
   useEffect(() => {
-    if (!historySource) {
+    if (!historySource || noProbe) {
       setHistoryBusy(false);
       return;
     }
@@ -296,35 +299,44 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
       request.abort();
       window.clearTimeout(timer);
     };
-  }, [rule.id, range, historySource, historyKey, liveRange ? checkedAt : 0]);
+  }, [rule.id, range, historySource, historyKey, liveRange ? checkedAt : 0, noProbe]);
 
   const managedLine = entryGroup?.kind === "overlay";
-  const liveLinks = (entry?.links ?? []).filter(link => !exit || !!link.traces?.length).map(link => {
-    const measured = link.traces?.find(trace => trace.total);
-    const measurement = measured ? (measured.steps.length > 2 ? "chain" : managedLine ? "line" : "split") : managedLine ? "legacy" : undefined;
-    return { ...link, measurement };
+  const liveLinks = (entry?.links ?? []).filter(link => {
+    return (link.network !== "udp" || udpEnabled && link.measuresTarget) && (!exit || !!link.traces?.length);
   });
   const lanes = new Map<string, LaneChoice>();
-  for (const link of [...liveLinks, ...(history?.lanes ?? [])]) lanes.set(laneKey(link), link);
+  const historyLanes = new Map<string, Lane>();
+  for (const link of history?.lanes ?? []) {
+    if (link.measurement === "legacy" || link.network === "udp" && !udpEnabled) continue;
+    const key = laneKey(link);
+    const previous = historyLanes.get(key);
+    if (!previous || !previous.measurement && link.measurement || previous.measurement && link.measurement && link.attempts > previous.attempts) {
+      historyLanes.set(key, link);
+    }
+  }
+  for (const link of [...liveLinks, ...historyLanes.values()]) lanes.set(laneKey(link), link);
   const activeLane = selectedLane && lanes.has(selectedLane) ? selectedLane
     : liveLinks.length && liveRange ? laneKey(liveLinks[0]) : lanes.keys().next().value;
   const live = liveLinks.find(link => laneKey(link) === activeLane);
-  const summary = history?.lanes.find(link => laneKey(link) === activeLane);
+  const summary = activeLane ? historyLanes.get(activeLane) : undefined;
   const segment = summary?.segments?.find(item => segmentKey(item) === selectedSegment);
   const traces = live?.traces ?? [];
   const trace = traces[attempt] ?? traces[0];
   const stats = segment ?? summary;
   const points = segment?.points ?? summary?.points ?? history?.points;
-  const network = rule.effectiveNetwork || rule.protocol;
   const entryName = result?.entry || entryGroup?.name;
   const showPathDetails = showTransport || !managedLine;
-  const header = [rule.tlsSharedPort || rule.port, network === "both" ? "TCP + UDP" : network.toUpperCase()].filter(Boolean).join(" · ");
+  const probeNetwork = noProbe ? "" : network === "both" ? udpEnabled ? "TCP + UDP" : "TCP" : network.toUpperCase();
+  const header = [rule.tlsSharedPort || rule.port, probeNetwork].filter(Boolean).join(" · ");
   const nameFor = (step: { groupId?: number }, index: number, target: boolean) => target ? "目标地址"
     : !showPathDetails ? "出口" : step.groupId ? describePath([step.groupId]) : "第 " + (index + 1) + " 跳";
   const activeChoice = activeLane ? lanes.get(activeLane) : undefined;
   const backup = activeChoice?.lane === "backup";
   const isUDP = activeChoice?.network === "udp";
-  const totalLabel = isUDP ? "整条规则回包" : "整条规则建连";
+  const totalLabel = isUDP ? "全程回包耗时" : "全程建连耗时";
+  const timingNote = isUDP ? "全程耗时从入口发起探测计时，包含传输握手、转发和目标回包。"
+    : "全程耗时从入口发起连接计时，包含中继建连、传输握手和连接目标。各段独立测量。";
   const historyLabel = ["line", "split", "chain"].includes(summary?.measurement ?? "") ? totalLabel : "端到端";
   const segmentName = (item: Segment) => summary?.measurement === "line"
     ? item.target ? "出口到目标" : "端内延迟"
@@ -344,38 +356,43 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
     failedStep ? timedOut || "链路未接通" : lastStep?.status === "unknown" ? "目标未测量" : lastStep?.status === "ok" ? "链路已接通"
       : trace.steps[0]?.phase === "direct_policy" || trace.steps[0]?.phase === "route_unavailable" ? "线路暂不可用" : "暂无探测结果";
   const actualExit = trace?.exit && selected?.exits?.find(item => item.id === trace.exit);
+  const pathGroups = configuredPath?.length ? configuredPath : currentPath;
+  const lastGroup = pathGroups?.at(-1);
+  const routed = !!trace && trace.steps.length > 1;
+  const exitName = routed ? trace.exitName || (actualExit ? actualExit.name : "") ||
+    (managedLine ? "出口" : lastGroup ? describePath([lastGroup]) : nameFor(trace.steps.at(-2)!, trace.steps.length - 2, false)) : "";
   const split = trace?.total && trace.steps.length === 2;
   const lineMetrics = split && trace?.total ? [
     { label: managedLine ? "端内延迟" : "入口到出口",
       description: ["链路往返", showPathDetails && (overlayModeLabel[trace.steps[0].overlayMode ?? ""] || transportLabel(trace.steps[0].transport))].filter(Boolean).join(" · "), step: trace.steps[0] },
     { label: "出口到目标", description: isUDP ? "UDP 回包" : "TCP 建连", step: trace.steps[1] },
-    { label: totalLabel, description: "入口经出口到目标", step: trace.total },
+    { label: totalLabel, description: "实际连接计时", step: trace.total },
   ] : [];
 
   return (
     <Modal open title={<span className="diagnostic-title"><span className="dialog-title-icon"><Activity size={19} aria-hidden="true" /></span>规则诊断</span>} width={840}
       className="rule-diagnostics" onCancel={onClose}
       footer={<><Button onClick={onClose}>关闭</Button>
-        <Button icon={<Radar size={15} aria-hidden="true" />} onClick={onProbeLatency}>延迟探测</Button></>}>
+        <Button icon={<Radar size={15} aria-hidden="true" />} disabled={noProbe} onClick={onProbeLatency}>延迟探测</Button></>}>
       <div className="diagnostic-heading">
         <div><h2>{rule.name}</h2><p className="rule-group-label">
           {entryName && <span className="rule-group-label">{entryName}<TrafficRatio ratio={entryGroup?.ratio} /></span>}
           <span>{header}</span>
         </p></div>
-        <Button type="primary" icon={<RefreshCw size={15} />} loading={busy} onClick={() => {
+        <Button type="primary" icon={<RefreshCw size={15} />} loading={busy} disabled={noProbe} onClick={() => {
           setRange("live");
           setAttempt(0);
           setRevision(value => value + 1);
         }}><span aria-live="polite">{busy ? "探测中" : "立即探测"}</span></Button>
       </div>
 
-      <div className="diagnostic-toolbar">
+      {!noProbe && <div className="diagnostic-toolbar">
         <Segmented<TimeRange> aria-label="诊断时间范围" options={ranges} value={range} onChange={setRange} />
         <div className="diagnostic-sampling">
           {!!history?.interval && <span><Clock3 size={14} aria-hidden="true" />{history.interval / 60} 分钟采样间隔</span>}
           {history?.latest ? <span>上次收到样本 {timestamp(history.latest)}</span> : null}
         </div>
-      </div>
+      </div>}
 
       {liveError && range === "live" && <Alert type="error" showIcon message={liveError} />}
       {historyError && <Alert type="warning" showIcon message={historyError} />}
@@ -415,7 +432,6 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
                 setSelectedSegment(undefined);
                 setAttempt(0);
               }} />
-            {actualExit && !busy && <span className="muted">本次出口 {exitLabel(actualExit)}</span>}
           </div>}
           {liveRange && entry && <dl className="diagnostic-link-summary">
             <div><dt>节点心跳</dt><dd><span className={entry.online ? "diagnostic-dot online" : "diagnostic-dot"} />{entry.online ? "在线" : "离线"}</dd></div>
@@ -423,27 +439,26 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
           </dl>}
           {liveRange && !!result?.backupPath?.length && entry?.status === "running" && <div className="diagnostic-recent-routes">
             <span>最近实际转发</span>
-            {entry.recentRoutes?.length ? entry.recentRoutes.map(route => <Tag key={route.network}>
+            {entry.recentRoutes?.some(route => route.network !== "udp" || udpEnabled) ? entry.recentRoutes.filter(route => route.network !== "udp" || udpEnabled).map(route => <Tag key={route.network}>
               {route.network.toUpperCase()} · {route.backup ? "备用链路" : "主链路"} · {timestamp(route.at)}
             </Tag>) : <span className="muted">暂无连接记录</span>}
           </div>}
           {liveRange && entry?.applyError && <Alert type="error" showIcon message={entry.applyError} />}
           {result && !entry && <p className="diagnostic-empty">入口组尚未接入设备</p>}
           {liveRange && entry?.status === "running" && !busy && !entry.links?.length && <p className="diagnostic-empty">
-            {entry.primary ? <><Status status={entry.primary.status} />{probeLatency(entry.primary.latencyMs)} · 入口节点更新后可查看逐跳结果</>
+            {noProbe ? "当前规则未启用可用的探测方式。" : entry.primary ? <><Status status={entry.primary.status} />{probeLatency(entry.primary.latencyMs)}</>
               : !rule.enabled ? "启用规则后可探测链路。" : rule.tlsShared ? "共享 TLS 的目标链路在各 SNI 子规则中查看。" : "等待入口发回逐跳探测结果。"}
           </p>}
         </section>
 
-      <div className="diagnostic-lanes">
+      {lanes.size > 1 && <div className="diagnostic-lanes">
         {Array.from(lanes, ([key, lane]) => (
           <Button key={key} type={key === activeLane ? "primary" : "default"} size="small" aria-pressed={key === activeLane}
             onClick={() => { setSelectedLane(key); setSelectedSegment(undefined); setAttempt(0); }}>
-            {laneLabel(!lane.measurement && ["split", "chain"].some(measurement => lanes.has(laneKey({ ...lane, measurement })))
-              ? { ...lane, measurement: "legacy" } : lane)}
+            {laneLabel(lane)}
           </Button>
         ))}
-      </div>
+      </div>}
 
       {range === "live" && live && (
         <section className="diagnostic-section" aria-label={split ? "分段探测" : "逐跳探测"}>
@@ -456,6 +471,11 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
                 onClick={() => setAttempt(index)}>第 {index + 1} 次</Button>
             ))}
           </div>}
+          {trace && entry && <dl className="diagnostic-route-identity">
+            <div><dt>入口</dt><dd className="diagnostic-node-name"><NodeFlag node={entry} />{entryDisplayName(entry)}</dd></div>
+            {exitName && <div><dt>出口</dt><dd>{exitName}</dd></div>}
+            {trace.target && <div><dt>目标</dt><dd className="mono">{trace.target}</dd></div>}
+          </dl>}
           {split ? <>
             <div className="diagnostic-metrics diagnostic-line-metrics">
               {lineMetrics.map(({ label, description, step }) => (
@@ -464,7 +484,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
                 </div>
               ))}
             </div>
-            {trace.target && <p className="diagnostic-caption diagnostic-target">目标 <span className="mono">{trace.target}</span></p>}
+            <p className="diagnostic-caption">{timingNote}</p>
           </> : trace && entry ? <><ol className="diagnostic-steps">
             <li data-state="ok">
               <span className="diagnostic-step-icon"><Server size={16} /></span>
@@ -485,12 +505,15 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
                 </span>
               </li>;
             })}
-          </ol>{trace.total && <div className="diagnostic-section-head diagnostic-caption"><span>{totalLabel}</span><strong>{probeValue(trace.total)}</strong></div>}
+          </ol>{trace.total && <div className="diagnostic-total">
+            <div className="diagnostic-section-head"><span>{totalLabel}</span><strong>{probeValue(trace.total)}</strong></div>
+            <p className="diagnostic-caption">{timingNote}</p>
+          </div>}
           </> : <p className="diagnostic-empty">当前没有可探测的出站路径。</p>}
         </section>
       )}
 
-      <section className="diagnostic-section diagnostic-history" aria-label="历史时间线">
+      {!noProbe && <section className="diagnostic-section diagnostic-history" aria-label="历史时间线">
         <div className="diagnostic-section-head">
           <h3><Activity size={17} />{range === "live" ? "最近 1 小时" : "历史时间线"}</h3>
           <div className="diagnostic-history-scope">
@@ -528,7 +551,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
         </> : !historyError && <p className="diagnostic-empty">{waitingHistory ? "正在读取样本" : "这个时间范围暂无探测样本。"}</p>}
         <p className="diagnostic-caption">样本保留 7 天。丢包率按有测量结果的探测统计。{(status?.total ?? 0) > 1 && "每台入口按同一间隔独立采样。"}
           {(selected?.exits?.length ?? 0) > 1 && "历史按入口统计，包含该入口采样时使用的各个出口。"}</p>
-      </section>
+      </section>}
     </Modal>
   );
 }

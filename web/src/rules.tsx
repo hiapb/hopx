@@ -1088,7 +1088,8 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
       {diagnosticRule && <RuleDiagnostics rule={diagnosticRule} entryGroup={groupsByID.get(diagnosticRule.entry)} showTransport={user.admin}
         describePath={describePath} renderPath={pathWithRatio}
         onProbeLatency={() => openProbeOverview(diagnosticRule)} onClose={() => setDiagnosticRule(undefined)} />}
-      {probeOverviewRule && <RuleProbeOverview rule={probeOverviewRule} onClose={() => setProbeOverviewRule(undefined)} />}
+      {probeOverviewRule && <RuleProbeOverview rule={probeOverviewRule} describePath={describePath}
+        managed={groupsByID.get(probeOverviewRule.entry)?.kind === "overlay"} onClose={() => setProbeOverviewRule(undefined)} />}
       <Drawer open={!!addressRule} title="入口连接地址" onClose={() => setAddressRule(undefined)}>
         {addressRule && <Space direction="vertical" style={{width:"100%"}}>
           {connectionAddresses(addressRule).map((address, index) => <div className="connection-address" key={index}>

@@ -258,7 +258,7 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	var overlayDiscovery sync.WaitGroup
 	role := wire.OverlayOff
 	var meshAvailable bool
-	var meshOrigin, meshDomain string
+	var meshDomain string
 	var previousTailscaleUse tailscaleUse
 	var nextTailscaleUseSync time.Time
 	defer func() {
@@ -674,16 +674,15 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 			engine.quota.apply(reply.QuotaGrants, reply.ClosedGrants)
 			nextRole := reply.OverlayRole
 			meshAvailable = reply.MeshAvailable
-			origin := ""
 			if meshAvailable {
-				origin = reply.MeshURL
-				if origin == "" {
-					origin = settings.Panel
+				meshDomain = reply.MeshDomain
+				if meshDomain == "" {
+					origin := reply.MeshURL
+					if origin == "" {
+						origin = settings.Panel
+					}
+					meshDomain = wire.MeshDomain(origin)
 				}
-			}
-			if origin != meshOrigin {
-				meshOrigin = origin
-				meshDomain = wire.MeshDomain(origin)
 			}
 			if nextRole == "" && settings.TailscalePort > 0 {
 				nextRole = wire.OverlayBoth // Compatibility with panels that do not assign roles.
@@ -1147,17 +1146,16 @@ type ruleProbeLane struct {
 func ruleProbeLanes(active *ruleRuntime) []ruleProbeLane {
 	var lanes []ruleProbeLane
 	for _, network := range []string{"tcp", "udp"} {
-		if active.rule.Protocol != network && active.rule.Protocol != "both" {
+		if (active.rule.Protocol != network && active.rule.Protocol != "both") || (network == "udp" && !active.rule.UDPProbe) {
 			continue
 		}
 		paths := active.primary
 		if network == "tcp" && active.rule.HAProxy {
 			paths = []*relay.Session{{}}
 		}
-		measuresTarget := network == "tcp" || active.rule.UDPProbe
-		lanes = append(lanes, ruleProbeLane{LinkProbe: wire.LinkProbe{Network: network, Lane: "primary", MeasuresTarget: measuresTarget}, paths: paths})
+		lanes = append(lanes, ruleProbeLane{LinkProbe: wire.LinkProbe{Network: network, Lane: "primary", MeasuresTarget: true}, paths: paths})
 		if len(active.rule.BackupPath) > 0 && !(network == "tcp" && active.rule.HAProxy) {
-			lanes = append(lanes, ruleProbeLane{LinkProbe: wire.LinkProbe{Network: network, Lane: "backup", MeasuresTarget: measuresTarget}, paths: active.backup})
+			lanes = append(lanes, ruleProbeLane{LinkProbe: wire.LinkProbe{Network: network, Lane: "backup", MeasuresTarget: true}, paths: active.backup})
 		}
 	}
 	return lanes
@@ -1194,6 +1192,7 @@ func probeRuleLinks(ctx context.Context, active *ruleRuntime, task wire.Diagnost
 				target := targets[targetOffset%uint64(len(targets))]
 				trace, err := probeRuleTarget(ctx, active, *lane, path, target)
 				if err == nil {
+					trace.ExitKey = path.ProbeExitKey()
 					lane.Traces = append(lane.Traces, trace)
 				}
 			}

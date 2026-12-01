@@ -29,6 +29,7 @@ type meshKey struct {
 
 type meshControl struct {
 	origin string
+	domain string
 	proxy  http.Handler
 	issue  func(context.Context) (string, error)
 	limit  *rate.Limiter
@@ -51,6 +52,7 @@ func openMesh(origin, backend string) (*meshControl, error) {
 		return nil, errors.New("invalid internal mesh backend")
 	}
 	proxy := &httputil.ReverseProxy{
+		Transport: &http.Transport{ResponseHeaderTimeout: 15 * time.Second, IdleConnTimeout: 30 * time.Second, MaxIdleConnsPerHost: 8},
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)
 			r.Out.Header.Del("Cookie")
@@ -60,16 +62,42 @@ func openMesh(origin, backend string) (*meshControl, error) {
 			http.Error(w, "mesh control temporarily unavailable", http.StatusBadGateway)
 		},
 	}
-	return &meshControl{origin: strings.TrimSuffix(origin, "/"), proxy: proxy, issue: issueMeshKey, limit: rate.NewLimiter(4, 32), keys: make(map[int64]meshKey)}, nil
+	return &meshControl{origin: strings.TrimSuffix(origin, "/"), domain: wire.MeshDomain(origin), proxy: proxy, issue: issueMeshKey, limit: rate.NewLimiter(4, 32), keys: make(map[int64]meshKey)}, nil
 }
 
-func (m *meshControl) controlURL(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) currentMesh() *meshControl {
+	if s.managedMesh != nil {
+		return s.managedMesh.current()
+	}
+	return s.mesh
+}
+
+func (s *Server) meshControlURL(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	m := s.currentMesh()
+	if m == nil {
+		http.Error(w, "mesh control temporarily unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = fmt.Fprintln(w, m.origin)
 }
 
+func (s *Server) meshProxy(w http.ResponseWriter, r *http.Request) {
+	m := s.currentMesh()
+	if m == nil {
+		http.Error(w, "mesh control temporarily unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	m.proxy.ServeHTTP(w, r)
+}
+
 func issueMeshKey(ctx context.Context) (string, error) {
-	command := exec.CommandContext(ctx, "/usr/local/bin/headscale", "--config", "/data/mesh/config.yaml",
+	return issueMeshKeyWithConfig(ctx, "/data/mesh/config.yaml")
+}
+
+func issueMeshKeyWithConfig(ctx context.Context, config string) (string, error) {
+	command := exec.CommandContext(ctx, "/usr/local/bin/headscale", "--config", config,
 		"preauthkeys", "create", "--tags", "tag:hopx", "--ephemeral", "--expiration", "90s", "--output", "json")
 	output, err := command.Output()
 	if err != nil {
@@ -105,7 +133,12 @@ func (s *Server) meshJoin(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusForbidden, "节点当前没有启用的组网线路")
 		return
 	}
-	key, err := s.mesh.joinKey(r.Context(), id)
+	mesh := s.currentMesh()
+	if mesh == nil {
+		fail(w, http.StatusServiceUnavailable, "组网授权服务暂不可用")
+		return
+	}
+	key, err := mesh.joinKey(r.Context(), id)
 	if err != nil {
 		fail(w, http.StatusServiceUnavailable, "组网授权服务暂不可用")
 		return

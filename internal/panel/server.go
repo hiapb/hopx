@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -59,6 +60,7 @@ type Server struct {
 	ui                 fs.FS
 	publicURL          string
 	mesh               *meshControl
+	managedMesh        *managedMesh
 	releaseDir         string
 	paymentSecret      string
 	mu                 sync.RWMutex
@@ -86,6 +88,7 @@ type Options struct {
 	Version                                                                  string
 	MeshBackend                                                              string
 	MeshURL                                                                  string
+	ManagedMesh                                                              bool
 	Database, AdminName, AdminPassword, PublicURL, ReleaseDir, PaymentSecret string
 	UI                                                                       fs.FS
 }
@@ -222,10 +225,16 @@ func Open(o Options) (*Server, error) {
 			slog.Warn("node country database unavailable", "error", err)
 		}
 	}
+	if o.ManagedMesh && mesh == nil {
+		s.managedMesh = newManagedMesh(s, filepath.Join(filepath.Dir(o.Database), "mesh"), o.MeshURL)
+	}
 	return s, nil
 }
 
 func (s *Server) Close() error {
+	if s.managedMesh != nil {
+		s.managedMesh.close()
+	}
 	err := s.db.Close()
 	if s.countryDB != nil {
 		err = errors.Join(err, s.countryDB.Close())
@@ -615,13 +624,11 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /api/register/challenge", s.makeChallenge)
 	m.HandleFunc("POST /api/node/register", s.registerNode)
 	m.HandleFunc("POST /api/node/sync", s.syncNode)
-	if s.mesh != nil {
-		m.HandleFunc("GET /api/mesh-control", s.mesh.controlURL)
-		m.Handle("GET /key", s.mesh.proxy)
-		m.Handle("POST /ts2021", s.mesh.proxy)
-		m.Handle("HEAD /machine/ping-response", s.mesh.proxy)
-		m.HandleFunc("POST /api/node/overlay-join", s.meshJoin)
-	}
+	m.HandleFunc("GET /api/mesh-control", s.meshControlURL)
+	m.HandleFunc("GET /key", s.meshProxy)
+	m.HandleFunc("POST /ts2021", s.meshProxy)
+	m.HandleFunc("HEAD /machine/ping-response", s.meshProxy)
+	m.HandleFunc("POST /api/node/overlay-join", s.meshJoin)
 	m.HandleFunc("POST /api/node/diagnostic", s.pollNodeDiagnostic)
 	m.HandleFunc("POST /api/node/bandwidth", s.updateNodeBandwidth)
 	m.HandleFunc("POST /api/payment/webhook", s.payment)
@@ -692,6 +699,7 @@ func (s *Server) Handler() http.Handler {
 	admin("PUT /api/admin/payment-channels/{channel}", s.paymentChannels)
 	admin("DELETE /api/admin/payment-channels/{channel}", s.paymentChannels)
 	admin("PUT /api/admin/settings", s.settings)
+	admin("PUT /api/admin/settings/mesh", s.updateMeshSettings)
 	admin("GET /api/admin/users", s.users)
 	admin("GET /api/admin/users/count", s.countUsers)
 	admin("POST /api/admin/users", s.users)
@@ -839,6 +847,9 @@ func browserOrigin(value string) *url.URL {
 
 func (s *Server) Maintenance(ctx context.Context) {
 	go s.monitorRuleLinks(ctx)
+	if s.managedMesh != nil {
+		go s.managedMesh.supervise(ctx)
+	}
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
 	for {

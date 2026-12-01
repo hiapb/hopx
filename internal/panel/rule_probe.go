@@ -30,7 +30,8 @@ func boundedProbeLinks(links []wire.LinkProbe, attempts int) []wire.LinkProbe {
 		}
 		seen[key] = true
 		for _, trace := range link.Traces {
-			if trace.Hops < 0 || trace.Hops > 8 || trace.Exit < 0 || len(trace.Steps) != trace.Hops+1 || len(trace.Target) > 300 {
+			if trace.Hops < 0 || trace.Hops > 8 || trace.Exit < 0 || len(trace.Steps) != trace.Hops+1 || len(trace.Target) > 300 ||
+				len(trace.ExitKey) > 16 || trace.ExitName != "" {
 				return nil
 			}
 			for _, step := range trace.Steps {
@@ -126,11 +127,11 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 	id := pathID(r)
 	var entry, interval int64
 	var serviceBlock string
-	var routeReady, enabled, sharedTLS bool
+	var routeReady, enabled, sharedTLS, udpProbe bool
 	err := s.db.QueryRowContext(r.Context(), `SELECT r.entry,`+ruleProbeIntervalSQL+`,`+ruleServiceBlockSQL+`,`+ruleRouteReadySQL+`,
-		coalesce(json_extract(r.json,'$.enabled'),0),coalesce(json_extract(r.json,'$.tlsShared'),0)
+		coalesce(json_extract(r.json,'$.enabled'),0),coalesce(json_extract(r.json,'$.tlsShared'),0),coalesce(json_extract(r.json,'$.udpProbe'),0)
 		FROM rules r JOIN users u ON u.id=r.owner WHERE r.id=? AND (r.owner=? OR ?)`, id, u.ID, u.Admin).
-		Scan(&entry, &interval, &serviceBlock, &routeReady, &enabled, &sharedTLS)
+		Scan(&entry, &interval, &serviceBlock, &routeReady, &enabled, &sharedTLS, &udpProbe)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(w, 404, "规则不存在")
 		return
@@ -153,6 +154,7 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 		return
 	}
 	hideTopology := !u.Admin && group.Kind == "overlay"
+	udpProbe = udpProbe && !group.Ingress.BlocksUDP()
 	source := r.URL.Query().Get("source")
 	if r.URL.Query().Has("source") {
 		if _, err := hex.DecodeString(source); err != nil || len(source) != 32 {
@@ -344,6 +346,9 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 			return
 		}
 		for _, link := range links {
+			if link.Network == "udp" && (!udpProbe || !link.MeasuresTarget) {
+				continue
+			}
 			measurement := ""
 			if slices.ContainsFunc(link.Traces, func(trace wire.RouteTrace) bool { return trace.Hops > 1 && trace.Total != nil }) {
 				measurement = "chain"

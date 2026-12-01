@@ -133,7 +133,7 @@ export default function OverlayLines() {
     });
     return <div className="overlay-paths">
       {needsControl && <Alert type="warning" showIcon message="自动入网控制服务未启用"
-        description="使用 Cloudflare 代理时，请为组网配置可直连的 HTTPS 控制域名。" />}
+        description={<a href="#/settings?section=mesh">前往站点设置配置组网控制域名</a>} />}
       {needsLogin && !catalog.value.autoJoin && <Alert type="info" showIcon message="请将待授权节点加入同一个 Tailscale 私网" />}
       {entryOptions.length > 1 && <label className="overlay-path-source"><span>入口机器</span><Select aria-label="查看入口链路" showSearch optionFilterProp="label"
         options={entryOptions} value={entry} onChange={value => setLinkEntries(current => ({ ...current, [line.id]: value }))} /></label>}

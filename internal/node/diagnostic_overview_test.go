@@ -16,8 +16,8 @@ func TestProbeOverviewMeasuresEveryTargetAndLane(t *testing.T) {
 		primary: []*relay.Session{{}}, backup: []*relay.Session{{}},
 	}
 	results := engine.probeAllRuleLinks(t.Context(), active, wire.DiagnosticTask{ProbeAll: true, ProbePaths: true})
-	if len(results) != 8 || len(engine.slots) != 0 {
-		t.Fatalf("expected both targets per lane and all slots released: %+v", results)
+	if len(results) != 4 || len(engine.slots) != 0 {
+		t.Fatalf("expected both targets per TCP lane and all slots released: %+v", results)
 	}
 	for _, result := range results {
 		want := "ok"
@@ -25,7 +25,7 @@ func TestProbeOverviewMeasuresEveryTargetAndLane(t *testing.T) {
 			want = "failed"
 		}
 		if result.Network == "udp" {
-			want = "unmeasured"
+			t.Errorf("UDP echo was disabled: %+v", result)
 		}
 		if result.Status != want {
 			t.Errorf("%+v, want %s", result, want)

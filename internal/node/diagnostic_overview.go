@@ -26,7 +26,7 @@ func (e *Engine) probeAllRuleLinks(ctx context.Context, active *ruleRuntime, tas
 	var results []wire.ProbeMeasurement
 	for _, lane := range ruleProbeLanes(active) {
 		pathCount := 1
-		if task.ProbePaths && lane.MeasuresTarget {
+		if task.ProbePaths {
 			pathCount = max(1, len(lane.paths))
 		}
 		checks := len(targets) * pathCount
@@ -37,13 +37,12 @@ func (e *Engine) probeAllRuleLinks(ctx context.Context, active *ruleRuntime, tas
 			switch {
 			case len(lane.paths) == 0:
 				measurement.Status = "unavailable"
-			case !lane.MeasuresTarget:
-				measurement.Status = "unmeasured"
 			default:
 				if !task.ProbePaths {
 					pathIndex = int((uint64(max(0, task.ProbeOffset)) + uint64(target)) % uint64(len(lane.paths)))
 				}
 				path := lane.paths[pathIndex]
+				measurement.ExitKey = path.ProbeExitKey()
 				if task.ProbePaths {
 					measurement.Exit = active.rule.Overlay[path.FirstAddress()].Device
 					if pathCount > 1 {

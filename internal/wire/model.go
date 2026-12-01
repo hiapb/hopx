@@ -381,6 +381,7 @@ type Sync struct {
 	OverlayRole       OverlayRole       `json:"overlayRole,omitempty"`
 	OverlayConfigured *bool             `json:"overlayConfigured,omitempty"`
 	MeshAvailable     bool              `json:"meshAvailable,omitempty"`
+	MeshDomain        string            `json:"meshDomain,omitempty"`
 	MeshURL           string            `json:"meshURL,omitempty"`
 	OverlayRevision   string            `json:"overlayRevision,omitempty"`
 	OverlayAccess     []OverlayAccess   `json:"overlayAccess,omitempty"`
@@ -501,6 +502,7 @@ type ProbeMeasurement struct {
 	Target    int    `json:"target"`
 	Path      int    `json:"path,omitempty"`
 	Exit      int64  `json:"exit,omitempty"`
+	ExitKey   string `json:"exitKey,omitempty"`
 	Status    string `json:"status"`
 	LatencyMS int64  `json:"latencyMs"`
 	LatencyUS int64  `json:"latencyUs,omitempty"`
@@ -588,12 +590,14 @@ type RouteDiagnostic struct {
 }
 
 type RouteTrace struct {
-	Reached int         `json:"reached"`
-	Hops    int         `json:"hops"`
-	Steps   []ProbeStep `json:"steps,omitempty"`
-	Target  string      `json:"target,omitempty"`
-	Total   *ProbeStep  `json:"total,omitempty"`
-	Exit    int64       `json:"exit,omitempty"`
+	Reached  int         `json:"reached"`
+	Hops     int         `json:"hops"`
+	Steps    []ProbeStep `json:"steps,omitempty"`
+	Target   string      `json:"target,omitempty"`
+	Total    *ProbeStep  `json:"total,omitempty"`
+	Exit     int64       `json:"exit,omitempty"`
+	ExitKey  string      `json:"exitKey,omitempty"`
+	ExitName string      `json:"exitName,omitempty"`
 }
 
 type LinkProbe struct {

@@ -309,6 +309,29 @@ type diagnosticExit struct {
 	Backup bool   `json:"backup,omitempty"`
 }
 
+func probeRouteNames(rule wire.Forward, names map[string]string) map[string]string {
+	if len(names) == 0 {
+		return nil
+	}
+	result := make(map[string]string)
+	for _, routes := range [][][]wire.Hop{rule.Routes, rule.Backup} {
+		for _, hops := range routes {
+			if len(hops) == 0 {
+				continue
+			}
+			hop := hops[len(hops)-1]
+			identity := hop.Cert
+			if hop.ReverseID != "" {
+				identity = hop.ReverseID
+			}
+			if name := names[identity]; name != "" {
+				result[wire.ProbeExitKey(hop)] = name
+			}
+		}
+	}
+	return result
+}
+
 func (s *Server) diagnosticExits(rule wire.Forward) []diagnosticExit {
 	var exits []diagnosticExit
 	s.mu.RLock()
@@ -384,7 +407,8 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 	})
 	if compiled {
 		forward := config.Rules[index]
-		compiled = rule.Enabled && ownerID == forward.Owner && slices.Equal(rule.Targets, forward.Targets) && slices.Equal(rule.Path, forward.Path)
+		compiled = rule.Enabled && ownerID == forward.Owner && rule.UDPProbe == forward.UDPProbe &&
+			slices.Equal(rule.Targets, forward.Targets) && slices.Equal(rule.Path, forward.Path)
 		if compiled {
 			rule.BackupPath = forward.BackupPath
 		}
@@ -409,6 +433,27 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 	showName := showTopology && group.Routing.StatusVisibility != "none" && (u.Admin || group.Owner == u.ID ||
 		(!group.HideStatus && group.Routing.StatusVisibility != "admin" && s.setting("showNodeStatus", "true") != "false"))
 	detailed, statusOnly := query.Get("detail") == "1", query.Get("status") == "1"
+	network := group.RuleNetwork(rule)
+	udpProbe := rule.UDPProbe && network != "tcp" && !group.Ingress.BlocksUDP()
+	noProbe := network == "udp" && !udpProbe
+	var exitNames map[string]string
+	var routeNames []map[string]string
+	if u.Admin && showName && (overview || !statusOnly) {
+		exitNames = make(map[string]string)
+		s.mu.RLock()
+		for _, device := range s.devices {
+			if device.RelayCert != "" {
+				exitNames[device.RelayCert] = device.Name
+			}
+			if device.ReverseID != "" {
+				exitNames[device.ReverseID] = device.Name
+			}
+		}
+		s.mu.RUnlock()
+		if !overview {
+			routeNames = make([]map[string]string, len(results))
+		}
+	}
 	selected, _ := strconv.Atoi(query.Get("node"))
 	source := query.Get("source")
 	if source != "" && (selected <= start || selected > end || devices[selected-1].ProbeHistorySource != source) {
@@ -454,7 +499,7 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		}
 		entry.Status = entryStatus(device, rule.Enabled, compiled && deviceCompiled, deviceConfig.Revision)
 		if overview {
-			overviewJobs = append(overviewJobs, s.probeOverviewJob(entry, device, forward, deviceConfig.Revision, rule.TLSShared, u.Admin && showName))
+			overviewJobs = append(overviewJobs, s.probeOverviewJob(entry, device, forward, deviceConfig.Revision, rule.TLSShared, u.Admin && showName, udpProbe, exitNames))
 			continue
 		}
 		out := &results[i]
@@ -469,6 +514,9 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		if out.Status == "failed" && u.Admin {
 			out.ApplyError = device.ApplyError
 		}
+		if routeNames != nil && (!query.Has("node") || number == selected) {
+			routeNames[i] = probeRouteNames(forward, exitNames)
+		}
 		revisions[i] = deviceConfig.Revision
 	}
 	if !statusOnly && !s.allowManualRuleProbe(w, u.ID) {
@@ -479,7 +527,7 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		return
 	}
 	var checks sync.WaitGroup
-	if !statusOnly {
+	if !statusOnly && !noProbe {
 		for i, device := range devices[start:end] {
 			out := &results[i]
 			if out.Status != "running" || query.Has("node") && selected != out.Number {
@@ -497,17 +545,27 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		}
 	}
 	checks.Wait()
-	if !showTopology {
-		for i := range results {
-			out := &results[i]
-			out.Links = slices.Clone(out.Links)
-			for j := range out.Links {
-				link := &out.Links[j]
-				link.Traces = slices.Clone(link.Traces)
-				for k, trace := range link.Traces {
-					link.Traces[k] = customerLineTrace(trace)
+	for i := range results {
+		out := &results[i]
+		out.Links = slices.DeleteFunc(slices.Clone(out.Links), func(link wire.LinkProbe) bool {
+			return link.Network == "udp" && !udpProbe
+		})
+		for j := range out.Links {
+			link := &out.Links[j]
+			link.Traces = slices.Clone(link.Traces)
+			for k, trace := range link.Traces {
+				trace.ExitName = ""
+				if routeNames != nil {
+					trace.ExitName = routeNames[i][trace.ExitKey]
 				}
+				trace.ExitKey = ""
+				if !showTopology {
+					trace = customerLineTrace(trace)
+				}
+				link.Traces[k] = trace
 			}
+		}
+		if !showTopology {
 			out.Primary = customerLineRoute(out.Primary)
 			out.Backup = customerLineRoute(out.Backup)
 		}
@@ -555,6 +613,7 @@ func customerLineRoute(route *wire.RouteDiagnostic) *wire.RouteDiagnostic {
 
 func customerLineTrace(trace wire.RouteTrace) wire.RouteTrace {
 	trace.Exit = 0
+	trace.ExitKey, trace.ExitName = "", ""
 	trace.Steps = slices.Clone(trace.Steps)
 	for i := range trace.Steps {
 		step := &trace.Steps[i]

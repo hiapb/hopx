@@ -87,7 +87,8 @@ func TestProbeOverviewStreamsAllEntrancesIndependently(t *testing.T) {
 			case 1:
 				<-releaseSlow
 				result.Measurements = []wire.ProbeMeasurement{{Network: "tcp", Lane: "primary", Status: "ok", LatencyMS: 30},
-					{Network: "tcp", Lane: "primary", Target: 1, Status: "timeout"}}
+					{Network: "tcp", Lane: "primary", Target: 1, Status: "timeout"},
+					{Network: "udp", Lane: "primary", Status: "failed"}}
 			case 2:
 				result.Links = []wire.LinkProbe{{Network: "tcp", Lane: "primary", MeasuresTarget: true, Traces: []wire.RouteTrace{{
 					Target: rule.Targets[0], Steps: []wire.ProbeStep{{Status: "ok", LatencyMS: 29}},

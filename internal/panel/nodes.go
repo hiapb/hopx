@@ -1392,9 +1392,10 @@ func (s *Server) syncNode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		out.OverlayConfigured = &configured
-		out.MeshAvailable = s.mesh != nil && out.OverlayRole != wire.OverlayOff
+		mesh := s.currentMesh()
+		out.MeshAvailable = mesh != nil && out.OverlayRole != wire.OverlayOff
 		if out.MeshAvailable {
-			out.MeshURL = s.mesh.origin
+			out.MeshURL, out.MeshDomain = mesh.origin, mesh.domain
 		}
 	}
 	if input.AcceptExitMeter {

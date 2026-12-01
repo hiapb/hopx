@@ -943,6 +943,7 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request, u User) {
 		}
 		keys["registrationVerification"] = registration.kind
 		keys["registrationTurnstileSecretConfigured"] = strconv.FormatBool(registration.secret != "")
+		keys["meshControlOrigin"], keys["meshControlStatus"] = s.meshSettingsView()
 		respond(w, 200, keys)
 		return
 	}
