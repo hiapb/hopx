@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { Alert, Button, Modal, Pagination, Segmented, Select, Spin, Tag } from "antd";
-import { Activity, ChevronLeft, ChevronRight, Clock3, Crosshair, GitBranch, RadioTower, RefreshCw, Route, Server } from "lucide-react";
+import { Activity, ChevronLeft, ChevronRight, Clock3, Crosshair, GitBranch, Radar, RadioTower, RefreshCw, Route, Server } from "lucide-react";
 import { api } from "./api";
 import type { Group, Rule } from "./api";
 import DismissibleTooltip from "./dismissible-tooltip";
@@ -175,13 +175,14 @@ function HistoryChart({ points, range, label }: {
   );
 }
 
-export default function RuleDiagnostics({ rule, entryGroup, describePath, renderPath, onClose, showTransport }: {
+export default function RuleDiagnostics({ rule, entryGroup, describePath, renderPath, onClose, onProbeLatency, showTransport }: {
   rule: Rule;
   entryGroup?: Group;
   showTransport: boolean;
   describePath: (path: number[] | null) => string;
   renderPath: (path: number[] | null) => ReactNode;
   onClose: () => void;
+  onProbeLatency: () => void;
 }) {
   const [snapshot, setSnapshot] = useState<{ key: string; revision: number; data: Diagnostic }>();
   const [probed, setProbed] = useState<{ number: number; source?: string; exit?: number; revision: number; data: Diagnostic; at: number }>();
@@ -345,7 +346,8 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   return (
     <Modal open title={<span className="diagnostic-title"><span className="dialog-title-icon"><Activity size={19} aria-hidden="true" /></span>规则诊断</span>} width={840}
       className="rule-diagnostics" onCancel={onClose}
-      footer={<Button onClick={onClose}>关闭</Button>}>
+      footer={<><Button onClick={onClose}>关闭</Button>
+        <Button icon={<Radar size={15} aria-hidden="true" />} onClick={onProbeLatency}>延迟探测</Button></>}>
       <div className="diagnostic-heading">
         <div><h2>{rule.name}</h2><p className="rule-group-label">
           {entryName && <span className="rule-group-label">{entryName}<TrafficRatio ratio={entryGroup?.ratio} /></span>}

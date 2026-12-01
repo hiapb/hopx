@@ -416,7 +416,7 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 	}
 	stream := query.Get("stream") == "1"
 	if overview && (statusOnly || query.Has("node") || query.Has("source") || query.Has("exit")) {
-		fail(w, 400, "探测全部无需指定入口或出口")
+		fail(w, 400, "延迟探测无需指定入口或出口")
 		return
 	}
 	if stream && (!detailed || statusOnly || source == "") {

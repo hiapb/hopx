@@ -1,4 +1,4 @@
-import { Component, lazy, startTransition, Suspense, useEffect, useState } from "react";
+import { Component, lazy, startTransition, Suspense, useEffect, useLayoutEffect, useState } from "react";
 import type { ComponentType, ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -9,7 +9,6 @@ import {
   Form,
   Input,
   InputNumber,
-  Spin,
   theme,
 } from "antd";
 import zhCN from "antd/locale/zh_CN";
@@ -64,6 +63,13 @@ const Profile = lazyPage(() => import("./profile"));
 const SiteSettings = lazyPage(() => import("./settings"));
 const OverlayLines = lazyPage(() => import("./overlay-lines"));
 
+function PageLoading({ updating = false }: { updating?: boolean }) {
+  return <div className="page-loading" role="status">
+    <span className="loading-track" aria-hidden="true" />
+    <span>{updating ? "正在检查面板更新" : "正在加载页面"}</span>
+  </div>;
+}
+
 class PageBoundary extends Component<{ children: ReactNode }, { failed: boolean; checkingUpdate: boolean }> {
   state = { failed: false, checkingUpdate: false };
   private updateCheck?: AbortController;
@@ -113,7 +119,7 @@ class PageBoundary extends Component<{ children: ReactNode }, { failed: boolean;
 
   render() {
     if (!this.state.failed) return this.props.children;
-    if (this.state.checkingUpdate) return <div className="loading-screen"><Spin /></div>;
+    if (this.state.checkingUpdate) return <PageLoading updating />;
     return <Alert type="error" showIcon message="页面加载失败"
       action={<Button size="small" onClick={() => location.reload()}>重新加载</Button>} />;
   }
@@ -372,9 +378,14 @@ function Shell({
   }, []);
   if ((!session.value && session.busy) || (site.value === initialSite && site.busy))
     return (
-      <div className="loading-screen">
-        <Spin size="large" />
-      </div>
+      <main className="startup-loading">
+        <div role="status" className="startup-loading-status">
+          <span className="brand-mark" aria-hidden="true"><Workflow size={23} strokeWidth={2} /></span>
+          <strong>HopX</strong>
+          <span>正在加载面板</span>
+          <span className="loading-track" aria-hidden="true" />
+        </div>
+      </main>
     );
   const user = session.value;
   if (!user) {
@@ -476,13 +487,7 @@ function Shell({
         </nav>
       </aside>
       <main className="content">
-        <Suspense
-          fallback={
-            <div className="loading-screen">
-              <Spin />
-            </div>
-          }
-        >
+        <Suspense fallback={<PageLoading />}>
         <PageBoundary key={path}>
           {!accessible ? (
             <Alert type="info" showIcon message="此页面当前不可用" />
@@ -522,9 +527,9 @@ function Root() {
   const [dark, setDark] = useState(
     localStorage.getItem("hopx-theme") === "dark",
   );
-  useEffect(() => {
-    localStorage.setItem("hopx-theme", dark ? "dark" : "light");
+  useLayoutEffect(() => {
     document.documentElement.dataset.theme = dark ? "dark" : "light";
+    localStorage.setItem("hopx-theme", dark ? "dark" : "light");
   }, [dark]);
   return (
     <ConfigProvider

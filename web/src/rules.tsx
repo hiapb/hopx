@@ -27,6 +27,7 @@ import {
   Activity,
   Plus,
   Network,
+  Radar,
   Search,
   Upload,
   Code2,
@@ -110,7 +111,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
   const params = new URLSearchParams(initialQuery);
   const ruleID = Number(params.get("id") || params.get("goto")) || undefined;
   const adminSearch = user.admin && params.has("search");
-  const ruleTableWidth = (narrow ? 916 : wide ? 1120 : 1060) + (adminSearch ? 130 : 0);
+  const ruleTableWidth = (narrow ? 948 : wide ? 1152 : 1092) + (adminSearch ? 130 : 0);
   const [showSearch, setShowSearch] = useState(adminSearch);
   const [detailFilters, setDetailFilters] = useState<RuleFilters>({});
   const [searchForm] = Form.useForm();
@@ -126,6 +127,10 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
   const [statistics, setStatistics] = useState<{total: number; enabled: number; inbound: number; outbound: number; today: number; yesterday: number}>();
   const [diagnosticRule, setDiagnosticRule] = useState<Rule>();
   const [probeOverviewRule, setProbeOverviewRule] = useState<Rule>();
+  function openProbeOverview(rule: Rule) {
+    setDiagnosticRule(undefined);
+    setProbeOverviewRule(rule);
+  }
   const [rerouting, setRerouting] = useState(false);
   const [routeForm] = Form.useForm<{entry?: number; path?: number[]; updatePath?: boolean}>();
   const routeEntry = Form.useWatch("entry", routeForm);
@@ -872,11 +877,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
               render: (_, r) => (
                 <div className="rule-cell">
                   <button type="button" className="button-link rule-name" onClick={() => setDetailID(r.id)}>{r.name || "未命名规则"}</button>
-                  <div className="rule-name-meta data-secondary">
-                    <span>#{r.id}{r.label ? " · " + r.label : ""}</span>
-                    {!r.serviceBlock && !r.routeRepair && <button type="button" className="button-link rule-cell-link"
-                      onClick={() => setProbeOverviewRule(r)}>探测全部</button>}
-                  </div>
+                  <div className="data-secondary">#{r.id}{r.label ? " · " + r.label : ""}</div>
                   {adminSearch && <a className="data-secondary" href={"#/rules?owner=" + r.owner + "&id=" + r.id}>定位规则</a>}
                 </div>
               ),
@@ -943,7 +944,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
             {
               title: "操作",
               key: "actions",
-              width: narrow ? 152 : wide ? 248 : 188,
+              width: narrow ? 184 : wide ? 280 : 220,
               render: (_, r) => (
                 <Space className="row-actions" size={2}>
                   {!narrow && !r.routeRepair && <IconAction label={r.enabled ? "暂停规则" : "启动规则"}
@@ -953,6 +954,12 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
                     label="编辑"
                     icon={<Pencil size={15} />}
                     onClick={() => edit(r)}
+                  />
+                  <IconAction
+                    label={r.routeRepair ? "请先重新选择线路" : r.serviceBlock || "延迟探测"}
+                    icon={<Radar size={15} aria-hidden="true" />}
+                    disabled={Boolean(r.serviceBlock || r.routeRepair)}
+                    onClick={() => openProbeOverview(r)}
                   />
                   <IconAction
                     label={r.routeRepair ? "请先重新选择线路" : r.serviceBlock || "链路诊断"}
@@ -1079,7 +1086,8 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
         </Form>
       </Modal>
       {diagnosticRule && <RuleDiagnostics rule={diagnosticRule} entryGroup={groupsByID.get(diagnosticRule.entry)} showTransport={user.admin}
-        describePath={describePath} renderPath={pathWithRatio} onClose={() => setDiagnosticRule(undefined)} />}
+        describePath={describePath} renderPath={pathWithRatio}
+        onProbeLatency={() => openProbeOverview(diagnosticRule)} onClose={() => setDiagnosticRule(undefined)} />}
       {probeOverviewRule && <RuleProbeOverview rule={probeOverviewRule} onClose={() => setProbeOverviewRule(undefined)} />}
       <Drawer open={!!addressRule} title="入口连接地址" onClose={() => setAddressRule(undefined)}>
         {addressRule && <Space direction="vertical" style={{width:"100%"}}>

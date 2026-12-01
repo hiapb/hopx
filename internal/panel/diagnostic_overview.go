@@ -89,7 +89,7 @@ func (s *Server) serveProbeOverview(w http.ResponseWriter, r *http.Request, rule
 	s.mu.Lock()
 	if s.probeOverviews >= maxProbeOverviews {
 		s.mu.Unlock()
-		fail(w, http.StatusTooManyRequests, "探测全部正在使用中，请稍后重试")
+		fail(w, http.StatusTooManyRequests, "延迟探测请求过多，请稍后重试")
 		return
 	}
 	s.probeOverviews++

@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Alert, Button, Modal, Spin } from "antd";
-import { Activity, RefreshCw } from "lucide-react";
+import { Radar, RefreshCw } from "lucide-react";
 import type { Rule } from "./api";
 import { diagnosticEvents } from "./diagnostic-events";
 import { NodeFlag, nodeDisplayName } from "./node-location";
@@ -49,40 +49,60 @@ const statusLabel: Record<string, string> = {
 const measurementTone = (status: string) => status === "ok" ? "ok"
   : ["timeout", "failed", "unavailable", "restricted"].includes(status) ? "error" : "muted";
 
-function NodeLatency({ node, targets }: { node: OverviewNode; targets: string[] }) {
+function TargetLatency({ measurements, nodeStatus }: { measurements: Measurement[]; nodeStatus: string }) {
   const [expanded, setExpanded] = useState(false);
-  const measurements = node.measurements ?? [];
-  const multiple = measurements.length > 1 || targets.length > 1 || !!node.omitted;
-  const ordered = multiple ? [...measurements].sort((a, b) =>
-    Number(b.status !== "ok") - Number(a.status !== "ok") || a.target - b.target) : measurements;
-  const showCount = 6;
+  if (!measurements.length) {
+    return <span className="probe-overview-reading">
+      {nodeStatus === "measured" || nodeStatus === "partial_legacy" ? "未测量" : "—"}
+    </span>;
+  }
+  const ordered = [...measurements].sort((a, b) => Number(b.status !== "ok") - Number(a.status !== "ok"));
+  const showCount = 4;
   return <div className="probe-overview-values">
-    {node.status === "pending" && <span className="diagnostic-progress"><Spin size="small" />探测中</span>}
-    {!!ordered.length && <ul className="probe-overview-measurements">
+    <ul className="probe-overview-measurements">
       {(expanded ? ordered : ordered.slice(0, showCount)).map(item => {
-        const showName = multiple || item.lane === "backup" || Boolean(item.exitName);
         const path = item.exitName || (item.path ? `路径 ${item.path}` : "");
-        const label = [item.network.toUpperCase(), item.lane === "backup" ? "备用" : "主链路", path,
-          targets.length > 1 ? targets[item.target] : ""].filter(Boolean).join(" · ");
-        return <li key={`${item.network}/${item.lane}/${item.target}/${item.path ?? 0}`}>
-          {showName && <span className="probe-overview-path">{label}</span>}
+        const showRoute = measurements.length > 1 || item.lane === "backup" || Boolean(path);
+        const label = [item.network.toUpperCase(), item.lane === "backup" ? "备用" : "主链路", path].filter(Boolean).join(" · ");
+        return <li key={`${item.network}/${item.lane}/${item.path ?? 0}`}>
+          {showRoute && <span className="probe-overview-path">{label}</span>}
           <span className="probe-overview-reading" data-tone={measurementTone(item.status)}>
             {item.status === "ok" ? (item.latencyMs ? `${item.latencyMs} ms` : "< 1 ms") : statusLabel[item.status] || "未测量"}
           </span>
         </li>;
       })}
-    </ul>}
+    </ul>
     {ordered.length > showCount && <button type="button" className="button-link probe-overview-expand" aria-expanded={expanded}
-      onClick={() => setExpanded(value => !value)}>{expanded ? "收起" : `展开全部 ${ordered.length} 项`}</button>}
-    {node.status === "partial_legacy" ? <small>节点版本较旧，结果覆盖不完整</small>
-      : node.status === "measured" && !ordered.length ? <small>没有收到有效测量值</small>
-        : node.status !== "measured" && node.status !== "pending" &&
-          <span className="probe-overview-reading" data-tone={measurementTone(node.status)}>
-            {node.status === "failed" ? "配置应用失败" : node.status === "timeout" ? "节点回报超时" : statusLabel[node.status] || "未测量"}
-          </span>}
-    {!!node.omitted && <small>另有 {node.omitted} 项未测量</small>}
+      onClick={() => setExpanded(value => !value)}>{expanded ? "收起线路" : `另有 ${ordered.length - showCount} 条结果`}</button>}
   </div>;
 }
+
+const NodeProbeRows = memo(function NodeProbeRows({ node, targets }: { node: OverviewNode; targets: string[] }) {
+  const byTarget = new Map<number, Measurement[]>();
+  for (const measurement of node.measurements ?? []) {
+    const existing = byTarget.get(measurement.target);
+    if (existing) existing.push(measurement);
+    else byTarget.set(measurement.target, [measurement]);
+  }
+  const hasResults = node.status === "measured" || node.status === "partial_legacy";
+  const addresses = hasResults || targets.length <= 1 ? targets : [];
+  const status = node.status === "measured" ? ""
+    : node.status === "partial_legacy" ? "旧节点，部分结果"
+      : node.status === "failed" ? "配置应用失败"
+        : node.status === "timeout" ? "节点回报超时" : statusLabel[node.status] || "未测量";
+  return <tbody>
+    {(addresses.length ? addresses : [null]).map((address, index) => <tr key={index}>
+      {index === 0 && <th scope="rowgroup" rowSpan={Math.max(1, addresses.length)} className="probe-overview-entry">
+        <span className="probe-overview-entry-name"><NodeFlag node={node} />{nodeDisplayName(node, `入口 ${node.number}`)}</span>
+        {status && <small data-tone={measurementTone(node.status)}>{status}</small>}
+        {!!node.omitted && <small>{node.omitted} 项未测量</small>}
+      </th>}
+      <td>{address ? <code className="probe-overview-address">{address}</code>
+        : <span className="muted">{targets.length ? `${targets.length} 个目标` : "—"}</span>}</td>
+      <td><TargetLatency measurements={byTarget.get(index) ?? []} nodeStatus={node.status} /></td>
+    </tr>)}
+  </tbody>;
+});
 
 export default function RuleProbeOverview({ rule, onClose }: { rule: Rule; onClose: () => void }) {
   const [attempt, setAttempt] = useState(0);
@@ -125,26 +145,25 @@ export default function RuleProbeOverview({ rule, onClose }: { rule: Rule; onClo
   }, [rule.id, attempt]);
 
   const done = nodes?.filter(node => node.status !== "pending").length ?? 0;
-  return <Modal open centered width={660} className="rule-probe-overview" onCancel={onClose}
-    title={<span className="diagnostic-title"><span className="dialog-title-icon"><Activity size={18} aria-hidden="true" /></span>探测全部</span>}
+  return <Modal open centered width={720} className="rule-probe-overview" onCancel={onClose}
+    title={<span className="diagnostic-title"><span className="dialog-title-icon"><Radar size={18} aria-hidden="true" /></span>延迟探测</span>}
     footer={<>
       <Button onClick={onClose}>关闭</Button>
       <Button type="primary" icon={<RefreshCw size={14} />} onClick={() => setAttempt(value => value + 1)} disabled={loading}>重新探测</Button>
     </>}>
     <div className="rule-probe-overview-head">
       <strong>{rule.name || `规则 #${rule.id}`}</strong>
-      {!!nodes?.length && <span role="status">{done} / {nodes.length} 台已完成</span>}
+      {!!nodes?.length && <span role="status">{loading
+        ? `${done} / ${nodes.length} 台已完成`
+        : [`${nodes.length} 台入口`, targets.length && `${targets.length} 个目标`].filter(Boolean).join(" · ")}</span>}
     </div>
     {error && <Alert type="warning" showIcon message={error} />}
     {!nodes && loading && <div className="rule-probe-overview-empty" role="status"><Spin size="small" />读取入口设备</div>}
     {nodes?.length === 0 && <div className="rule-probe-overview-empty">暂无入口设备</div>}
     {!!nodes?.length && <div className="rule-probe-overview-table">
       <table>
-        <thead><tr><th scope="col">入口</th><th scope="col">实时延迟</th></tr></thead>
-        <tbody>{nodes.map(node => <tr key={node.number}>
-          <th scope="row"><span className="diagnostic-node-name"><NodeFlag node={node} />{nodeDisplayName(node, `入口 ${node.number}`)}</span></th>
-          <td><NodeLatency node={node} targets={targets} /></td>
-        </tr>)}</tbody>
+        <thead><tr><th scope="col">入口</th><th scope="col">目标地址和端口</th><th scope="col">延迟</th></tr></thead>
+        {nodes.map(node => <NodeProbeRows key={node.number} node={node} targets={targets} />)}
       </table>
     </div>}
   </Modal>;
