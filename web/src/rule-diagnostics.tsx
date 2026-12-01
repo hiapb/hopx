@@ -219,7 +219,8 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   const liveRange = range === "live";
   const busy = liveRange && (statusBusy || !!probeStage);
   const network = rule.effectiveNetwork || rule.protocol;
-  const udpEnabled = !!rule.udpProbe && (network === "udp" || network === "both");
+  const overlayEntry = result?.managedLine ?? (entryGroup?.kind === "overlay");
+  const udpEnabled = !!rule.udpProbe && (network === "udp" || network === "both" || overlayEntry && network === "inherit");
   const noProbe = network === "udp" && !udpEnabled;
 
   useEffect(() => {
@@ -297,7 +298,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
     };
   }, [rule.id, range, historySource, historyKey, liveRange ? checkedAt : 0, noProbe]);
 
-  const managedLine = result?.managedLine ?? (entryGroup?.kind === "overlay");
+  const managedLine = overlayEntry;
   const liveLinks = (entry?.links ?? []).filter(link => link.network !== "udp" || udpEnabled && link.measuresTarget);
   const lanes = new Map<string, LaneChoice>();
   const historyLanes = new Map<string, Lane>();

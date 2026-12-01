@@ -185,7 +185,7 @@ export default function RuleProbeOverview({ rule, entryGroup, describePath, onCl
     backup: describePath(rule.backupPath ?? null),
     lineName: lineName || (entryGroup?.kind === "overlay" ? entryGroup.name : undefined),
     haProxy: rule.protocol.startsWith("haproxy-"),
-    udp: !!rule.udpProbe && (network === "udp" || network === "both"),
+    udp: !!rule.udpProbe && (network === "udp" || network === "both" || network === "inherit"),
   };
   return <Modal open centered width={760} className="rule-probe-overview" onCancel={onClose}
     title={<span className="diagnostic-title"><span className="dialog-title-icon"><Radar size={18} aria-hidden="true" /></span>延迟探测</span>}
