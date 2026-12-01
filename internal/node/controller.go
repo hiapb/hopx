@@ -972,6 +972,10 @@ func (e *Engine) checkRuleRoutes(ctx context.Context, task wire.DiagnosticTask) 
 	if active.rule.TLSShared || (task.ProbeSamples == 0 && active.rule.Protocol == "udp") {
 		return result
 	}
+	if task.ProbeAll {
+		result.Measurements = e.probeAllRuleLinks(ctx, active, task)
+		return result
+	}
 	select {
 	case e.slots <- struct{}{}:
 		defer func() { <-e.slots }()
@@ -1024,15 +1028,13 @@ func (e *Engine) checkRuleRoutes(ctx context.Context, task wire.DiagnosticTask) 
 	return result
 }
 
-func probeRuleLinks(ctx context.Context, active *ruleRuntime, task wire.DiagnosticTask) []wire.LinkProbe {
-	if len(active.rule.Targets) == 0 {
-		return nil
-	}
-	type lane struct {
-		wire.LinkProbe
-		paths []*relay.Session
-	}
-	var lanes []lane
+type ruleProbeLane struct {
+	wire.LinkProbe
+	paths []*relay.Session
+}
+
+func ruleProbeLanes(active *ruleRuntime) []ruleProbeLane {
+	var lanes []ruleProbeLane
 	for _, network := range []string{"tcp", "udp"} {
 		if active.rule.Protocol != network && active.rule.Protocol != "both" {
 			continue
@@ -1042,11 +1044,19 @@ func probeRuleLinks(ctx context.Context, active *ruleRuntime, task wire.Diagnost
 			paths = []*relay.Session{{}}
 		}
 		measuresTarget := network == "tcp" || active.rule.UDPProbe
-		lanes = append(lanes, lane{LinkProbe: wire.LinkProbe{Network: network, Lane: "primary", MeasuresTarget: measuresTarget}, paths: paths})
+		lanes = append(lanes, ruleProbeLane{LinkProbe: wire.LinkProbe{Network: network, Lane: "primary", MeasuresTarget: measuresTarget}, paths: paths})
 		if len(active.rule.BackupPath) > 0 && !(network == "tcp" && active.rule.HAProxy) {
-			lanes = append(lanes, lane{LinkProbe: wire.LinkProbe{Network: network, Lane: "backup", MeasuresTarget: measuresTarget}, paths: active.backup})
+			lanes = append(lanes, ruleProbeLane{LinkProbe: wire.LinkProbe{Network: network, Lane: "backup", MeasuresTarget: measuresTarget}, paths: active.backup})
 		}
 	}
+	return lanes
+}
+
+func probeRuleLinks(ctx context.Context, active *ruleRuntime, task wire.DiagnosticTask) []wire.LinkProbe {
+	if len(active.rule.Targets) == 0 {
+		return nil
+	}
+	lanes := ruleProbeLanes(active)
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	samples := min(task.ProbeSamples, 3)
@@ -1066,52 +1076,15 @@ func probeRuleLinks(ctx context.Context, active *ruleRuntime, task wire.Diagnost
 			for attempt := 0; attempt < samples && ctx.Err() == nil; attempt++ {
 				offset := uint64(max(0, task.ProbeOffset)) + uint64(attempt)
 				path := lane.paths[offset%uint64(len(lane.paths))]
-				targetOffset, timeout := offset, 1100*time.Millisecond
-				overlay := active.rule.Overlay[path.FirstAddress()]
-				if overlay.Ticket != "" {
-					targetOffset, timeout = offset/uint64(len(lane.paths)), 2*time.Second
+				targetOffset := offset
+				if active.rule.Overlay[path.FirstAddress()].Ticket != "" {
+					targetOffset = offset / uint64(len(lane.paths))
 				}
-				perTry, done := context.WithTimeout(ctx, timeout)
 				target := targets[targetOffset%uint64(len(targets))]
-				address := target
-				publicOnly := (lane.Lane == "primary" && active.rule.PublicTargets) || (lane.Lane == "backup" && active.rule.PublicBackupTargets)
-				var pathMode string
-				if active.overlay != nil && overlay.Ticket != "" {
-					pathMode = active.overlay.pathMode(path.FirstAddress())
+				trace, err := probeRuleTarget(ctx, active, *lane, path, target)
+				if err == nil {
+					lane.Traces = append(lane.Traces, trace)
 				}
-				if overlay.DirectOnly && pathMode != "direct" {
-					targetPhase, totalPhase := "exit_dial", "forward_connect"
-					if lane.Network == "udp" {
-						targetPhase, totalPhase = "exit_echo", "forward_echo"
-					}
-					lane.Traces = append(lane.Traces, wire.RouteTrace{Target: target, Hops: 1, Exit: overlay.Device,
-						Total: &wire.ProbeStep{Phase: totalPhase, Status: "skipped"}, Steps: []wire.ProbeStep{
-							{OverlayMode: pathMode, Phase: "direct_policy", Status: "unknown"},
-							{Phase: targetPhase, Status: "skipped"},
-						}})
-					done()
-					continue
-				}
-				if publicOnly && overlay.Ticket == "" {
-					var err error
-					address, _, err = resolvePublicTarget(perTry, target)
-					if err != nil {
-						if errors.Is(err, errPrivateDestination) {
-							lane.Traces = append(lane.Traces, wire.RouteTrace{Target: target,
-								Steps: []wire.ProbeStep{{Phase: "target_policy", Status: "failed"}}})
-						}
-						done()
-						continue
-					}
-				}
-				trace := path.ProbeAuthorized(perTry, lane.Network, address, active.rule.UDPProbe, overlay.Ticket)
-				trace.Exit = overlay.Device
-				if len(trace.Steps) > 1 {
-					trace.Steps[0].OverlayMode = pathMode
-				}
-				trace.Target = target
-				lane.Traces = append(lane.Traces, trace)
-				done()
 			}
 		})
 	}
@@ -1121,6 +1094,49 @@ func probeRuleLinks(ctx context.Context, active *ruleRuntime, task wire.Diagnost
 		results[i] = lane.LinkProbe
 	}
 	return results
+}
+
+func probeRuleTarget(ctx context.Context, active *ruleRuntime, lane ruleProbeLane, path *relay.Session, target string) (wire.RouteTrace, error) {
+	overlay := active.rule.Overlay[path.FirstAddress()]
+	timeout := 1100 * time.Millisecond
+	var pathMode string
+	if overlay.Ticket != "" {
+		timeout = 2 * time.Second
+		if active.overlay != nil {
+			pathMode = active.overlay.pathMode(path.FirstAddress())
+		}
+	}
+	if overlay.DirectOnly && pathMode != "direct" {
+		targetPhase, totalPhase := "exit_dial", "forward_connect"
+		if lane.Network == "udp" {
+			targetPhase, totalPhase = "exit_echo", "forward_echo"
+		}
+		return wire.RouteTrace{Target: target, Hops: 1, Exit: overlay.Device,
+			Total: &wire.ProbeStep{Phase: totalPhase, Status: "skipped"}, Steps: []wire.ProbeStep{
+				{OverlayMode: pathMode, Phase: "direct_policy", Status: "unknown"},
+				{Phase: targetPhase, Status: "skipped"},
+			}}, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	address := target
+	publicOnly := (lane.Lane == "primary" && active.rule.PublicTargets) || (lane.Lane == "backup" && active.rule.PublicBackupTargets)
+	if publicOnly && overlay.Ticket == "" {
+		var err error
+		address, _, err = resolvePublicTarget(ctx, target)
+		if errors.Is(err, errPrivateDestination) {
+			return wire.RouteTrace{Target: target, Steps: []wire.ProbeStep{{Phase: "target_policy", Status: "failed"}}}, nil
+		}
+		if err != nil {
+			return wire.RouteTrace{}, err
+		}
+	}
+	trace := path.ProbeAuthorized(ctx, lane.Network, address, active.rule.UDPProbe, overlay.Ticket)
+	trace.Exit, trace.Target = overlay.Device, target
+	if len(trace.Steps) > 1 {
+		trace.Steps[0].OverlayMode = pathMode
+	}
+	return trace, nil
 }
 
 func checkRoute(ctx context.Context, paths []*relay.Session, targets []string, publicOnly bool) *wire.RouteDiagnostic {

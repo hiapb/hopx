@@ -49,6 +49,7 @@ import MultiSelect from "./multi-select";
 import { relayModeLabel } from "./relay-protocols";
 import JsonEditor from "./json-editor";
 import RuleDiagnostics from "./rule-diagnostics";
+import RuleProbeOverview from "./rule-probe-overview";
 import TrafficRatio from "./traffic-ratio";
 import { batchConfigs, clipboardConfigs, clipboardNeedsGroups, legacyRule, nyanpassExport, portChanges, ruleExport } from "./rule-transfer";
 
@@ -124,6 +125,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
   });
   const [statistics, setStatistics] = useState<{total: number; enabled: number; inbound: number; outbound: number; today: number; yesterday: number}>();
   const [diagnosticRule, setDiagnosticRule] = useState<Rule>();
+  const [probeOverviewRule, setProbeOverviewRule] = useState<Rule>();
   const [rerouting, setRerouting] = useState(false);
   const [routeForm] = Form.useForm<{entry?: number; path?: number[]; updatePath?: boolean}>();
   const routeEntry = Form.useWatch("entry", routeForm);
@@ -870,9 +872,10 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
               render: (_, r) => (
                 <div className="rule-cell">
                   <button type="button" className="button-link rule-name" onClick={() => setDetailID(r.id)}>{r.name || "未命名规则"}</button>
-                  <div className="data-secondary">
-                    #{r.id}
-                    {r.label ? " · " + r.label : ""}
+                  <div className="rule-name-meta data-secondary">
+                    <span>#{r.id}{r.label ? " · " + r.label : ""}</span>
+                    {!r.serviceBlock && !r.routeRepair && <button type="button" className="button-link rule-cell-link"
+                      onClick={() => setProbeOverviewRule(r)}>探测全部</button>}
                   </div>
                   {adminSearch && <a className="data-secondary" href={"#/rules?owner=" + r.owner + "&id=" + r.id}>定位规则</a>}
                 </div>
@@ -1077,6 +1080,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
       </Modal>
       {diagnosticRule && <RuleDiagnostics rule={diagnosticRule} entryGroup={groupsByID.get(diagnosticRule.entry)} showTransport={user.admin}
         describePath={describePath} renderPath={pathWithRatio} onClose={() => setDiagnosticRule(undefined)} />}
+      {probeOverviewRule && <RuleProbeOverview rule={probeOverviewRule} onClose={() => setProbeOverviewRule(undefined)} />}
       <Drawer open={!!addressRule} title="入口连接地址" onClose={() => setAddressRule(undefined)}>
         {addressRule && <Space direction="vertical" style={{width:"100%"}}>
           {connectionAddresses(addressRule).map((address, index) => <div className="connection-address" key={index}>

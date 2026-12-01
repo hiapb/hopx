@@ -5,6 +5,7 @@ import { Activity, ChevronLeft, ChevronRight, Clock3, Crosshair, GitBranch, Radi
 import { api } from "./api";
 import type { Group, Rule } from "./api";
 import DismissibleTooltip from "./dismissible-tooltip";
+import { diagnosticEvents } from "./diagnostic-events";
 import { NodeFlag, nodeDisplayName } from "./node-location";
 import { relayModeLabel } from "./relay-protocols";
 import TrafficRatio from "./traffic-ratio";
@@ -31,35 +32,12 @@ type Diagnostic = {
 type ProbeStage = "waiting" | "probing";
 
 async function streamDiagnostic(path: string, signal: AbortSignal, onProgress: (stage: ProbeStage) => void): Promise<Diagnostic> {
-  const response = await fetch("/api" + path, { method: "POST", signal });
-  if (!response.ok) {
-    const error = await response.json().catch(() => null);
-    throw new Error(error?.error || `HTTP ${response.status}`);
+  for await (const event of diagnosticEvents<Diagnostic | { stage?: ProbeStage; result?: Diagnostic }>(path, signal)) {
+    if ("nodes" in event) return event;
+    if (event.result) return event.result;
+    if (event.stage) onProgress(event.stage);
   }
-  if (!response.headers.get("Content-Type")?.startsWith("application/x-ndjson")) {
-    return response.json();
-  }
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error("无法读取探测进度");
-  const decoder = new TextDecoder();
-  let buffer = "";
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      for (let newline = buffer.indexOf("\n"); newline !== -1; newline = buffer.indexOf("\n")) {
-        const event: { stage?: ProbeStage; result?: Diagnostic } = JSON.parse(buffer.slice(0, newline));
-        buffer = buffer.slice(newline + 1);
-        if (event.result) return event.result;
-        if (event.stage) onProgress(event.stage);
-      }
-    }
-    throw new Error("探测连接已中断，请重试");
-  } finally {
-    void reader.cancel().catch(() => undefined);
-    reader.releaseLock();
-  }
+  throw new Error("探测连接已中断，请重试");
 }
 
 type Stats = { attempts: number; failed: number; totalMs: number };

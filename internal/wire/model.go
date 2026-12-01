@@ -459,6 +459,8 @@ type DiagnosticTask struct {
 	ProbeSamples int             `json:"probeSamples,omitempty"`
 	ProbeOffset  int64           `json:"probeOffset,omitempty"`
 	ProbeExit    int64           `json:"probeExit,omitempty"`
+	ProbeAll     bool            `json:"probeAll,omitempty"`
+	ProbePaths   bool            `json:"probePaths,omitempty"`
 	PingHost     string          `json:"pingHost,omitempty"`
 	PublicOnly   bool            `json:"publicOnly,omitempty"`
 	ID           string          `json:"id"`
@@ -472,18 +474,76 @@ type DiagnosticPoll struct {
 }
 
 type DiagnosticResult struct {
-	RecentRoutes []RecentRoute    `json:"recentRoutes,omitempty"`
-	Bindings     []PortBinding    `json:"bindings,omitempty"`
-	Links        []LinkProbe      `json:"links,omitempty"`
-	Address      string           `json:"address,omitempty"`
-	Error        string           `json:"error,omitempty"`
-	ID           string           `json:"id"`
-	Connected    bool             `json:"connected"`
-	LatencyMS    int64            `json:"latencyMs"`
-	Backup       bool             `json:"backup,omitempty"`
-	RuleStatus   string           `json:"ruleStatus,omitempty"`
-	PrimaryRoute *RouteDiagnostic `json:"primaryRoute,omitempty"`
-	BackupRoute  *RouteDiagnostic `json:"backupRoute,omitempty"`
+	RecentRoutes []RecentRoute      `json:"recentRoutes,omitempty"`
+	Bindings     []PortBinding      `json:"bindings,omitempty"`
+	Links        []LinkProbe        `json:"links,omitempty"`
+	Measurements []ProbeMeasurement `json:"measurements,omitempty"`
+	Address      string             `json:"address,omitempty"`
+	Error        string             `json:"error,omitempty"`
+	ID           string             `json:"id"`
+	Connected    bool               `json:"connected"`
+	LatencyMS    int64              `json:"latencyMs"`
+	Backup       bool               `json:"backup,omitempty"`
+	RuleStatus   string             `json:"ruleStatus,omitempty"`
+	PrimaryRoute *RouteDiagnostic   `json:"primaryRoute,omitempty"`
+	BackupRoute  *RouteDiagnostic   `json:"backupRoute,omitempty"`
+}
+
+const MaxProbeMeasurements = 512
+
+type ProbeMeasurement struct {
+	Network   string `json:"network"`
+	Lane      string `json:"lane"`
+	Target    int    `json:"target"`
+	Path      int    `json:"path,omitempty"`
+	Exit      int64  `json:"exit,omitempty"`
+	Status    string `json:"status"`
+	LatencyMS int64  `json:"latencyMs"`
+}
+
+// Measurement reduces a trace to the outcome and round-trip or connection time shown in the overview.
+func (p RouteTrace) Measurement() (string, int64) {
+	if p.Total != nil {
+		if p.Total.Status == "ok" {
+			return "ok", p.Total.LatencyMS
+		}
+		for _, step := range p.Steps {
+			if step.TimedOut {
+				return "timeout", 0
+			}
+		}
+		if p.Total.TimedOut {
+			return "timeout", 0
+		}
+		if p.Total.Status == "failed" {
+			return "failed", 0
+		}
+		if len(p.Steps) != 0 && p.Steps[0].Phase == "direct_policy" {
+			return "unavailable", 0
+		}
+		return "unmeasured", 0
+	}
+	var latency int64
+	for _, step := range p.Steps {
+		switch step.Status {
+		case "ok":
+			latency += step.LatencyMS
+		case "failed":
+			if step.TimedOut {
+				return "timeout", 0
+			}
+			if step.Phase == "target_policy" {
+				return "restricted", 0
+			}
+			return "failed", 0
+		default:
+			return "unmeasured", 0
+		}
+	}
+	if len(p.Steps) == 0 {
+		return "unmeasured", 0
+	}
+	return "ok", latency
 }
 
 type RecentRoute struct {

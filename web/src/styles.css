@@ -836,6 +836,8 @@ button.probe-meter { width: 100%; border: 0; border-radius: 4px; background: non
 .button-link { padding: 0; border: 0; text-align: left; background: none; font: inherit; cursor: pointer; color: inherit; }
 .button-link.rule-name { font-weight: 660; color: var(--accent); }
 .rules-table .rule-name { max-width: 100%; overflow-wrap: anywhere; }
+.rule-name-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 7px; }
+.rule-name-meta > button { flex: none; white-space: nowrap; }
 .button-link:hover { color: var(--accent); text-decoration: underline; }
 .hopx-tooltip.ant-tooltip {
   --antd-arrow-background-color: var(--tooltip-bg);
@@ -1698,6 +1700,43 @@ textarea.dialog-code.ant-input:hover, textarea.dialog-code.ant-input:focus { bor
 }
 
 .rule-diagnostics { --diagnostic-grid: color-mix(in srgb, var(--accent) 12%, transparent); }
+.rule-probe-overview-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.rule-probe-overview-head strong { min-width: 0; font-size: 16px; font-weight: 650; overflow-wrap: anywhere; }
+.rule-probe-overview-head > span { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.rule-probe-overview .ant-alert { margin-bottom: 10px; }
+.rule-probe-overview-empty { display: flex; justify-content: center; align-items: center; gap: 8px; min-height: 105px; color: var(--muted); }
+.rule-probe-overview-table {
+  max-height: min(58vh, 570px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--dialog-line);
+  border-radius: 10px;
+}
+.rule-probe-overview-table table { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; }
+.rule-probe-overview-table :is(th, td) { padding: 8px 12px; text-align: start; vertical-align: top; }
+.rule-probe-overview-table thead th { position: sticky; top: 0; z-index: 1; background: var(--rail); color: var(--muted); font-size: 12px; }
+.rule-probe-overview-table thead th:first-child { width: 33%; }
+.rule-probe-overview-table tbody :is(th, td) { border-top: 1px solid var(--dialog-line); }
+.rule-probe-overview-table tbody th { font-weight: 580; overflow-wrap: anywhere; }
+.rule-probe-overview-table tbody tr:hover { background: var(--dialog-soft); }
+.probe-overview-values { display: grid; gap: 4px; }
+.probe-overview-values small { color: var(--muted); font-size: 12px; }
+.probe-overview-measurements { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.probe-overview-measurements > li { display: flex; justify-content: space-between; align-items: baseline; gap: 4px 10px; flex-wrap: wrap; }
+.probe-overview-path { min-width: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.probe-overview-reading { color: var(--muted); white-space: nowrap; font-weight: 600; font-variant-numeric: tabular-nums; }
+.probe-overview-reading[data-tone="ok"] { color: var(--online); }
+.probe-overview-reading[data-tone="error"] { color: var(--error); }
+.probe-overview-expand { justify-self: start; color: var(--accent); font-size: 12px; }
+@media (max-width: 575px) {
+  .rule-probe-overview-table :is(th, td) { padding: 7px 8px; }
+}
 .diagnostic-section-head h3 { display: flex; align-items: center; gap: 9px; }
 .diagnostic-section-head h3 svg { color: var(--dialog-action); flex: none; }
 .diagnostic-heading {

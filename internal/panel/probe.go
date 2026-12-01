@@ -389,16 +389,24 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 			rule.BackupPath = forward.BackupPath
 		}
 	}
-	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	query := r.URL.Query()
+	overview := query.Get("all") == "1"
+	page, _ := strconv.Atoi(query.Get("page"))
 	page = min(max(page, 1), max(1, (len(devices)+ruleDiagnosticPageSize-1)/ruleDiagnosticPageSize))
 	start := (page - 1) * ruleDiagnosticPageSize
 	end := min(start+ruleDiagnosticPageSize, len(devices))
-	results := make([]entryDiagnostic, end-start)
+	var results []entryDiagnostic
+	var overviewJobs []probeOverviewJob
+	if overview {
+		start, end = 0, len(devices)
+		overviewJobs = make([]probeOverviewJob, 0, end)
+	} else {
+		results = make([]entryDiagnostic, end-start)
+	}
 	showTopology := u.Admin || group.Kind != "overlay"
 	showName := showTopology && group.Routing.StatusVisibility != "none" && (u.Admin || group.Owner == u.ID ||
 		(!group.HideStatus && group.Routing.StatusVisibility != "admin" && s.setting("showNodeStatus", "true") != "false"))
 	var checks sync.WaitGroup
-	query := r.URL.Query()
 	detailed, statusOnly := query.Get("detail") == "1", query.Get("status") == "1"
 	selected, _ := strconv.Atoi(query.Get("node"))
 	source := query.Get("source")
@@ -407,26 +415,15 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		return
 	}
 	stream := query.Get("stream") == "1"
+	if overview && (statusOnly || query.Has("node") || query.Has("source") || query.Has("exit")) {
+		fail(w, 400, "探测全部无需指定入口或出口")
+		return
+	}
 	if stream && (!detailed || statusOnly || source == "") {
 		fail(w, 400, "请选择要探测的入口")
 		return
 	}
-	var streamStarted bool
-	writeStream := func(event any) {
-		if r.Context().Err() != nil {
-			return
-		}
-		if !streamStarted {
-			header := w.Header()
-			header.Set("Content-Type", "application/x-ndjson")
-			header.Set("Cache-Control", "no-store")
-			header.Set("X-Accel-Buffering", "no")
-			streamStarted = true
-		}
-		if err := json.NewEncoder(w).Encode(event); err == nil {
-			_ = http.NewResponseController(w).Flush()
-		}
-	}
+	writeStream := diagnosticEventWriter(w, r)
 	var selectedExit int64
 	if query.Has("exit") {
 		if !u.Admin {
@@ -448,14 +445,19 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		}
 		forward, deviceCompiled := ruleInConfig(deviceConfig, id)
 		number := start + i + 1
-		out := &results[i]
-		*out = entryDiagnostic{Number: number, Name: fmt.Sprintf("入口 %d", number), Online: device.Online && !device.Revoked,
+		entry := entryDiagnostic{Number: number, Name: fmt.Sprintf("入口 %d", number), Online: device.Online && !device.Revoked,
 			HistorySource: device.ProbeHistorySource}
 		if showName {
-			out.Name, out.ID, out.Region = device.Name, device.ID, device.Region
-			out.CountryCode = s.nodeCountry(device.Registration)
+			entry.Name, entry.ID, entry.Region = device.Name, device.ID, device.Region
+			entry.CountryCode = s.nodeCountry(device.Registration)
 		}
-		out.Status = entryStatus(device, rule.Enabled, compiled && deviceCompiled, deviceConfig.Revision)
+		entry.Status = entryStatus(device, rule.Enabled, compiled && deviceCompiled, deviceConfig.Revision)
+		if overview {
+			overviewJobs = append(overviewJobs, s.probeOverviewJob(entry, device, forward, deviceConfig.Revision, rule.TLSShared, u.Admin && showName))
+			continue
+		}
+		out := &results[i]
+		*out = entry
 		if u.Admin && group.Kind == "overlay" && device.AcceptOverlayProbe && out.Status == "running" {
 			out.Exits = s.diagnosticExits(forward)
 		}
@@ -477,6 +479,10 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 				})
 			}
 		}
+	}
+	if overview {
+		s.serveProbeOverview(w, r, id, rule.Targets, overviewJobs, writeStream)
+		return
 	}
 	checks.Wait()
 	if !showTopology {
@@ -503,6 +509,25 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		writeStream(map[string]any{"result": output})
 	} else {
 		respond(w, 200, output)
+	}
+}
+
+func diagnosticEventWriter(w http.ResponseWriter, r *http.Request) func(any) {
+	var started bool
+	return func(event any) {
+		if r.Context().Err() != nil {
+			return
+		}
+		if !started {
+			header := w.Header()
+			header.Set("Content-Type", "application/x-ndjson")
+			header.Set("Cache-Control", "no-store")
+			header.Set("X-Accel-Buffering", "no")
+			started = true
+		}
+		if err := json.NewEncoder(w).Encode(event); err == nil {
+			_ = http.NewResponseController(w).Flush()
+		}
 	}
 }
 
@@ -702,7 +727,8 @@ func (s *Server) queueManualProbe(nodeID int64, task wire.DiagnosticTask, scope 
 			probe := existing.manual
 			if scope != "" && probe != nil && probe.scope == scope && probe.waiters < 16 &&
 				existing.task.RuleID == task.RuleID && existing.task.Revision == task.Revision &&
-				existing.task.ProbeSamples == task.ProbeSamples && existing.task.ProbeExit == task.ProbeExit {
+				existing.task.ProbeSamples == task.ProbeSamples && existing.task.ProbeExit == task.ProbeExit &&
+				existing.task.ProbeAll == task.ProbeAll && existing.task.ProbePaths == task.ProbePaths {
 				probe.waiters++
 				return probe, http.StatusOK
 			}
@@ -715,7 +741,7 @@ func (s *Server) queueManualProbe(nodeID int64, task wire.DiagnosticTask, scope 
 			delete(s.diagnostics, id)
 		}
 	}
-	if len(s.diagnostics) >= 32 {
+	if len(s.diagnostics) >= maxDiagnosticChecks || task.ProbeAll && len(s.diagnostics) >= maxOverviewChecks {
 		return nil, http.StatusTooManyRequests
 	}
 	probe := &manualProbe{scope: scope, started: now, done: make(chan struct{}), delivered: make(chan struct{}), waiters: 1}

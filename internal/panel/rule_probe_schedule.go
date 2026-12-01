@@ -292,7 +292,7 @@ func (s *Server) issueRuleProbe(ctx context.Context, item scheduledRuleProbe, ta
 	node := item.node
 	expiry := now.Add(probeLease)
 	s.mu.Lock()
-	if s.diagnostics[node].expires.After(now) || len(s.diagnostics) >= 32 {
+	if s.diagnostics[node].expires.After(now) || len(s.diagnostics) >= maxDiagnosticChecks {
 		s.mu.Unlock()
 		return false, nil
 	}
