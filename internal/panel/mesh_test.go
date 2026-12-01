@@ -19,7 +19,8 @@ func TestMeshJoinRequiresActiveMembershipAndKeepsNodeKeysSeparate(t *testing.T) 
 	}))
 	defer backend.Close()
 	s, err := Open(Options{
-		Database: filepath.Join(t.TempDir(), "mesh.db"), PublicURL: "https://panel.example.test", MeshBackend: backend.URL,
+		Database: filepath.Join(t.TempDir(), "mesh.db"), PublicURL: "http://127.0.0.1:38571",
+		MeshURL: "https://mesh.example.test", MeshBackend: backend.URL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -42,6 +43,12 @@ func TestMeshJoinRequiresActiveMembershipAndKeepsNodeKeysSeparate(t *testing.T) 
 		t.Fatal(err)
 	}
 	handler := s.Handler()
+	control := httptest.NewRecorder()
+	handler.ServeHTTP(control, httptest.NewRequest(http.MethodGet, "/api/mesh-control", nil))
+	if control.Code != http.StatusOK || strings.TrimSpace(control.Body.String()) != "https://mesh.example.test" ||
+		control.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected mesh discovery response: %d %q", control.Code, control.Body.String())
+	}
 	join := func(id int, credential string, want int) {
 		t.Helper()
 		r := httptest.NewRequest(http.MethodPost, "/api/node/overlay-join", nil)

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,21 +28,22 @@ type meshKey struct {
 }
 
 type meshControl struct {
-	proxy http.Handler
-	issue func(context.Context) (string, error)
-	limit *rate.Limiter
+	origin string
+	proxy  http.Handler
+	issue  func(context.Context) (string, error)
+	limit  *rate.Limiter
 
 	mu   sync.Mutex
 	keys map[int64]meshKey
 	tidy time.Time
 }
 
-func openMesh(publicURL, backend string) (*meshControl, error) {
+func openMesh(origin, backend string) (*meshControl, error) {
 	if backend == "" {
 		return nil, nil
 	}
-	if wire.MeshDomain(publicURL) == "" {
-		return nil, errors.New("mesh control requires the public HTTPS panel origin")
+	if wire.MeshDomain(origin) == "" {
+		return nil, errors.New("mesh control requires a public HTTPS origin")
 	}
 	target, err := url.Parse(backend)
 	if err != nil || target.Scheme != "http" || target.Hostname() == "" || target.User != nil || target.Path != "" ||
@@ -58,7 +60,12 @@ func openMesh(publicURL, backend string) (*meshControl, error) {
 			http.Error(w, "mesh control temporarily unavailable", http.StatusBadGateway)
 		},
 	}
-	return &meshControl{proxy: proxy, issue: issueMeshKey, limit: rate.NewLimiter(4, 32), keys: make(map[int64]meshKey)}, nil
+	return &meshControl{origin: strings.TrimSuffix(origin, "/"), proxy: proxy, issue: issueMeshKey, limit: rate.NewLimiter(4, 32), keys: make(map[int64]meshKey)}, nil
+}
+
+func (m *meshControl) controlURL(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = fmt.Fprintln(w, m.origin)
 }
 
 func issueMeshKey(ctx context.Context) (string, error) {

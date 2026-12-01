@@ -204,6 +204,9 @@ func (s *Server) saveGroup(w http.ResponseWriter, r *http.Request, u User) {
 			return
 		}
 		wasEntry = existing.Kind == "entry" || existing.Kind == "both"
+		if firstNonempty(existing.RelayMode, "tls") != firstNonempty(g.RelayMode, "tls") {
+			g.Routing.ApplyRelayMode = true
+		}
 		g.Owner = existing.Owner
 	} else if u.Admin {
 		if !personal && (g.Kind == "relay" || g.Kind == "both") {
@@ -218,7 +221,7 @@ func (s *Server) saveGroup(w http.ResponseWriter, r *http.Request, u User) {
 		g.AllowedFrom, g.AllowedTo = nil, nil
 		g.Folder, g.Note, g.ShowOrder, g.HideStatus = "", "", 0, false
 		g.ConnectHost, g.FallbackGroup = "", 0
-		g.Routing = wire.RelayRouting{ApplyRelayMode: g.RelayMode != ""}
+		g.Routing = wire.RelayRouting{ApplyRelayMode: g.Routing.ApplyRelayMode || g.RelayMode != ""}
 	} else {
 		// Legacy clients can send a single group. An explicit list takes precedence,
 		// including an empty list that clears an existing authorization.

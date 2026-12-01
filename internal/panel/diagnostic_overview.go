@@ -181,12 +181,12 @@ func overviewMeasurements(targets []string, job probeOverviewJob, result wire.Di
 				if target < 0 {
 					continue
 				}
-				status, latency := trace.Measurement()
+				status, latency, precise := trace.Measurement()
 				if status == "ok" && !lane.MeasuresTarget {
-					status, latency = "unmeasured", 0
+					status, latency, precise = "unmeasured", 0, 0
 				}
 				measurements = append(measurements, wire.ProbeMeasurement{Network: lane.Network, Lane: lane.Lane,
-					Target: target, Exit: trace.Exit, Status: status, LatencyMS: latency})
+					Target: target, Exit: trace.Exit, Status: status, LatencyMS: latency, LatencyUS: precise})
 			}
 		}
 	}
@@ -200,6 +200,7 @@ func overviewMeasurements(targets []string, job probeOverviewJob, result wire.Di
 		if !slices.Contains([]string{"tcp", "udp"}, measurement.Network) || !slices.Contains([]string{"primary", "backup"}, measurement.Lane) ||
 			measurement.Target < 0 || measurement.Target >= len(targets) || measurement.Path < 0 || measurement.Path > wire.MaxProbeMeasurements ||
 			measurement.LatencyMS < 0 || measurement.LatencyMS > 6000 ||
+			!validProbePrecision(measurement.LatencyMS, measurement.LatencyUS) ||
 			!slices.Contains([]string{"ok", "timeout", "failed", "unavailable", "unmeasured", "restricted", "busy", "not_run"}, measurement.Status) {
 			continue
 		}

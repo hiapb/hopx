@@ -4,6 +4,7 @@ import { Radar, RefreshCw } from "lucide-react";
 import type { Rule } from "./api";
 import { diagnosticEvents } from "./diagnostic-events";
 import { NodeFlag, nodeDisplayName } from "./node-location";
+import { probeLatency } from "./probe-latency";
 
 type Measurement = {
   network: "tcp" | "udp";
@@ -13,6 +14,7 @@ type Measurement = {
   exitName?: string;
   status: string;
   latencyMs: number;
+  latencyUs?: number;
 };
 
 type OverviewNode = {
@@ -67,7 +69,7 @@ function TargetLatency({ measurements, nodeStatus }: { measurements: Measurement
         return <li key={`${item.network}/${item.lane}/${item.path ?? 0}`}>
           {showRoute && <span className="probe-overview-path">{label}</span>}
           <span className="probe-overview-reading" data-tone={measurementTone(item.status)}>
-            {item.status === "ok" ? (item.latencyMs ? `${item.latencyMs} ms` : "< 1 ms") : statusLabel[item.status] || "未测量"}
+            {item.status === "ok" ? probeLatency(item.latencyMs, item.latencyUs) : statusLabel[item.status] || "未测量"}
           </span>
         </li>;
       })}

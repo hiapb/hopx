@@ -38,26 +38,26 @@ func (r meterRouter) Dial(ctx context.Context, network, address string, options 
 	dialContext := ctx
 	var route AuthorizedTarget
 	var exitStarted time.Time
+	var acknowledge func() error
+	if guard != nil && probeRequested(network, guard.lineProbe) {
+		var cancel context.CancelFunc
+		dialContext, cancel = context.WithTimeout(ctx, 1200*time.Millisecond)
+		defer cancel()
+		// Acknowledge the authenticated request before DNS or target I/O.
+		acknowledge = func() error {
+			if err := guard.acknowledgeLineProbe(); err != nil {
+				return err
+			}
+			exitStarted = time.Now()
+			return nil
+		}
+	}
 	if r.authorize != nil {
 		if guard == nil || guard.ticket == "" {
 			return nil, errors.New("overlay authorization required")
 		}
-		var onAuthorized func() error
-		if probeRequested(network, guard.lineProbe) {
-			var cancel context.CancelFunc
-			dialContext, cancel = context.WithTimeout(ctx, 1200*time.Millisecond)
-			defer cancel()
-			// Acknowledge the scoped request before DNS or target I/O so the entrance can measure the private round trip.
-			onAuthorized = func() error {
-				if err := guard.acknowledgeLineProbe(); err != nil {
-					return err
-				}
-				exitStarted = time.Now()
-				return nil
-			}
-		}
 		var err error
-		route, err = r.authorize(dialContext, guard.RemoteAddr(), guard.ticket, network, address, onAuthorized)
+		route, err = r.authorize(dialContext, guard.RemoteAddr(), guard.ticket, network, address, acknowledge)
 		if err != nil {
 			if !exitStarted.IsZero() && network == "tcp" {
 				guard.recordExitProbe(exitStarted, err)
@@ -75,6 +75,10 @@ func (r meterRouter) Dial(ctx context.Context, network, address string, options 
 			return nil, err
 		}
 		dialContext, address, guard.ticket = dial, route.Address, route.Meter
+	} else if acknowledge != nil {
+		if err := acknowledge(); err != nil {
+			return nil, err
+		}
 	}
 	first := dialContext
 	if route.Alternate != "" {
@@ -115,13 +119,15 @@ func (r meterRouter) Dial(ctx context.Context, network, address string, options 
 			target.Close()
 			return nil, err
 		}
-		if probeEcho {
-			// Use the authorized, metered UDP socket for the diagnostic's single datagram.
-			started := time.Now()
-			probeErr := echoProbe(dialContext, target, []byte(guard.lineProbe))
+	}
+	if probeEcho {
+		started := time.Now()
+		probeErr := err
+		if err == nil {
+			probeErr = echoProbe(dialContext, target, []byte(guard.lineProbe))
 			_ = target.SetDeadline(time.Time{})
-			guard.recordExitProbe(started, probeErr)
 		}
+		guard.recordExitProbe(started, probeErr)
 	}
 	return target, err
 }
@@ -150,14 +156,17 @@ type meterNegotiation struct {
 }
 
 func (c *meterNegotiation) Write(p []byte) (int, error) {
-	if c.ticket == "" {
+	if c.ticket == "" && (c.timing == nil || !c.timing.sent.IsZero()) {
 		return c.Conn.Write(p)
 	}
 	var request relay.Request
 	if _, err := request.ReadFrom(bytes.NewReader(p)); err != nil {
 		return 0, err
 	}
-	metadata := map[string]string{meterFeature: c.ticket}
+	metadata := make(map[string]string, 2)
+	if c.ticket != "" {
+		metadata[meterFeature] = c.ticket
+	}
 	if c.timing != nil {
 		metadata[lineProbeFeature] = c.timing.request
 		c.timing.sent = time.Now()
@@ -185,6 +194,12 @@ func (c *meterNegotiation) Read(p []byte) (int, error) {
 				return 0, err
 			}
 			c.timing.exit = readExitTiming(relayFeature(response.Features, lineProbeFeature))
+			if c.timing.exit != nil {
+				precise, _ := strconv.ParseInt(relayFeature(response.Features, lineProbePrecisionFeature), 10, 64)
+				if precise > 0 && precise/1000 == c.timing.exit.LatencyMS {
+					c.timing.exit.LatencyUS = precise
+				}
+			}
 			if c.timing.exit != nil && c.timing.exit.Status == "failed" {
 				c.timing.exit.TimedOut = relayFeature(response.Features, lineProbeTimeoutFeature) == "1"
 			}
@@ -222,6 +237,7 @@ func (c *guard) Write(p []byte) (int, error) {
 	}
 	if timing != nil {
 		metadata[lineProbeFeature] = timing.Status + ":" + strconv.FormatInt(timing.LatencyMS, 10)
+		metadata[lineProbePrecisionFeature] = strconv.FormatInt(timing.LatencyUS, 10)
 		if timing.TimedOut {
 			metadata[lineProbeTimeoutFeature] = "1"
 		}

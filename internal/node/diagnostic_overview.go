@@ -80,7 +80,7 @@ func (e *Engine) probeAllRuleLinks(ctx context.Context, active *ruleRuntime, tas
 				trace, err := probeRuleTarget(ctx, active, job.lane, job.path, targets[result.Target])
 				<-e.slots
 				if err == nil {
-					result.Status, result.LatencyMS = trace.Measurement()
+					result.Status, result.LatencyMS, result.LatencyUS = trace.Measurement()
 				} else {
 					var timeout net.Error
 					if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout() {

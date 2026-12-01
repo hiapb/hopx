@@ -381,6 +381,7 @@ type Sync struct {
 	OverlayRole       OverlayRole       `json:"overlayRole,omitempty"`
 	OverlayConfigured *bool             `json:"overlayConfigured,omitempty"`
 	MeshAvailable     bool              `json:"meshAvailable,omitempty"`
+	MeshURL           string            `json:"meshURL,omitempty"`
 	OverlayRevision   string            `json:"overlayRevision,omitempty"`
 	OverlayAccess     []OverlayAccess   `json:"overlayAccess,omitempty"`
 	LiveBandwidth     bool              `json:"liveBandwidth,omitempty"`
@@ -411,6 +412,7 @@ type Device struct {
 	AcceptHAProxyHandoff bool           `json:"-"`
 	AcceptPing           bool           `json:"acceptPing,omitempty"`
 	ActiveRelayMode      string         `json:"-"`
+	DesiredRelayMode     string         `json:"desiredRelayMode,omitempty"`
 	RelayModeError       string         `json:"relayModeError,omitempty"`
 	NativeUDPKey         string         `json:"-"`
 	NativeUDP            bool           `json:"nativeUDP,omitempty"`
@@ -501,51 +503,58 @@ type ProbeMeasurement struct {
 	Exit      int64  `json:"exit,omitempty"`
 	Status    string `json:"status"`
 	LatencyMS int64  `json:"latencyMs"`
+	LatencyUS int64  `json:"latencyUs,omitempty"`
 }
 
 // Measurement reduces a trace to the outcome and round-trip or connection time shown in the overview.
-func (p RouteTrace) Measurement() (string, int64) {
+func (p RouteTrace) Measurement() (string, int64, int64) {
 	if p.Total != nil {
 		if p.Total.Status == "ok" {
-			return "ok", p.Total.LatencyMS
+			return "ok", p.Total.LatencyMS, p.Total.LatencyUS
 		}
 		for _, step := range p.Steps {
 			if step.TimedOut {
-				return "timeout", 0
+				return "timeout", 0, 0
 			}
 		}
 		if p.Total.TimedOut {
-			return "timeout", 0
+			return "timeout", 0, 0
 		}
 		if p.Total.Status == "failed" {
-			return "failed", 0
+			return "failed", 0, 0
 		}
 		if len(p.Steps) != 0 && p.Steps[0].Phase == "direct_policy" {
-			return "unavailable", 0
+			return "unavailable", 0, 0
 		}
-		return "unmeasured", 0
+		return "unmeasured", 0, 0
 	}
-	var latency int64
+	var latency, microseconds int64
+	precise := true
 	for _, step := range p.Steps {
 		switch step.Status {
 		case "ok":
 			latency += step.LatencyMS
+			microseconds += step.LatencyUS
+			precise = precise && step.LatencyUS != 0
 		case "failed":
 			if step.TimedOut {
-				return "timeout", 0
+				return "timeout", 0, 0
 			}
 			if step.Phase == "target_policy" {
-				return "restricted", 0
+				return "restricted", 0, 0
 			}
-			return "failed", 0
+			return "failed", 0, 0
 		default:
-			return "unmeasured", 0
+			return "unmeasured", 0, 0
 		}
 	}
 	if len(p.Steps) == 0 {
-		return "unmeasured", 0
+		return "unmeasured", 0, 0
 	}
-	return "ok", latency
+	if precise {
+		return "ok", microseconds / 1000, microseconds
+	}
+	return "ok", latency, 0
 }
 
 type RecentRoute struct {
@@ -601,6 +610,7 @@ type ProbeStep struct {
 	Status      string `json:"status"`
 	Phase       string `json:"phase,omitempty"`
 	LatencyMS   int64  `json:"latencyMs"`
+	LatencyUS   int64  `json:"latencyUs,omitempty"`
 	TimedOut    bool   `json:"timedOut,omitempty"`
 }
 

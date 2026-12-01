@@ -66,7 +66,6 @@ type nodeOverlay struct {
 	nextInstall   time.Time
 	nextJoin      time.Time
 	joinStatus    string
-	meshDomain    string
 	join          func(context.Context) (wire.MeshJoin, error)
 	paths         map[string]string
 	seen          time.Time
@@ -205,7 +204,7 @@ func (o *nodeOverlay) refreshRoutePeers(engine *Engine) {
 	}
 }
 
-func (o *nodeOverlay) discover(engine *Engine, exit bool, port int, autoJoin bool) {
+func (o *nodeOverlay) discover(engine *Engine, exit bool, port int, autoJoin bool, meshDomain string) {
 	ctx, cancel := context.WithTimeout(o.ctx, 2*time.Second)
 	defer cancel()
 	o.refreshRoutePeers(engine)
@@ -316,7 +315,7 @@ func (o *nodeOverlay) discover(engine *Engine, exit bool, port int, autoJoin boo
 				next.Error = "无法准备私网中继证书"
 			} else {
 				listenerContext, stop := context.WithCancel(o.ctx)
-				managed := o.meshDomain != "" && next.Tailnet == o.meshDomain
+				managed := meshDomain != "" && next.Tailnet == meshDomain
 				o.listener, err = o.listenExit(listenerContext, engine, next.Address, port, managed)
 				if err != nil {
 					stop()

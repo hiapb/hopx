@@ -13,22 +13,34 @@ need() { command -v "$1" >/dev/null || die "缺少命令 $1"; }
 recorded() { [[ -f $state_file ]] && cat "$state_file" || true; }
 instance() { workdir=$(recorded); [[ -n $workdir && -f $workdir/.env ]] || die '未检测到部署'; }
 compose() {
-  local project HOPX_MESH_BACKEND=''
+  local project HOPX_MESH_BACKEND='' HOPX_MESH_URL=''
   local -a options=()
   project=$(getenv HOPX_COMPOSE_PROJECT)
   if [[ -n $project ]]; then options=(-p "$project"); fi
   if [[ -s $workdir/data/mesh/config.yaml ]]; then
     options+=(--profile mesh)
     HOPX_MESH_BACKEND=http://headscale:8080
+    HOPX_MESH_URL=$(mesh_origin)
   fi
-  export HOPX_MESH_BACKEND
+  export HOPX_MESH_BACKEND HOPX_MESH_URL
   docker compose ${options[@]+"${options[@]}"} --project-directory "$workdir" --env-file "$workdir/.env" -f "$workdir/compose.yaml" "$@"
+}
+
+mesh_origin() {
+  local origin
+  origin=$(getenv HOPX_MESH_URL)
+  if [[ -z $origin ]]; then origin=$(getenv HOPX_PUBLIC_URL); fi
+  printf '%s\n' "${origin%/}"
+}
+
+valid_mesh_origin() {
+  [[ $1 =~ ^https://([A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\])(:[0-9]{1,5})?$ ]]
 }
 
 configure_mesh() {
   local public domain mesh="$workdir/data/mesh"
-  public=$(getenv HOPX_PUBLIC_URL)
-  [[ $public =~ ^https://([A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\])(:[0-9]{1,5})?$ ]] || return 0
+  public=$(mesh_origin)
+  valid_mesh_origin "$public" || return 0
   domain=$(printf '%s' "$public" | openssl dgst -sha256 | awk '{print "hopx-" substr($NF,1,16) ".internal"}')
   install -d -m 0700 "$mesh"
   cat > "$mesh/policy.next" <<'EOF'
@@ -122,6 +134,20 @@ save_management_script() {
 access() {
   say "访问地址：$(getenv HOPX_PUBLIC_URL)"
   say "数据目录：$workdir/data"
+  local origin headers
+  origin=$(mesh_origin)
+  if [[ ! -s $workdir/data/mesh/config.yaml ]]; then
+    say '自动组网未启用。可在升级时用 HOPX_MESH_URL 指定可直连的 HTTPS 控制地址。'
+    return 0
+  fi
+  say "组网控制地址：$origin"
+  if command -v curl >/dev/null && headers=$(curl --proto '=https' -sS --max-time 6 -o /dev/null -D - "$origin/key?v=123" 2>/dev/null); then
+    if grep -Eiq '^cf-ray:' <<< "$headers"; then
+      say '组网控制地址经过 Cloudflare 代理。请用 HOPX_MESH_URL 指定 DNS only 的 HTTPS 地址，反代须支持 Tailscale 协议升级。'
+    elif ! grep -Eiq '^content-type: application/json([[:space:];]|$)' <<< "$headers"; then
+      say '公网组网控制接口未返回 Headscale 响应，请检查该地址的 HTTPS 反代。'
+    fi
+  fi
 }
 
 image_label() { printf 'hopx:%s' "$1"; }
@@ -257,6 +283,9 @@ install_service() (
   public=${public:-http://127.0.0.1:$port}
   local url_pattern='^https?://([A-Za-z0-9._-]+|\[[A-Fa-f0-9:]+\])(:[0-9]{1,5})?$'
   [[ $public =~ $url_pattern ]] || die '面板访问 URL 格式无效'
+  local mesh_override=${HOPX_MESH_URL:-}
+  mesh_override=${mesh_override%/}
+  [[ -z $mesh_override ]] || valid_mesh_origin "$mesh_override" || die '组网控制地址必须是 HTTPS 域名或 IP，不能带路径。'
   if command -v lsof >/dev/null && lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
     die "端口 $port 已被占用"
   fi
@@ -305,6 +334,7 @@ HOPX_PORT=$port
 HOPX_HOST=$bind
 HOPX_ADMIN=$name
 HOPX_PUBLIC_URL=$public
+HOPX_MESH_URL=$mesh_override
 HOPX_PAYMENT_SECRET=$(secret 32)
 ENV
   configure_mesh
@@ -510,6 +540,9 @@ upgrade_service() (
   instance
   local source source_checkout source_tmp version image previous staged node_version='' arch script
   local publish_nodes=true
+  local mesh_override=${HOPX_MESH_URL:-}
+  mesh_override=${mesh_override%/}
+  [[ -z $mesh_override ]] || valid_mesh_origin "$mesh_override" || die '组网控制地址必须使用 HTTPS 且不能带路径。'
   version=$(get_version)
   image=$(image_label "$version")
   previous=$(getenv HOPX_IMAGE)
@@ -544,11 +577,21 @@ upgrade_service() (
   fi
   cp -- "$workdir/.env" "$workdir/.env.previous"
   cp -- "$workdir/compose.yaml" "$workdir/compose.yaml.previous"
+  if [[ -s $workdir/data/mesh/config.yaml ]]; then
+    cp -- "$workdir/data/mesh/config.yaml" "$source_tmp/mesh-config.previous"
+  fi
   cp -- "$source/compose.yaml" "$workdir/compose.yaml"
   awk -v image="$image" '/^HOPX_IMAGE=/{print "HOPX_IMAGE=" image;next}!/^HOPX_PASSWORD=/' "$workdir/.env.previous" > "$workdir/.env"
+  if [[ -n $mesh_override ]]; then
+    awk '!/^HOPX_MESH_URL=/' "$workdir/.env" > "$source_tmp/env.mesh"
+    printf 'HOPX_MESH_URL=%s\n' "$mesh_override" >> "$source_tmp/env.mesh"
+    cp -- "$source_tmp/env.mesh" "$workdir/.env"
+  fi
   configure_mesh
   if ! HOPX_PASSWORD= compose up -d --wait --wait-timeout 100; then
-    if ! grep -q '^  headscale:' "$workdir/compose.yaml.previous" && [[ -s $workdir/data/mesh/config.yaml ]]; then
+    if [[ -f $source_tmp/mesh-config.previous ]]; then
+      cp -- "$source_tmp/mesh-config.previous" "$workdir/data/mesh/config.yaml"
+    elif [[ -s $workdir/data/mesh/config.yaml ]]; then
       compose stop headscale || true
       compose rm -f headscale || true
       mv -- "$workdir/data/mesh/config.yaml" "$workdir/data/mesh/config.disabled"

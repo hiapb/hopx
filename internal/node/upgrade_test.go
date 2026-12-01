@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,11 +11,116 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"hopx/internal/certificate"
+	"hopx/internal/relay"
 	"hopx/internal/wire"
 )
+
+func TestRunningExitSwitchesToHTTPS(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	stateDir := t.TempDir()
+	bind := freeTCP(t)
+	cert, key, err := certificate.SelfSigned(bind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const relayToken = "local-protocol-fixture"
+	if err := toFile(filepath.Join(stateDir, "identity.json"), localState{Identity: wire.Identity{ID: 1, Token: "test"},
+		RelayKey: key, Registration: wire.Registration{RelayAddress: bind, RelayCert: cert, RelayToken: relayToken, RelayTransport: "wss-mux"}}); err != nil {
+		t.Fatal(err)
+	}
+	var switchMode atomic.Bool
+	active := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var heartbeat wire.Heartbeat
+		if err := json.NewDecoder(r.Body).Decode(&heartbeat); err != nil {
+			http.Error(w, "invalid heartbeat", http.StatusBadRequest)
+			return
+		}
+		select {
+		case active <- heartbeat.ActiveRelayMode:
+		default:
+		}
+		reply := wire.Sync{}
+		if switchMode.Load() {
+			reply.RelayMode = "https"
+		}
+		_ = json.NewEncoder(w).Encode(reply)
+	}))
+	defer server.Close()
+	ended := make(chan error, 1)
+	go func() {
+		ended <- Run(ctx, Settings{Panel: server.URL, Directory: stateDir, RelayListen: bind,
+			MaxListeners: 8, MaxConnections: 16, Period: 100 * time.Millisecond})
+	}()
+	defer func() {
+		cancel()
+		if err := <-ended; err != nil {
+			t.Error(err)
+		}
+	}()
+	waitForMode := func(want string) {
+		t.Helper()
+		for {
+			select {
+			case mode := <-active:
+				if mode == want {
+					return
+				}
+			case <-ctx.Done():
+				t.Fatalf("exit did not switch to %q", want)
+			}
+		}
+	}
+	waitForMode("wss-mux")
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		for {
+			conn, err := target.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer conn.Close(); _, _ = io.Copy(conn, conn) }()
+		}
+	}()
+	dial := func(mode string) net.Conn {
+		t.Helper()
+		path, err := relay.Prepare([]wire.Hop{{Addr: bind, Cert: cert, Token: relayToken, Transport: mode}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := path.Dial(ctx, "tcp", target.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+	old := dial("wss-mux")
+	defer old.Close()
+	switchMode.Store(true)
+	waitForMode("https")
+	current := dial("https")
+	defer current.Close()
+	for _, conn := range []net.Conn{old, current} {
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.WriteString(conn, "ok"); err != nil {
+			t.Fatal(err)
+		}
+		var reply [2]byte
+		if _, err := io.ReadFull(conn, reply[:]); err != nil || string(reply[:]) != "ok" {
+			t.Fatalf("forwarding stopped during switch: %q, %v", reply, err)
+		}
+	}
+}
 
 func TestUpgradeConfirmsWithUnreachableForwardTarget(t *testing.T) {
 	t.Run("fresh config", func(t *testing.T) { testUpgradeConfirmation(t, false, false) })

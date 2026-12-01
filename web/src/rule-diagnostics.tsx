@@ -7,10 +7,11 @@ import type { Group, Rule } from "./api";
 import DismissibleTooltip from "./dismissible-tooltip";
 import { diagnosticEvents } from "./diagnostic-events";
 import { NodeFlag, nodeDisplayName } from "./node-location";
+import { probeLatency } from "./probe-latency";
 import { relayModeLabel } from "./relay-protocols";
 import TrafficRatio from "./traffic-ratio";
 
-type Step = { groupId?: number; transport?: string; overlayMode?: string; status: string; phase?: string; latencyMs: number; timedOut?: boolean };
+type Step = { groupId?: number; transport?: string; overlayMode?: string; status: string; phase?: string; latencyMs: number; latencyUs?: number; timedOut?: boolean };
 type Trace = { steps: Step[]; target?: string; total?: Step; exit?: number };
 type Link = { network: string; lane: string; measuresTarget: boolean; traces: Trace[] | null };
 type Exit = { id: number; name: string; backup?: boolean };
@@ -40,7 +41,7 @@ async function streamDiagnostic(path: string, signal: AbortSignal, onProgress: (
   throw new Error("探测连接已中断，请重试");
 }
 
-type Stats = { attempts: number; failed: number; totalMs: number };
+type Stats = { attempts: number; failed: number; totalMs: number; subMsUs?: number };
 type Point = Stats & { at: number; samples: number; expected: number; recorded: number; status: string };
 type Segment = Stats & { index: number; groupId: number; transport: string; target: boolean; points: Point[] };
 type LaneChoice = { network: string; lane: string; measurement?: string };
@@ -71,6 +72,7 @@ const states: Record<string, [string, string]> = {
 
 const phaseLabels: Record<string, string> = {
   handshake: "传输握手", relay_connect: "连接中继", tcp_connect: "TCPing", target_connect: "打开目标连接", udp_echo: "UDP Echo", target_policy: "目标地址受限",
+  line_rtt: "链路往返", hop_dial: "TCP 建连", exit_dial: "TCP 建连", exit_echo: "UDP 回包", forward_connect: "经中继连接目标",
   direct_policy: "等待确认直连，探测已跳过",
   route_unavailable: "线路暂不可用", exit_connect: "连接出口",
 };
@@ -82,7 +84,8 @@ const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-dig
 const calendar = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const timestamp = (at: number) => calendar.format(at * 1000);
 const loss = (stats: Stats) => stats.attempts ? (stats.failed / stats.attempts * 100).toFixed(1).replace(/\.0$/, "") + "%" : "—";
-const average = (stats: Stats) => stats.attempts > stats.failed ? Math.round(stats.totalMs / (stats.attempts - stats.failed)) + " ms" : "—";
+const totalLatency = (stats: Stats) => stats.totalMs + (stats.subMsUs ?? 0) / 1000;
+const average = (stats: Stats) => stats.attempts > stats.failed ? probeLatency(totalLatency(stats) / (stats.attempts - stats.failed)) : "—";
 const periodLabels: Record<string, string> = {
   pending: "等待采样",
   awaiting: "等待回报",
@@ -116,7 +119,7 @@ const transportLabel = (transport?: string) => transport === "dtls" ? "DTLS" : t
 const overlayModeLabel: Record<string, string> = { direct: "Tailscale 直连", "peer-relay": "Tailscale Peer Relay", derp: "Tailscale DERP" };
 const entryDisplayName = (node: Entry) => nodeDisplayName(node, `入口 ${node.number}`);
 const exitLabel = (exit: Exit) => `${exit.name || "出口"} · ${exit.id}${exit.backup ? " · 备用" : ""}`;
-const probeValue = (step: Step) => step.status === "ok" ? step.latencyMs ? `${step.latencyMs} ms` : "< 1 ms"
+const probeValue = (step: Step) => step.status === "ok" ? probeLatency(step.latencyMs, step.latencyUs)
   : step.status === "failed" ? step.timedOut ? "超时" : "失败" : step.status === "skipped" ? "未到达" : "未测量";
 
 function Status({ status }: { status: string }) {
@@ -133,7 +136,7 @@ function HistoryChart({ points, range, label }: {
   const selectedIndex = points.findIndex(item => item.at === selection);
   const index = selectedIndex >= 0 ? selectedIndex : points.length - 1;
   const point = points[index];
-  const maxLatency = Math.max(1, ...points.map(p => p.totalMs / Math.max(1, p.attempts - p.failed)));
+  const maxLatency = Math.max(1, ...points.map(p => totalLatency(p) / Math.max(1, p.attempts - p.failed)));
   const axis = range === "live" ? clock : calendar;
   return (
     <div className="diagnostic-chart" aria-label={label + "时间线"}>
@@ -149,7 +152,7 @@ function HistoryChart({ points, range, label }: {
       </div>
       <div className="diagnostic-bars">
         {points.map(item => {
-          const latency = item.totalMs / Math.max(1, item.attempts - item.failed);
+          const latency = totalLatency(item) / Math.max(1, item.attempts - item.failed);
           const color = !item.attempts ? "empty" : item.failed === item.attempts ? "down" : item.failed > 0 ? "degraded" : "up";
           return (
             <DismissibleTooltip key={item.at} title={timestamp(item.at) + " · " + pointLabel(item)}>
@@ -296,9 +299,11 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   }, [rule.id, range, historySource, historyKey, liveRange ? checkedAt : 0]);
 
   const managedLine = entryGroup?.kind === "overlay";
-  const liveLinks = (entry?.links ?? []).filter(link => !exit || !!link.traces?.length).map(link => ({ ...link,
-    measurement: link.traces?.some(trace => trace.total) ? "line" : managedLine ? "legacy" : undefined,
-  }));
+  const liveLinks = (entry?.links ?? []).filter(link => !exit || !!link.traces?.length).map(link => {
+    const measured = link.traces?.find(trace => trace.total);
+    const measurement = measured ? (measured.steps.length > 2 ? "chain" : managedLine ? "line" : "split") : managedLine ? "legacy" : undefined;
+    return { ...link, measurement };
+  });
   const lanes = new Map<string, LaneChoice>();
   for (const link of [...liveLinks, ...(history?.lanes ?? [])]) lanes.set(laneKey(link), link);
   const activeLane = selectedLane && lanes.has(selectedLane) ? selectedLane
@@ -320,9 +325,11 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   const backup = activeChoice?.lane === "backup";
   const isUDP = activeChoice?.network === "udp";
   const totalLabel = isUDP ? "整条规则回包" : "整条规则建连";
-  const historyLabel = summary?.measurement === "line" ? totalLabel : "端到端";
+  const historyLabel = ["line", "split", "chain"].includes(summary?.measurement ?? "") ? totalLabel : "端到端";
   const segmentName = (item: Segment) => summary?.measurement === "line"
     ? item.target ? "出口到目标" : "端内延迟"
+    : summary?.measurement === "split" ? item.target ? "出口到目标" : "入口到出口"
+    : summary?.measurement === "chain" ? item.target ? "出口到目标" : `第 ${item.index + 1} 跳 · ${nameFor(item, item.index, false)}`
     : nameFor(item, item.index, item.target);
   const currentPath = backup ? result?.backupPath : result?.primaryPath;
   const configuredPath = backup ? rule.backupPath : rule.path;
@@ -337,8 +344,10 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
     failedStep ? timedOut || "链路未接通" : lastStep?.status === "unknown" ? "目标未测量" : lastStep?.status === "ok" ? "链路已接通"
       : trace.steps[0]?.phase === "direct_policy" || trace.steps[0]?.phase === "route_unavailable" ? "线路暂不可用" : "暂无探测结果";
   const actualExit = trace?.exit && selected?.exits?.find(item => item.id === trace.exit);
-  const lineMetrics = trace?.total ? [
-    { label: "端内延迟", description: "入口到出口往返", step: trace.steps[0] },
+  const split = trace?.total && trace.steps.length === 2;
+  const lineMetrics = split && trace?.total ? [
+    { label: managedLine ? "端内延迟" : "入口到出口",
+      description: ["链路往返", showPathDetails && (overlayModeLabel[trace.steps[0].overlayMode ?? ""] || transportLabel(trace.steps[0].transport))].filter(Boolean).join(" · "), step: trace.steps[0] },
     { label: "出口到目标", description: isUDP ? "UDP 回包" : "TCP 建连", step: trace.steps[1] },
     { label: totalLabel, description: "入口经出口到目标", step: trace.total },
   ] : [];
@@ -421,7 +430,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
           {liveRange && entry?.applyError && <Alert type="error" showIcon message={entry.applyError} />}
           {result && !entry && <p className="diagnostic-empty">入口组尚未接入设备</p>}
           {liveRange && entry?.status === "running" && !busy && !entry.links?.length && <p className="diagnostic-empty">
-            {entry.primary ? <><Status status={entry.primary.status} />{entry.primary.latencyMs} ms · 入口节点更新后可查看逐跳结果</>
+            {entry.primary ? <><Status status={entry.primary.status} />{probeLatency(entry.primary.latencyMs)} · 入口节点更新后可查看逐跳结果</>
               : !rule.enabled ? "启用规则后可探测链路。" : rule.tlsShared ? "共享 TLS 的目标链路在各 SNI 子规则中查看。" : "等待入口发回逐跳探测结果。"}
           </p>}
         </section>
@@ -429,14 +438,17 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
       <div className="diagnostic-lanes">
         {Array.from(lanes, ([key, lane]) => (
           <Button key={key} type={key === activeLane ? "primary" : "default"} size="small" aria-pressed={key === activeLane}
-            onClick={() => { setSelectedLane(key); setSelectedSegment(undefined); setAttempt(0); }}>{laneLabel(lane)}</Button>
+            onClick={() => { setSelectedLane(key); setSelectedSegment(undefined); setAttempt(0); }}>
+            {laneLabel(!lane.measurement && ["split", "chain"].some(measurement => lanes.has(laneKey({ ...lane, measurement })))
+              ? { ...lane, measurement: "legacy" } : lane)}
+          </Button>
         ))}
       </div>
 
       {range === "live" && live && (
-        <section className="diagnostic-section" aria-label={trace?.total ? "分段探测" : "逐跳探测"}>
+        <section className="diagnostic-section" aria-label={split ? "分段探测" : "逐跳探测"}>
           <div className="diagnostic-section-head">
-            <h3><Route size={17} />{trace?.total ? "分段探测" : "逐跳探测"}</h3><span className="muted">{path}</span>
+            <h3><Route size={17} />{split ? "分段探测" : "逐跳探测"}</h3><span className="muted">{path}</span>
           </div>
           {traces.length > 1 && <div className="diagnostic-attempts">
             {traces.map((sample, index) => (
@@ -444,7 +456,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
                 onClick={() => setAttempt(index)}>第 {index + 1} 次</Button>
             ))}
           </div>}
-          {trace?.total ? <>
+          {split ? <>
             <div className="diagnostic-metrics diagnostic-line-metrics">
               {lineMetrics.map(({ label, description, step }) => (
                 <div key={label} data-state={step.status}>
@@ -453,25 +465,28 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
               ))}
             </div>
             {trace.target && <p className="diagnostic-caption diagnostic-target">目标 <span className="mono">{trace.target}</span></p>}
-          </> : trace && entry ? <ol className="diagnostic-steps">
+          </> : trace && entry ? <><ol className="diagnostic-steps">
             <li data-state="ok">
               <span className="diagnostic-step-icon"><Server size={16} /></span>
               <div><strong className="diagnostic-node-name"><NodeFlag node={entry} />{entryDisplayName(entry)}</strong><small>探测起点</small></div>
             </li>
             {trace.steps.map((step, index) => {
               const target = index === trace.steps.length - 1;
+              const destination = target && trace.target ? trace.target : nameFor(step, index, target);
+              const source = index > 0 ? nameFor(trace.steps[index - 1], index - 1, false) : entryDisplayName(entry);
               return <li key={index} data-state={step.status}>
                 <span className="diagnostic-step-icon">{target ? <Crosshair size={16} /> : <GitBranch size={16} />}</span>
-                <div><strong>{target && trace.target ? trace.target : nameFor(step, index, target)}</strong>
+                <div><strong>{trace.total ? `${source} → ${destination}` : destination}</strong>
                   <small>{[showPathDetails && ((step.overlayMode && overlayModeLabel[step.overlayMode]) || transportLabel(step.transport)),
                     phaseLabels[!showPathDetails && step.phase === "direct_policy" ? "route_unavailable" : step.phase ?? ""]].filter(Boolean).join(" · ") ||
-                    (step.status === "unknown" ? "未启用 UDP Echo" : "等待上游链路")}</small></div>
+                    (step.status === "unknown" ? "未取得独立测量" : "等待上游链路")}</small></div>
                 <span className="diagnostic-step-result">
-                  {step.status === "unknown" ? "无目标样本" : probeValue(step)}
+                  {probeValue(step)}
                 </span>
               </li>;
             })}
-          </ol> : <p className="diagnostic-empty">当前没有可探测的出站路径。</p>}
+          </ol>{trace.total && <div className="diagnostic-section-head diagnostic-caption"><span>{totalLabel}</span><strong>{probeValue(trace.total)}</strong></div>}
+          </> : <p className="diagnostic-empty">当前没有可探测的出站路径。</p>}
         </section>
       )}
 

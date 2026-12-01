@@ -11,6 +11,7 @@ services:
       HOPX_PUBLIC_URL: ${HOPX_PUBLIC_URL:-}
       HOPX_PAYMENT_SECRET: ${HOPX_PAYMENT_SECRET:-}
       HOPX_MESH_BACKEND: ${HOPX_MESH_BACKEND:-}
+      HOPX_MESH_URL: ${HOPX_MESH_URL:-}
     ports:
       - "${HOPX_HOST:-127.0.0.1}:${HOPX_PORT:-38571}:38471"
     volumes:
@@ -29,6 +30,8 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     command: ["--config", "/data/mesh/config.yaml", "serve"]
+    environment:
+      HEADSCALE_SERVER_URL: ${HOPX_MESH_URL:-}
     volumes:
       - ./data/mesh:/data/mesh
     healthcheck:

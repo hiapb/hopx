@@ -418,6 +418,9 @@ func (s *Server) visibleDevices(u User, equipmentGroup int64) ([]wire.Device, er
 		}
 		registration := d.Registration
 		d.Registration = wire.Registration{Name: registration.Name, Region: registration.Region, RelayTransport: registration.RelayTransport}
+		if equipmentGroup != 0 && registration.RelayAddress != "" && g.Routing.ApplyRelayMode {
+			d.DesiredRelayMode = firstNonempty(g.RelayMode, "tls")
+		}
 		if showAdminIPs || (equipmentGroup != 0 && !u.Admin && g.Owner == u.ID) {
 			d.Address, d.IPv4, d.IPv6 = registration.Address, registration.IPv4, registration.IPv6
 		}
@@ -1390,6 +1393,9 @@ func (s *Server) syncNode(w http.ResponseWriter, r *http.Request) {
 		}
 		out.OverlayConfigured = &configured
 		out.MeshAvailable = s.mesh != nil && out.OverlayRole != wire.OverlayOff
+		if out.MeshAvailable {
+			out.MeshURL = s.mesh.origin
+		}
 	}
 	if input.AcceptExitMeter {
 		out.MeterKey, out.MeterGroup = s.meterKey.Public().(ed25519.PublicKey), group

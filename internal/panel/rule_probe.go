@@ -38,7 +38,7 @@ func boundedProbeLinks(links []wire.LinkProbe, attempts int) []wire.LinkProbe {
 					return nil
 				}
 			}
-			if total := trace.Total; total != nil && (trace.Hops != 1 || !validProbeStep(*total) || total.GroupID != 0 ||
+			if total := trace.Total; total != nil && (trace.Hops == 0 || !validProbeStep(*total) || total.GroupID != 0 ||
 				total.OverlayMode != "" || total.Transport != "" ||
 				(total.Phase != "forward_connect" && total.Phase != "forward_echo")) {
 				return nil
@@ -50,23 +50,30 @@ func boundedProbeLinks(links []wire.LinkProbe, attempts int) []wire.LinkProbe {
 
 func validProbeStep(step wire.ProbeStep) bool {
 	return step.GroupID >= 0 && step.LatencyMS >= 0 && step.LatencyMS <= 6000 && len(step.Transport) <= 12 && len(step.Phase) <= 20 &&
+		validProbePrecision(step.LatencyMS, step.LatencyUS) &&
 		(!step.TimedOut || step.Status == "failed") &&
 		slices.Contains([]string{"", "direct", "peer-relay", "derp"}, step.OverlayMode) &&
 		slices.Contains([]string{"ok", "failed", "skipped", "unknown"}, step.Status)
+}
+
+func validProbePrecision(milliseconds, microseconds int64) bool {
+	return microseconds == 0 || microseconds > 0 && microseconds/1000 == milliseconds
 }
 
 type probeStats struct {
 	Attempts int   `json:"attempts"`
 	Failed   int   `json:"failed"`
 	TotalMS  int64 `json:"totalMs"`
+	SubMSUS  int64 `json:"subMsUs,omitempty"`
 	Samples  int   `json:"samples"`
 }
 
-func (s *probeStats) add(status string, latency int64) {
+func (s *probeStats) add(status string, latency, precise int64) {
 	switch status {
 	case "ok":
 		s.Attempts++
 		s.TotalMS += latency
+		s.SubMSUS += precise % 1000
 	case "failed":
 		s.Attempts++
 		s.Failed++
@@ -338,8 +345,13 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 		}
 		for _, link := range links {
 			measurement := ""
-			if slices.ContainsFunc(link.Traces, func(trace wire.RouteTrace) bool { return trace.Total != nil }) {
-				measurement = "line"
+			if slices.ContainsFunc(link.Traces, func(trace wire.RouteTrace) bool { return trace.Hops > 1 && trace.Total != nil }) {
+				measurement = "chain"
+			} else if slices.ContainsFunc(link.Traces, func(trace wire.RouteTrace) bool { return trace.Total != nil }) {
+				measurement = "split"
+				if group.Kind == "overlay" {
+					measurement = "line"
+				}
 			} else if group.Kind == "overlay" {
 				measurement = "legacy"
 			}
@@ -363,11 +375,11 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 			sampledSegments := make(map[segmentKey]bool)
 			for _, trace := range link.Traces {
 				status := "skipped"
-				var latency int64
+				var latency, remainder int64
 				for i, step := range trace.Steps {
 					target := i == len(trace.Steps)-1
 					// A measured line segment describes its stage, even when successive samples use different exits.
-					if trace.Total != nil || hideTopology || !u.Admin && (step.OverlayMode != "" || step.Phase == "direct_policy") {
+					if measurement == "line" || hideTopology || !u.Admin && (step.OverlayMode != "" || step.Phase == "direct_policy") {
 						step.GroupID, step.Transport = 0, ""
 					}
 					groupKey := segmentKey{i, step.GroupID, step.Transport, target}
@@ -376,13 +388,13 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 						stats = &segmentHistory{points: make(map[int64]*probeStats)}
 						lane.segments[groupKey] = stats
 					}
-					stats.add(step.Status, step.LatencyMS)
+					stats.add(step.Status, step.LatencyMS, step.LatencyUS)
 					segmentPoint := stats.points[bucket]
 					if segmentPoint == nil {
 						segmentPoint = &probeStats{}
 						stats.points[bucket] = segmentPoint
 					}
-					segmentPoint.add(step.Status, step.LatencyMS)
+					segmentPoint.add(step.Status, step.LatencyMS, step.LatencyUS)
 					if !sampledSegments[groupKey] {
 						stats.Samples++
 						segmentPoint.Samples++
@@ -393,6 +405,7 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 						status = "failed"
 					case step.Status == "ok":
 						latency += step.LatencyMS
+						remainder += step.LatencyUS % 1000
 						if target && status != "failed" {
 							status = "ok"
 						}
@@ -400,10 +413,10 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 				}
 				if link.MeasuresTarget {
 					if trace.Total != nil {
-						status, latency = trace.Total.Status, trace.Total.LatencyMS
+						status, latency, remainder = trace.Total.Status, trace.Total.LatencyMS, trace.Total.LatencyUS%1000
 					}
-					lane.add(status, latency)
-					point.add(status, latency)
+					lane.add(status, latency+remainder/1000, remainder%1000)
+					point.add(status, latency+remainder/1000, remainder%1000)
 				}
 			}
 		}
@@ -438,7 +451,7 @@ func (s *Server) ruleProbeHistory(w http.ResponseWriter, r *http.Request, u User
 	}
 	for _, network := range []string{"tcp", "udp"} {
 		for _, name := range []string{"primary", "backup"} {
-			for _, measurement := range []string{"line", "", "legacy"} {
+			for _, measurement := range []string{"line", "split", "chain", "", "legacy"} {
 				lane := lanes[[3]string{network, name, measurement}]
 				if lane == nil {
 					continue

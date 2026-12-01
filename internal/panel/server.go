@@ -85,6 +85,7 @@ type Options struct {
 	CountryDatabase                                                          string
 	Version                                                                  string
 	MeshBackend                                                              string
+	MeshURL                                                                  string
 	Database, AdminName, AdminPassword, PublicURL, ReleaseDir, PaymentSecret string
 	UI                                                                       fs.FS
 }
@@ -186,7 +187,7 @@ func Open(o Options) (*Server, error) {
 		db.Close()
 		return nil, err
 	}
-	mesh, err := openMesh(o.PublicURL, o.MeshBackend)
+	mesh, err := openMesh(firstNonempty(o.MeshURL, o.PublicURL), o.MeshBackend)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -615,6 +616,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/node/register", s.registerNode)
 	m.HandleFunc("POST /api/node/sync", s.syncNode)
 	if s.mesh != nil {
+		m.HandleFunc("GET /api/mesh-control", s.mesh.controlURL)
 		m.Handle("GET /key", s.mesh.proxy)
 		m.Handle("POST /ts2021", s.mesh.proxy)
 		m.Handle("HEAD /machine/ping-response", s.mesh.proxy)

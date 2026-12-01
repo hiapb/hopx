@@ -94,7 +94,8 @@ record_tailscale_ownership() {
 
 join_managed_tailscale() (
   [[ -d $managed_tailscale ]] || return 0
-  local unit name account state control origin previous key last=0 now keyfile
+  local unit name account state control origin target previous key last=0 now keyfile
+  local -a reauth=()
   for unit in /etc/systemd/system/hopx-node{,-*}.service; do
     [[ -f $unit ]] || continue
     name=${unit##*/}
@@ -113,7 +114,6 @@ join_managed_tailscale() (
     [[ $key =~ ^hskey-auth-[A-Za-z0-9_-]{32,100}$ ]] || continue
     if ! timeout 3s tailscale status --json --peers=false | grep -E '"BackendState"[[:space:]]*:[[:space:]]*"NeedsLogin"' >/dev/null; then return 0; fi
     previous=$(timeout 3s tailscale debug prefs | sed -n 's/^[[:space:]]*"ControlURL":[[:space:]]*"\([^"[:space:]]*\)".*$/\1/p') || return 0
-    [[ -z $previous || $previous == "$origin" ]] || continue
     now=$(date +%s)
     if [[ -f /run/hopx-node/tailscale-join-attempt ]]; then
       IFS= read -r last < /run/hopx-node/tailscale-join-attempt || true
@@ -121,11 +121,15 @@ join_managed_tailscale() (
     if [[ $last =~ ^[0-9]+$ ]] && (( now >= last && now - last < 25 )); then return 0; fi
     [[ -f $state/tailscale.install ]] || continue
     printf '%s\n' "$now" > /run/hopx-node/tailscale-join-attempt
+    target=$(curl --proto '=https' -fsS --max-time 5 --max-filesize 256 "$origin/api/mesh-control") || return 0
+    [[ $target =~ ^https://([A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\])(:[0-9]{1,5})?$ ]] || return 0
+    [[ -z $previous || $previous == "$origin" || $previous == "$target" ]] || continue
+    if [[ -n $previous && $previous != "$target" ]]; then reauth=(--force-reauth); fi
     keyfile=$(mktemp)
     trap 'rm -f -- "$keyfile"' EXIT
     printf '%s' "$key" > "$keyfile"
-    if ! tailscale up --login-server="$origin" --auth-key="file:$keyfile" --accept-dns=false --accept-routes=false \
-      --ssh=false --advertise-exit-node=false --timeout=20s >/dev/null 2>&1; then
+    if ! tailscale up --login-server="$target" --auth-key="file:$keyfile" --accept-dns=false --accept-routes=false \
+      --ssh=false --advertise-exit-node=false --timeout=20s ${reauth[@]+"${reauth[@]}"} >/dev/null 2>&1; then
       printf '%s\n' 'HopX 自动入网失败，请检查面板 HTTPS 地址和反代的 Tailscale 协议升级。' >&2
     fi
     return 0

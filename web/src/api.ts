@@ -149,6 +149,7 @@ export type Node = {
   countryCode?: string;
   acceptHAProxy?: boolean;
   relayTransport?: string;
+  desiredRelayMode?: string;
   nativeUDP?: boolean;
   acceptPing?: boolean;
   nativeUDPError?: string;

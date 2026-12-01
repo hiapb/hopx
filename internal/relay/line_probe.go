@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	lineProbeFeature        = "hopx-probe"
-	lineProbeTimeoutFeature = "hopx-probe-timeout"
-	plainLineProbe          = "timing"
-	echoPrefix              = "hopx-probe:"
+	lineProbeFeature          = "hopx-probe"
+	lineProbeTimeoutFeature   = "hopx-probe-timeout"
+	lineProbePrecisionFeature = "hopx-probe-us"
+	plainLineProbe            = "timing"
+	echoPrefix                = "hopx-probe:"
 )
 
 type lineTiming struct {
@@ -37,28 +38,38 @@ func newLineTiming(network string, udpEcho bool) *lineTiming {
 	return timing
 }
 
-func (p *lineTiming) apply(ctx context.Context, trace *wire.RouteTrace, conn net.Conn, started time.Time, err error, metered bool) {
-	line, target := &trace.Steps[0], &trace.Steps[1]
+func (p *lineTiming) applyRoundTrip(line *wire.ProbeStep, ctx context.Context, err error) {
 	line.Phase = "line_rtt"
 	if p.line != nil {
-		line.Status, line.LatencyMS = p.line.Status, p.line.LatencyMS
+		line.Status, line.LatencyMS, line.LatencyUS = p.line.Status, p.line.LatencyMS, p.line.LatencyUS
 	} else if line.Status != "failed" {
-		line.Status, line.LatencyMS = "unknown", 0
+		line.Status, line.LatencyMS, line.LatencyUS = "unknown", 0, 0
+		if err != nil && p.sent.IsZero() {
+			line.Status = "failed"
+			line.TimedOut = errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+		}
 	}
-	*target = wire.ProbeStep{Status: "skipped", Phase: "exit_dial"}
-	if p.network == "udp" {
-		target.Phase = "exit_echo"
-	}
+}
+
+func (p *lineTiming) applyDial(step *wire.ProbeStep, phase string, err error) {
+	step.Phase = phase
 	if p.exit != nil {
-		target.Status, target.LatencyMS = p.exit.Status, p.exit.LatencyMS
-		target.TimedOut = p.exit.TimedOut
-	} else if line.Status != "failed" {
-		target.Status = "unknown"
+		step.Status, step.LatencyMS, step.LatencyUS = p.exit.Status, p.exit.LatencyMS, p.exit.LatencyUS
+		step.TimedOut = p.exit.TimedOut
+	} else if p.line != nil || (!p.sent.IsZero() && err == nil) {
+		step.Status = "unknown"
 	}
-	trace.Total = &wire.ProbeStep{Status: "unknown"}
+}
+
+func (p *lineTiming) apply(ctx context.Context, trace *wire.RouteTrace, conn net.Conn, started time.Time, err error, requireMeter, metered bool) {
+	phase, totalPhase := "exit_dial", "forward_connect"
+	if p.network == "udp" {
+		phase, totalPhase = "exit_echo", "forward_echo"
+	}
+	p.applyDial(&trace.Steps[len(trace.Steps)-1], phase, err)
+	trace.Total = &wire.ProbeStep{Status: "unknown", Phase: totalPhase}
 	if p.request != plainLineProbe {
-		trace.Total.Phase = "forward_echo"
-		if err == nil && metered {
+		if err == nil && (!requireMeter || metered) {
 			if p.exit != nil {
 				if p.exit.Status == "failed" {
 					err = errors.New("exit echo did not succeed")
@@ -70,18 +81,17 @@ func (p *lineTiming) apply(ctx context.Context, trace *wire.RouteTrace, conn net
 				stop()
 			}
 		}
-	} else {
+	} else if p.network == "udp" && err == nil {
 		// UDP forwarding without a configured echo has no target measurement.
-		if p.network == "udp" {
-			trace.Total.Phase = "forward_echo"
-			return
-		}
-		trace.Total.Phase = "forward_connect"
+		return
 	}
-	if err == nil && !metered {
+	if err == nil && requireMeter && !metered {
 		err = errors.New("relay did not acknowledge metering")
 	}
-	recordProbeStep(trace.Total, started, trace.Total.Phase, err)
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		err = context.DeadlineExceeded
+	}
+	recordProbeStep(trace.Total, started, totalPhase, err)
 }
 
 func (c *guard) acknowledgeLineProbe() error {

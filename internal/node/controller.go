@@ -258,6 +258,7 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	var overlayDiscovery sync.WaitGroup
 	role := wire.OverlayOff
 	var meshAvailable bool
+	var meshOrigin, meshDomain string
 	var previousTailscaleUse tailscaleUse
 	var nextTailscaleUseSync time.Time
 	defer func() {
@@ -536,8 +537,7 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 		if role != wire.OverlayOff {
 			if overlay == nil {
 				overlay = openOverlay(dataContext, settings.Directory)
-				if domain := wire.MeshDomain(settings.Panel); domain != "" {
-					overlay.meshDomain = domain
+				if wire.MeshDomain(settings.Panel) != "" {
 					identity := state.Identity
 					overlay.join = func(ctx context.Context) (wire.MeshJoin, error) {
 						var reply wire.MeshJoin
@@ -552,10 +552,11 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 			if time.Now().After(nextOverlayCheck) {
 				exit := role == wire.OverlayBoth || role == wire.OverlayExit
 				autoJoin := meshAvailable && overlay.join != nil
+				domain := meshDomain
 				if overlay.discovering.CompareAndSwap(false, true) {
 					overlayDiscovery.Go(func() {
 						defer overlay.discovering.Store(false)
-						overlay.discover(engine, exit, settings.TailscalePort, autoJoin)
+						overlay.discover(engine, exit, settings.TailscalePort, autoJoin, domain)
 					})
 				}
 				nextOverlayCheck = time.Now().Add(5 * time.Second)
@@ -673,6 +674,17 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 			engine.quota.apply(reply.QuotaGrants, reply.ClosedGrants)
 			nextRole := reply.OverlayRole
 			meshAvailable = reply.MeshAvailable
+			origin := ""
+			if meshAvailable {
+				origin = reply.MeshURL
+				if origin == "" {
+					origin = settings.Panel
+				}
+			}
+			if origin != meshOrigin {
+				meshOrigin = origin
+				meshDomain = wire.MeshDomain(origin)
+			}
 			if nextRole == "" && settings.TailscalePort > 0 {
 				nextRole = wire.OverlayBoth // Compatibility with panels that do not assign roles.
 			}
@@ -1199,8 +1211,10 @@ func probeRuleTarget(ctx context.Context, active *ruleRuntime, lane ruleProbeLan
 	overlay := active.rule.Overlay[path.FirstAddress()]
 	timeout := 1100 * time.Millisecond
 	var pathMode string
+	if hops := path.HopCount(); hops > 0 {
+		timeout = 2*time.Second + time.Duration(hops-1)*350*time.Millisecond
+	}
 	if overlay.Ticket != "" {
-		timeout = 2 * time.Second
 		if active.overlay != nil {
 			pathMode = active.overlay.pathMode(path.FirstAddress())
 		}

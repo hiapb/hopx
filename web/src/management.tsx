@@ -135,7 +135,7 @@ const groupFields: Field[] = [
     options: groupKinds,
     required: true,
   },
-  { name: "relayMode", label: "GOST 传输协议", kind: "select", options: relayModes, help: "供经过此设备组的 GOST 链路使用。新接入节点采用此默认值。" },
+  { name: "relayMode", label: "GOST 传输协议", kind: "select", options: relayModes, help: "保存后同步到已接入的公网中继节点。" },
   { name: "defaultNetwork", label: "默认监听协议", kind: "select", options: [
     { value: "tcp", label: "TCP" }, { value: "udp", label: "UDP" }, { value: "both", label: "TCP + UDP" },
   ] },
@@ -535,7 +535,6 @@ export default function Management({ page, user, refresh }: Props) {
       { value: "ipv6", label: "强制 IPv6" },
       { value: "static", label: "固定地址" },
     ] },
-    { name: "applyRelayMode", path: ["routing", "applyRelayMode"], label: "向已接入节点下发设备组协议", kind: "switch" },
     { name: "nativeUDP", path: ["routing", "nativeUDP"], label: "单跳原生 UDP（出口开放同端口 UDP）", kind: "switch" },
     { name: "staticAddress", path: ["routing", "staticAddress"], label: "固定出口地址（单节点，主机:端口）" },
     { name: "maxFailures", path: ["routing", "maxFailures"], label: "切换前连续失败次数（0 为关闭）", kind: "number" },
@@ -632,6 +631,9 @@ export default function Management({ page, user, refresh }: Props) {
     if (!editor) return;
     setWorking(true);
     const payload = { ...editor.value, ...value };
+    if (isGroupEditor && editor.value.id && value.relayMode && ["exit", "relay", "both"].includes(payload.kind)) {
+      payload.routing = { ...payload.routing, applyRelayMode: true };
+    }
     if (editor.path === "/admin/credit" || editor.path === "/admin/affiliate/credit") {
       try {
         if (!accounting) {
@@ -1690,7 +1692,7 @@ export default function Management({ page, user, refresh }: Props) {
       if (f.name === "statusVisibility") return editingKind !== "chain";
       if (f.name === "ingressMode" || f.name === "allowPrivateTargets") return editingKind === "entry" || editingKind === "both";
       if (f.name === "staticAddress") return routingMode === "static";
-      if (["addressMode", "nativeUDP", "applyRelayMode"].includes(f.name)) return ["exit", "relay", "both"].includes(editingKind);
+      if (["addressMode", "nativeUDP"].includes(f.name)) return ["exit", "relay", "both"].includes(editingKind);
       return ["entry", "relay", "both"].includes(editingKind);
     }
     if (f.name === "relayMode") return isTunnel || ["exit", "relay", "both"].includes(editingKind);
@@ -2041,6 +2043,8 @@ export default function Management({ page, user, refresh }: Props) {
             </span> },
             { title: "传输", dataIndex: "relayTransport", render: (value: string, node) => <Space size={4} wrap>
               {value ? relayModeLabel(value) : "—"}
+              {node.online && node.desiredRelayMode && node.desiredRelayMode !== (value || "tls") && !node.relayModeError &&
+                <Tag color="processing">等待切换至 {relayModeLabel(node.desiredRelayMode)}</Tag>}
               {node.nativeUDP && <Tag color="success">原生 UDP</Tag>}
               {node.nativeUDPError && <DismissibleTooltip title={node.nativeUDPError}><Tag color="error">UDP 监听失败</Tag></DismissibleTooltip>}
               {node.relayModeError && <DismissibleTooltip title={node.relayModeError}><Tag color="error">协议切换失败</Tag></DismissibleTooltip>}

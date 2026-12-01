@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/go-gost/core/auth"
@@ -126,6 +127,8 @@ func (s *Session) FirstAddress() string {
 	return s.groups[0].address
 }
 
+func (s *Session) HopCount() int { return len(s.groups) }
+
 func (s *Session) ProbeTCP(ctx context.Context, addr string) (wire.RouteTrace, error) {
 	trace := wire.RouteTrace{Hops: len(s.groups)}
 	conn, err := s.dial(ctx, "tcp", addr, &trace, "", nil, nil)
@@ -146,6 +149,9 @@ func (s *Session) ProbeAuthorized(ctx context.Context, network, addr string, udp
 		if transport == "" {
 			transport = "tls"
 		}
+		if i > 0 {
+			transport = strings.TrimSuffix(transport, "-mux")
+		}
 		if hop.reverseID != "" {
 			transport = "reverse"
 		} else if network == "udp" && len(hop.nativeKey) != 0 {
@@ -156,7 +162,7 @@ func (s *Session) ProbeAuthorized(ctx context.Context, network, addr string, udp
 	target := &trace.Steps[len(s.groups)]
 	target.Status = "skipped"
 	var timing *lineTiming
-	if len(s.groups) == 1 && ticket != "" {
+	if len(s.groups) != 0 && (network != "udp" || len(s.groups[0].nativeKey) == 0) {
 		timing = newLineTiming(network, udpEcho)
 	}
 	start := time.Now()
@@ -166,7 +172,7 @@ func (s *Session) ProbeAuthorized(ctx context.Context, network, addr string, udp
 		if conn != nil {
 			defer conn.Close()
 		}
-		timing.apply(ctx, &trace, conn, start, err, metered)
+		timing.apply(ctx, &trace, conn, start, err, ticket != "", metered)
 		return trace
 	}
 	if err != nil {
@@ -201,7 +207,8 @@ func recordProbeStep(step *wire.ProbeStep, started time.Time, phase string, err 
 	}
 	var timeout net.Error
 	step.TimedOut = errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout()
-	step.Phase, step.LatencyMS = phase, max(0, time.Since(started).Milliseconds())
+	step.Phase, step.LatencyUS = phase, max(1, time.Since(started).Microseconds())
+	step.LatencyMS = step.LatencyUS / 1000
 }
 
 func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.RouteTrace, ticket string, metered *bool, timing *lineTiming) (net.Conn, error) {
@@ -248,7 +255,7 @@ func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.Ro
 	if first.reverseID != "" && s.reverse != nil {
 		conn, err = s.reverse.Open(first.reverseID)
 	} else {
-		if (first.hop.Transport == "tls-mux" || first.hop.Transport == "wss-mux") && s.pool != nil {
+		if (first.hop.Transport == "tls-mux" || first.hop.Transport == "wss-mux") && s.pool != nil && (trace == nil || timing != nil) {
 			conn, err = s.pool.open(ctx, first)
 			multiplexed = err == nil
 		}
@@ -266,6 +273,10 @@ func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.Ro
 	cancelDial := context.AfterFunc(ctx, func() { _ = base.Close() })
 	defer cancelDial()
 	for i, e := range s.groups {
+		last := i+1 == len(s.groups)
+		if len(steps) != 0 && i == 0 && !multiplexed {
+			steps[i].Transport = strings.TrimSuffix(steps[i].Transport, "-mux")
+		}
 		var transport net.Conn
 		if i == 0 && (multiplexed || (e.reverseID != "" && s.reverse != nil)) {
 			transport = conn
@@ -289,32 +300,51 @@ func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.Ro
 			trace.Reached = i + 1
 		}
 		if len(steps) != 0 {
-			recordProbeStep(&steps[i], started, "handshake", nil)
+			if timing == nil {
+				recordProbeStep(&steps[i], started, "handshake", nil)
+			}
 			started = time.Now()
 		}
 		nextNetwork, nextAddr := network, addr
-		if i+1 < len(s.groups) {
+		if !last {
 			nextNetwork, nextAddr = "tcp", s.groups[i+1].address
 		}
-		if ticket != "" && i+1 == len(s.groups) {
-			negotiation := &meterNegotiation{Conn: transport, ticket: ticket, timing: timing}
+		if timing != nil || (last && ticket != "") {
+			negotiation := &meterNegotiation{Conn: transport, timing: timing}
+			var intermediate lineTiming
+			if last {
+				negotiation.ticket = ticket
+			} else {
+				intermediate.request = plainLineProbe
+				negotiation.timing = &intermediate
+			}
 			conn, err = e.connector.Connect(ctx, negotiation, nextNetwork, nextAddr)
-			*metered = negotiation.metered
+			if last {
+				*metered = negotiation.metered
+			}
+			if timing != nil {
+				if i == 0 {
+					negotiation.timing.applyRoundTrip(&steps[0], ctx, err)
+				}
+				if !last {
+					negotiation.timing.applyDial(&steps[i+1], "hop_dial", err)
+				}
+			}
 			if conn == negotiation {
 				conn = transport
 			}
 		} else {
 			conn, err = e.connector.Connect(ctx, transport, nextNetwork, nextAddr)
 		}
-		if len(steps) != 0 && i+1 == len(s.groups) {
+		if len(steps) != 0 && last && timing == nil {
 			phase := "target_connect"
 			if network == "tcp" {
-				phase = "tcp_connect"
+				phase = "forward_connect"
 			}
 			recordProbeStep(&steps[i+1], started, phase, err)
 		}
 		if err != nil {
-			if len(steps) != 0 && i+1 < len(s.groups) {
+			if len(steps) != 0 && !last && timing == nil {
 				recordProbeStep(&steps[i+1], started, "relay_connect", err)
 			}
 			transport.Close()
@@ -356,9 +386,7 @@ func (c *guard) Read(p []byte) (int, error) {
 			}
 		}
 		c.ticket = trafficFeature(req.Features)
-		if c.ticket != "" {
-			c.lineProbe = relayFeature(req.Features, lineProbeFeature)
-		}
+		c.lineProbe = relayFeature(req.Features, lineProbeFeature)
 		var data appendWriter
 		if _, err := req.WriteTo(&data); err != nil {
 			return 0, err
@@ -387,10 +415,7 @@ func newHandler(token string, meter MeterTarget) (connectionHandler, error) {
 }
 
 func newAuthorizedHandler(token string, meter MeterTarget, authorize AuthorizeTarget) (connectionHandler, error) {
-	var router chain.Router = xchain.NewRouter(chain.TimeoutRouterOption(5*time.Second), chain.LoggerRouterOption(log))
-	if meter != nil || authorize != nil {
-		router = meterRouter{Router: router, target: meter, authorize: authorize}
-	}
+	router := meterRouter{Router: xchain.NewRouter(chain.TimeoutRouterOption(5*time.Second), chain.LoggerRouterOption(log)), target: meter, authorize: authorize}
 	h := relayHandler.NewHandler(handler.LoggerOption(log), handler.AutherOption(authentication(token)), handler.RouterOption(router))
 	if err := h.Init(metadata.NewMetadata(map[string]any{"noDelay": true, "readTimeout": "8s"})); err != nil {
 		return nil, err

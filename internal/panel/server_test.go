@@ -61,6 +61,42 @@ func subscribeTestAdmin(t *testing.T, client *http.Client, base string) {
 	testRequest(t, client, "POST", fmt.Sprintf("%s/plans/%d/buy", base, plan.ID), nil, nil, 204, nil)
 }
 
+func TestExitGroupChangeOffersProtocolToExistingNodes(t *testing.T) {
+	s, err := Open(Options{Database: filepath.Join(t.TempDir(), "protocol.db"), AdminPassword: "fixture-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	server := httptest.NewServer(s.Handler())
+	defer server.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	base := server.URL + "/api"
+	testRequest(t, client, "POST", base+"/login", nil, map[string]string{"name": "admin", "password": "fixture-password"}, 200, nil)
+	group := wire.DeviceGroup{Name: "exit", Kind: "exit", Ratio: 1000, OfflineSeconds: 30, RelayMode: "wss-mux"}
+	testRequest(t, client, "POST", base+"/admin/groups", nil, group, 200, &group)
+	if _, err := s.db.Exec(`INSERT INTO devices(id,group_id,token,registration) VALUES(1,?,?,'{"relayAddress":"127.0.0.1:46666","relayTransport":"wss-mux"}')`, group.ID, digest("fixture-node")); err != nil {
+		t.Fatal(err)
+	}
+	group.RelayMode = "https"
+	testRequest(t, client, "PUT", fmt.Sprintf("%s/admin/groups/%d", base, group.ID), nil, group, 200, &group)
+	if !group.Routing.ApplyRelayMode {
+		t.Fatal("changing the protocol did not enable synchronization")
+	}
+	for _, mode := range []string{"wss-mux", "https"} {
+		var reply wire.Sync
+		testRequest(t, client, "POST", base+"/node/sync", map[string]string{"X-Node-ID": "1", "Authorization": "Bearer fixture-node"},
+			wire.Heartbeat{ActiveRelayMode: mode}, 200, &reply)
+		if reply.RelayMode != "https" {
+			t.Fatalf("existing exit received protocol %q", reply.RelayMode)
+		}
+		devices, err := s.deviceGroupSnapshot(true, group.ID)
+		if err != nil || len(devices) != 1 || devices[0].RelayTransport != mode {
+			t.Fatalf("routing did not use the confirmed exit protocol %q: %+v, %v", mode, devices, err)
+		}
+	}
+}
+
 func giveFixtureUsersActivePlan(t *testing.T, panel *Server) {
 	t.Helper()
 	_, err := panel.db.Exec(`
