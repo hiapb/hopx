@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	lineProbeFeature = "hopx-probe"
-	plainLineProbe   = "timing"
-	echoPrefix       = "hopx-probe:"
+	lineProbeFeature        = "hopx-probe"
+	lineProbeTimeoutFeature = "hopx-probe-timeout"
+	plainLineProbe          = "timing"
+	echoPrefix              = "hopx-probe:"
 )
 
 type lineTiming struct {
@@ -50,6 +51,7 @@ func (p *lineTiming) apply(ctx context.Context, trace *wire.RouteTrace, conn net
 	}
 	if p.exit != nil {
 		target.Status, target.LatencyMS = p.exit.Status, p.exit.LatencyMS
+		target.TimedOut = p.exit.TimedOut
 	} else if line.Status != "failed" {
 		target.Status = "unknown"
 	}

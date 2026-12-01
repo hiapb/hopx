@@ -50,6 +50,7 @@ type Server struct {
 	warmUntil          time.Time
 	version            string
 	diagnostics        map[int64]probeCheck
+	diagnosticPolls    map[int64]chan struct{}
 	guard              authGuard
 	captcha            captchaStore
 	db                 *sql.DB
@@ -604,6 +605,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /api/register/challenge", s.makeChallenge)
 	m.HandleFunc("POST /api/node/register", s.registerNode)
 	m.HandleFunc("POST /api/node/sync", s.syncNode)
+	m.HandleFunc("POST /api/node/diagnostic", s.pollNodeDiagnostic)
 	m.HandleFunc("POST /api/node/bandwidth", s.updateNodeBandwidth)
 	m.HandleFunc("POST /api/payment/webhook", s.payment)
 	m.HandleFunc("POST /api/telegram/webhook", s.telegramWebhook)

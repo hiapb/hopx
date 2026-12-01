@@ -73,7 +73,7 @@ func (s *Server) adminStatistics(w http.ResponseWriter, r *http.Request, _ User)
 	pending := 0
 	s.mu.RLock()
 	for _, diagnostic := range s.diagnostics {
-		if diagnostic.result == nil && now.Before(diagnostic.expires) {
+		if (diagnostic.manual == nil || diagnostic.manual.result == nil) && now.Before(diagnostic.expires) {
 			pending++
 		}
 	}

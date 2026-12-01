@@ -255,6 +255,9 @@ func TestOverlayProbeMeasuresPrivateLinkAndTargetIndependently(t *testing.T) {
 		if tc.echo && tc.status == "ok" && (trace.Steps[1].LatencyMS < 10 || trace.Total.LatencyMS < trace.Steps[1].LatencyMS) {
 			t.Fatalf("exit echo time and total are wrong: steps %+v total %+v", trace.Steps, trace.Total)
 		}
+		if timeout := tc.echo && tc.status == "failed"; trace.Steps[1].TimedOut != timeout {
+			t.Fatalf("%s to %s: exit timeout = %v, want %v", tc.network, tc.address, trace.Steps[1].TimedOut, timeout)
+		}
 	}
 	denied := session.ProbeAuthorized(ctx, "tcp", tcp, false, "wrong-ticket")
 	if denied.Steps[0].Status == "ok" || denied.Steps[1].Status == "ok" || denied.Total == nil || denied.Total.Status != "failed" {

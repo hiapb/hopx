@@ -50,6 +50,7 @@ func boundedProbeLinks(links []wire.LinkProbe, attempts int) []wire.LinkProbe {
 
 func validProbeStep(step wire.ProbeStep) bool {
 	return step.GroupID >= 0 && step.LatencyMS >= 0 && step.LatencyMS <= 6000 && len(step.Transport) <= 12 && len(step.Phase) <= 20 &&
+		(!step.TimedOut || step.Status == "failed") &&
 		slices.Contains([]string{"", "direct", "peer-relay", "derp"}, step.OverlayMode) &&
 		slices.Contains([]string{"ok", "failed", "skipped", "unknown"}, step.Status)
 }

@@ -324,6 +324,7 @@ type Heartbeat struct {
 	AcceptRuleProbe             bool              `json:"acceptRuleProbe,omitempty"`
 	AcceptRouteProbe            bool              `json:"acceptRouteProbe,omitempty"`
 	AcceptLinkProbe             bool              `json:"acceptLinkProbe,omitempty"`
+	AcceptDiagnosticPoll        bool              `json:"acceptDiagnosticPoll,omitempty"`
 	AcceptIngress               bool              `json:"acceptIngress,omitempty"`
 	AcceptFET                   bool              `json:"acceptFET,omitempty"`
 	AcceptSharedTLS             bool              `json:"acceptSharedTls,omitempty"`
@@ -387,6 +388,7 @@ type Sync struct {
 	EnableNativeUDP bool              `json:"enableNativeUDP,omitempty"`
 	Reverse         []ReverseEndpoint `json:"reverse,omitempty"`
 	Diagnostic      *DiagnosticTask   `json:"diagnostic,omitempty"`
+	DiagnosticPoll  bool              `json:"diagnosticPoll,omitempty"`
 	Delta           *ConfigDelta      `json:"delta,omitempty"`
 	QuotaGrants     []QuotaGrant      `json:"quotaGrants,omitempty"`
 	ClosedGrants    []string          `json:"closedGrants,omitempty"`
@@ -465,6 +467,10 @@ type DiagnosticTask struct {
 	Revision     string          `json:"revision,omitempty"`
 }
 
+type DiagnosticPoll struct {
+	Received string `json:"received,omitempty"`
+}
+
 type DiagnosticResult struct {
 	RecentRoutes []RecentRoute    `json:"recentRoutes,omitempty"`
 	Bindings     []PortBinding    `json:"bindings,omitempty"`
@@ -533,6 +539,7 @@ type ProbeStep struct {
 	Status      string `json:"status"`
 	Phase       string `json:"phase,omitempty"`
 	LatencyMS   int64  `json:"latencyMs"`
+	TimedOut    bool   `json:"timedOut,omitempty"`
 }
 
 type ReverseEndpoint struct {

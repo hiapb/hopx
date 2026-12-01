@@ -1380,7 +1380,7 @@ func (s *Server) syncNode(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 		}
 	}
-	out := wire.Sync{EnableNativeUDP: nativeUDP, LiveBandwidth: bandwidth != nil}
+	out := wire.Sync{EnableNativeUDP: nativeUDP, LiveBandwidth: bandwidth != nil, DiagnosticPoll: input.AcceptDiagnosticPoll}
 	if input.AcceptOverlayRole {
 		out.OverlayRole, err = s.overlayRole(r.Context(), id)
 		if err != nil {

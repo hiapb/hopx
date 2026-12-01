@@ -397,7 +397,22 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	forceSnapshot := false
 	var diagnostic *wire.DiagnosticResult
 	diagnostics := make(chan *wire.DiagnosticResult, 1)
-	var pendingDiagnostic string
+	fastDiagnosticTasks := make(chan wire.DiagnosticTask)
+	var pendingDiagnostic, lastDiagnostic string
+	var stopDiagnosticPoll context.CancelFunc
+	startDiagnostic := func(task wire.DiagnosticTask) {
+		if pendingDiagnostic != "" || task.ID == lastDiagnostic || task.ID == "" {
+			return
+		}
+		pendingDiagnostic, lastDiagnostic = task.ID, task.ID
+		go func() {
+			if task.PingHost != "" {
+				diagnostics <- pingHost(dataContext, task)
+			} else {
+				diagnostics <- engine.checkConnectivity(dataContext, task)
+			}
+		}()
+	}
 	var nativeListener net.Listener
 	var stopNative context.CancelFunc
 	var nativeErr, relayModeErr string
@@ -412,6 +427,9 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	var nextOverlayCheck time.Time
 	addressReportPending := false
 	defer func() {
+		if stopDiagnosticPoll != nil {
+			stopDiagnosticPoll()
+		}
 		if stopBandwidth != nil {
 			stopBandwidth()
 		}
@@ -460,6 +478,7 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 		heartbeat.AcceptDelta = !forceSnapshot
 		heartbeat.AcceptRouteProbe = true
 		heartbeat.AcceptLinkProbe = true
+		heartbeat.AcceptDiagnosticPoll = true
 		heartbeat.AcceptFET = true
 		heartbeat.AcceptHopTable = true
 		heartbeat.UpgradePending = verifyUpgrade
@@ -530,6 +549,14 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 			delay = max(delay, 10*time.Second)
 		} else {
 			addressReportPending = false
+			if reply.DiagnosticPoll && stopDiagnosticPoll == nil {
+				pollContext, stop := context.WithCancel(dataContext)
+				stopDiagnosticPoll = stop
+				go pollDiagnostics(pollContext, client, settings.Panel, state.Identity, fastDiagnosticTasks)
+			} else if !reply.DiagnosticPoll && stopDiagnosticPoll != nil {
+				stopDiagnosticPoll()
+				stopDiagnosticPoll = nil
+			}
 			if reply.LiveBandwidth && stopBandwidth == nil {
 				stopBandwidth = startBandwidthReporting(dataContext, client, settings.Panel, settings.Interface, state.Identity)
 			} else if !reply.LiveBandwidth && stopBandwidth != nil {
@@ -613,16 +640,8 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 				reverseClient.Update(reply.Reverse)
 			}
 			diagnostic = nil
-			if reply.Diagnostic != nil && pendingDiagnostic == "" {
-				task := *reply.Diagnostic
-				pendingDiagnostic = task.ID
-				go func() {
-					if task.PingHost != "" {
-						diagnostics <- pingHost(dataContext, task)
-					} else {
-						diagnostics <- engine.checkConnectivity(dataContext, task)
-					}
-				}()
+			if reply.Diagnostic != nil {
+				startDiagnostic(*reply.Diagnostic)
 			}
 			var next *wire.Config
 			var snapshotErr error
@@ -757,22 +776,34 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 		if delay == settings.Period {
 			wake = engine.quota.wake
 		}
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil
-		case <-timer.C:
-		case diagnostic = <-diagnostics:
-			timer.Stop()
-			pendingDiagnostic = ""
-		case <-wake:
-			timer.Stop()
-			short := time.NewTimer(500 * time.Millisecond)
+	waitForSync:
+		for {
+			var incoming <-chan wire.DiagnosticTask
+			if stopDiagnosticPoll != nil && pendingDiagnostic == "" && diagnostic == nil {
+				incoming = fastDiagnosticTasks
+			}
 			select {
 			case <-ctx.Done():
-				short.Stop()
+				timer.Stop()
 				return nil
-			case <-short.C:
+			case <-timer.C:
+				break waitForSync
+			case task := <-incoming:
+				startDiagnostic(task)
+			case diagnostic = <-diagnostics:
+				timer.Stop()
+				pendingDiagnostic = ""
+				break waitForSync
+			case <-wake:
+				timer.Stop()
+				short := time.NewTimer(500 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					short.Stop()
+					return nil
+				case <-short.C:
+				}
+				break waitForSync
 			}
 		}
 	}

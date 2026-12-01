@@ -9,7 +9,7 @@ import { NodeFlag, nodeDisplayName } from "./node-location";
 import { relayModeLabel } from "./relay-protocols";
 import TrafficRatio from "./traffic-ratio";
 
-type Step = { groupId?: number; transport?: string; overlayMode?: string; status: string; phase?: string; latencyMs: number };
+type Step = { groupId?: number; transport?: string; overlayMode?: string; status: string; phase?: string; latencyMs: number; timedOut?: boolean };
 type Trace = { steps: Step[]; target?: string; total?: Step; exit?: number };
 type Link = { network: string; lane: string; measuresTarget: boolean; traces: Trace[] | null };
 type Exit = { id: number; name: string; backup?: boolean };
@@ -27,6 +27,40 @@ type Diagnostic = {
   primaryPath: number[] | null;
   backupPath: number[] | null;
 };
+
+type ProbeStage = "waiting" | "probing";
+
+async function streamDiagnostic(path: string, signal: AbortSignal, onProgress: (stage: ProbeStage) => void): Promise<Diagnostic> {
+  const response = await fetch("/api" + path, { method: "POST", signal });
+  if (!response.ok) {
+    const error = await response.json().catch(() => null);
+    throw new Error(error?.error || `HTTP ${response.status}`);
+  }
+  if (!response.headers.get("Content-Type")?.startsWith("application/x-ndjson")) {
+    return response.json();
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("无法读取探测进度");
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      for (let newline = buffer.indexOf("\n"); newline !== -1; newline = buffer.indexOf("\n")) {
+        const event: { stage?: ProbeStage; result?: Diagnostic } = JSON.parse(buffer.slice(0, newline));
+        buffer = buffer.slice(newline + 1);
+        if (event.result) return event.result;
+        if (event.stage) onProgress(event.stage);
+      }
+    }
+    throw new Error("探测连接已中断，请重试");
+  } finally {
+    void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
 
 type Stats = { attempts: number; failed: number; totalMs: number };
 type Point = Stats & { at: number; samples: number; expected: number; recorded: number; status: string };
@@ -49,7 +83,8 @@ const states: Record<string, [string, string]> = {
   inactive: ["规则未下发", "warning"],
   upgrade: ["节点需要更新", "warning"],
   busy: ["节点繁忙", "warning"],
-  timeout: ["诊断超时", "error"],
+  delivery_timeout: ["节点未接收探测", "warning"],
+  timeout: ["节点回报超时", "error"],
   running: ["规则已加载", "success"],
   connected: ["目标可达", "success"],
   unreachable: ["连接失败", "error"],
@@ -104,7 +139,7 @@ const overlayModeLabel: Record<string, string> = { direct: "Tailscale 直连", "
 const entryDisplayName = (node: Entry) => nodeDisplayName(node, `入口 ${node.number}`);
 const exitLabel = (exit: Exit) => `${exit.name || "出口"} · ${exit.id}${exit.backup ? " · 备用" : ""}`;
 const probeValue = (step: Step) => step.status === "ok" ? step.latencyMs ? `${step.latencyMs} ms` : "< 1 ms"
-  : step.status === "failed" ? "失败" : step.status === "skipped" ? "未到达" : "未测量";
+  : step.status === "failed" ? step.timedOut ? "超时" : "失败" : step.status === "skipped" ? "未到达" : "未测量";
 
 function Status({ status }: { status: string }) {
   const [label, color] = states[status] ?? ["等待探测", "default"];
@@ -176,7 +211,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   const [range, setRange] = useState<TimeRange>("live");
   const [page, setPage] = useState(1);
   const [revision, setRevision] = useState(0);
-  const [probeBusy, setProbeBusy] = useState(false);
+  const [probeStage, setProbeStage] = useState<ProbeStage>();
   const [historyBusy, setHistoryBusy] = useState(true);
   const [liveError, setLiveError] = useState("");
   const [historyFailure, setHistoryFailure] = useState<{ key: string; message: string }>();
@@ -203,7 +238,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   const checkedAt = currentProbe?.at ?? 0;
   const statusBusy = (!status || snapshot?.revision !== revision) && !liveError;
   const liveRange = range === "live";
-  const busy = liveRange && (statusBusy || probeBusy);
+  const busy = liveRange && (statusBusy || !!probeStage);
 
   useEffect(() => {
     const request = new AbortController();
@@ -222,23 +257,26 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
 
   useEffect(() => {
     if (!liveRange || !selectedNumber || selected?.status !== "running" || snapshot?.revision !== revision) {
-      setProbeBusy(false);
+      setProbeStage(undefined);
       return;
     }
     const request = new AbortController();
-    setProbeBusy(true);
+    setProbeStage("waiting");
     setLiveError("");
     const params = new URLSearchParams({ detail: "1", page: String(status?.page ?? page), node: String(selectedNumber) });
     if (historySource) params.set("source", historySource);
     if (exit) params.set("exit", String(exit));
-    api<Diagnostic>(`/rules/${rule.id}/diagnose?${params}`, "POST", undefined, request.signal)
+    if (historySource) params.set("stream", "1");
+    streamDiagnostic(`/rules/${rule.id}/diagnose?${params}`, request.signal, stage => {
+      if (!request.signal.aborted) setProbeStage(stage);
+    })
       .then(data => {
         if (!request.signal.aborted && data.nodes.some(node => node.number === selectedNumber && node.historySource === historySource)) {
           setProbed({ number: selectedNumber, source: historySource, exit, revision, data, at: Math.floor(Date.now() / 1000) });
         }
       })
       .catch((error: Error) => { if (!request.signal.aborted) setLiveError(error.message); })
-      .finally(() => { if (!request.signal.aborted) setProbeBusy(false); });
+      .finally(() => { if (!request.signal.aborted) setProbeStage(undefined); });
     return () => request.abort();
   }, [rule.id, page, revision, status?.page, snapshot, selectedNumber, historySource, selected?.status, liveRange, exit]);
 
@@ -314,8 +352,10 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
   const lastStep = trace?.total ?? trace?.steps.at(-1);
   const checkedRoute = backup ? entry?.backup : entry?.primary;
   const failedStep = lastStep?.status === "failed" || trace?.steps.some(step => step.status === "failed");
+  const timedOut = trace?.steps.at(-1)?.timedOut ? "目标探测超时"
+    : lastStep?.timedOut || trace?.steps.some(step => step.timedOut) ? "链路探测超时" : "";
   const routeStatus = !trace ? states[checkedRoute?.status ?? entry?.status ?? ""]?.[0] :
-    failedStep ? "链路未接通" : lastStep?.status === "unknown" ? "目标未测量" : lastStep?.status === "ok" ? "链路已接通"
+    failedStep ? timedOut || "链路未接通" : lastStep?.status === "unknown" ? "目标未测量" : lastStep?.status === "ok" ? "链路已接通"
       : trace.steps[0]?.phase === "direct_policy" || trace.steps[0]?.phase === "route_unavailable" ? "线路暂不可用" : "暂无探测结果";
   const actualExit = trace?.exit && selected?.exits?.find(item => item.id === trace.exit);
   const lineMetrics = trace?.total ? [
@@ -354,7 +394,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
         <section className="diagnostic-section diagnostic-live" aria-label="入口设备">
           <div className="diagnostic-section-head">
             <h3><RadioTower size={17} />{liveRange ? "入口与链路" : "入口"}</h3>
-            {statusBusy || busy ? <span className="diagnostic-progress" role="status"><Spin size="small" />{statusBusy ? "读取入口状态" : "等待节点回报"}</span>
+            {statusBusy || busy ? <span className="diagnostic-progress" role="status"><Spin size="small" />{statusBusy ? "读取入口状态" : probeStage === "probing" ? "正在探测" : "等待节点接收"}</span>
               : liveRange && checkedAt > 0 && <time className="muted" dateTime={new Date(checkedAt * 1000).toISOString()}>最近探测 {clock.format(checkedAt * 1000)}</time>}
           </div>
           {!!result?.nodes.length && <div className="diagnostic-entry-list" role="group" aria-label="入口设备">
@@ -390,7 +430,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
           </div>}
           {liveRange && entry && <dl className="diagnostic-link-summary">
             <div><dt>节点心跳</dt><dd><span className={entry.online ? "diagnostic-dot online" : "diagnostic-dot"} />{entry.online ? "在线" : "离线"}</dd></div>
-            {busy || trace || checkedRoute ? <div><dt>{live?.lane === "backup" ? "备用链路" : "链路探测"}</dt><dd>{busy ? "探测中" : routeStatus}</dd></div> : null}
+            {trace || checkedRoute || !busy && entry.status !== "running" ? <div><dt>{live?.lane === "backup" ? "备用链路" : "链路探测"}</dt><dd>{busy ? "探测中" : routeStatus}</dd></div> : null}
           </dl>}
           {liveRange && !!result?.backupPath?.length && entry?.status === "running" && <div className="diagnostic-recent-routes">
             <span>最近实际转发</span>
@@ -447,7 +487,7 @@ export default function RuleDiagnostics({ rule, entryGroup, describePath, render
                     phaseLabels[!showPathDetails && step.phase === "direct_policy" ? "route_unavailable" : step.phase ?? ""]].filter(Boolean).join(" · ") ||
                     (step.status === "unknown" ? "未启用 UDP Echo" : "等待上游链路")}</small></div>
                 <span className="diagnostic-step-result">
-                  {step.status === "ok" ? step.latencyMs + " ms" : step.status === "failed" ? "失败" : step.status === "unknown" ? "无目标样本" : "未到达"}
+                  {step.status === "unknown" ? "无目标样本" : probeValue(step)}
                 </span>
               </li>;
             })}

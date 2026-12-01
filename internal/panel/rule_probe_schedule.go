@@ -416,13 +416,26 @@ func (s *Server) receiveRuleProbe(ctx context.Context, node int64, credential st
 }
 
 func (s *Server) offerRuleProbe(ctx context.Context, node int64, credential, taskID string) (bool, error) {
-	s.mu.RLock()
+	s.mu.Lock()
 	check := s.diagnostics[node]
-	s.mu.RUnlock()
 	if check.task.ID != taskID {
+		s.mu.Unlock()
 		return false, nil
 	}
-	if !check.background || check.offered {
+	if check.manual != nil {
+		probe := check.manual
+		now := time.Now()
+		offer := check.expires.After(now) && probe.heartbeatCanDeliver(now) &&
+			(probe.scope == "" || probe.scope == ruleProbeSource(check.task.RuleID, credential))
+		if offer {
+			probe.fastUntil = time.Time{}
+			probe.markDelivered()
+		}
+		s.mu.Unlock()
+		return offer, nil
+	}
+	s.mu.Unlock()
+	if check.offered {
 		return true, nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)

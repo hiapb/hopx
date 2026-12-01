@@ -199,6 +199,8 @@ func recordProbeStep(step *wire.ProbeStep, started time.Time, phase string, err 
 	if err != nil {
 		step.Status = "failed"
 	}
+	var timeout net.Error
+	step.TimedOut = errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout()
 	step.Phase, step.LatencyMS = phase, max(0, time.Since(started).Milliseconds())
 }
 

@@ -95,12 +95,34 @@ func (s *Server) probeDiagnose(w http.ResponseWriter, r *http.Request, u User) {
 
 type probeCheck struct {
 	task       wire.DiagnosticTask
-	result     *wire.DiagnosticResult
 	expires    time.Time
-	done       chan struct{}
+	manual     *manualProbe
 	background bool
 	ready      bool
 	offered    bool
+}
+
+type manualProbe struct {
+	scope     string
+	started   time.Time
+	done      chan struct{}
+	delivered chan struct{}
+	result    *wire.DiagnosticResult
+	fastUntil time.Time
+	sent      bool
+	waiters   int
+}
+
+// Callers hold s.mu when updating delivery state.
+func (p *manualProbe) markDelivered() {
+	if !p.sent {
+		p.sent = true
+		close(p.delivered)
+	}
+}
+
+func (p *manualProbe) heartbeatCanDeliver(now time.Time) bool {
+	return p.result == nil && (p.fastUntil.IsZero() || !p.sent && !p.fastUntil.After(now))
 }
 
 func (s *Server) pollDiagnostic(id int64, result *wire.DiagnosticResult) *wire.DiagnosticTask {
@@ -110,7 +132,8 @@ func (s *Server) pollDiagnostic(id int64, result *wire.DiagnosticResult) *wire.D
 	if !ok {
 		return nil
 	}
-	if time.Now().After(check.expires) {
+	now := time.Now()
+	if !check.expires.After(now) {
 		delete(s.diagnostics, id)
 		return nil
 	}
@@ -124,12 +147,16 @@ func (s *Server) pollDiagnostic(id int64, result *wire.DiagnosticResult) *wire.D
 		}
 		return &check.task
 	}
-	if check.result == nil && result != nil && result.ID == check.task.ID {
-		check.result = result
-		s.diagnostics[id] = check
-		close(check.done)
+	manual := check.manual
+	if manual == nil {
+		return nil
 	}
-	if check.result == nil {
+	if manual.result == nil && result != nil && result.ID == check.task.ID {
+		manual.markDelivered()
+		manual.result = result
+		close(manual.done)
+	}
+	if manual.heartbeatCanDeliver(now) {
 		return &check.task
 	}
 	return nil
@@ -374,9 +401,31 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 	query := r.URL.Query()
 	detailed, statusOnly := query.Get("detail") == "1", query.Get("status") == "1"
 	selected, _ := strconv.Atoi(query.Get("node"))
-	if source := query.Get("source"); source != "" && (selected <= start || selected > end || devices[selected-1].ProbeHistorySource != source) {
+	source := query.Get("source")
+	if source != "" && (selected <= start || selected > end || devices[selected-1].ProbeHistorySource != source) {
 		fail(w, 409, "入口已变更，请刷新后重试")
 		return
+	}
+	stream := query.Get("stream") == "1"
+	if stream && (!detailed || statusOnly || source == "") {
+		fail(w, 400, "请选择要探测的入口")
+		return
+	}
+	var streamStarted bool
+	writeStream := func(event any) {
+		if r.Context().Err() != nil {
+			return
+		}
+		if !streamStarted {
+			header := w.Header()
+			header.Set("Content-Type", "application/x-ndjson")
+			header.Set("Cache-Control", "no-store")
+			header.Set("X-Accel-Buffering", "no")
+			streamStarted = true
+		}
+		if err := json.NewEncoder(w).Encode(event); err == nil {
+			_ = http.NewResponseController(w).Flush()
+		}
 	}
 	var selectedExit int64
 	if query.Has("exit") {
@@ -418,9 +467,15 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 			out.ApplyError = device.ApplyError
 		}
 		if out.Status == "running" && !statusOnly && (!query.Has("node") || selected == number) {
-			checks.Go(func() {
-				s.diagnoseEntry(r.Context(), device, detailed, id, entryID, interval, deviceConfig.Revision, selectedExit, out)
-			})
+			if stream {
+				s.diagnoseEntry(r.Context(), device, true, id, entryID, interval, deviceConfig.Revision, selectedExit, out, func(stage string) {
+					writeStream(map[string]string{"stage": stage})
+				})
+			} else {
+				checks.Go(func() {
+					s.diagnoseEntry(r.Context(), device, detailed, id, entryID, interval, deviceConfig.Revision, selectedExit, out, nil)
+				})
+			}
 		}
 	}
 	checks.Wait()
@@ -439,11 +494,16 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 			out.Backup = customerLineRoute(out.Backup)
 		}
 	}
-	respond(w, 200, map[string]any{
+	output := map[string]any{
 		"entry": group.Name, "nodes": results, "total": len(devices), "page": page, "pageSize": ruleDiagnosticPageSize,
 		"enabled": rule.Enabled, "compiled": compiled, "primaryPath": rule.Path, "backupPath": rule.BackupPath,
 		"tcp": group.RuleNetwork(rule) != "udp" && !rule.TLSShared,
-	})
+	}
+	if stream {
+		writeStream(map[string]any{"result": output})
+	} else {
+		respond(w, 200, output)
+	}
 }
 
 func customerLineRoute(route *wire.RouteDiagnostic) *wire.RouteDiagnostic {
@@ -493,26 +553,28 @@ func entryStatus(device wire.Device, enabled, compiled bool, revision string) st
 	}
 }
 
-func (s *Server) diagnoseEntry(ctx context.Context, device wire.Device, detailed bool, ruleID, entryID, interval int64, revision string, exit int64, out *entryDiagnostic) {
+func (s *Server) diagnoseEntry(ctx context.Context, device wire.Device, detailed bool, ruleID, entryID, interval int64, revision string, exit int64, out *entryDiagnostic, progress func(string)) {
 	now := time.Now()
 	task := wire.DiagnosticTask{ID: token(), RuleID: ruleID, Revision: revision}
 	if detailed && device.AcceptLinkProbe {
 		task.ProbeSamples, task.ProbeOffset = 1, now.Unix()
 		task.ProbeExit = exit
 	}
-	result, status := s.waitDiagnostic(ctx, device.ID, task)
+	result, started, status := s.waitManualProbe(ctx, device.ID, task, out.HistorySource, progress)
 	switch status {
 	case http.StatusOK:
 		out.Status, out.Primary, out.Backup = result.RuleStatus, result.PrimaryRoute, result.BackupRoute
 		out.RecentRoutes = result.RecentRoutes
 		out.Links = boundedProbeLinks(result.Links, task.ProbeSamples)
 		if task.ProbeSamples > 0 && exit == 0 && result.RuleStatus == "running" {
-			if err := s.saveManualRuleProbe(ctx, probeKey(ruleID, interval, now), entryID, device.ID, out.HistorySource, out.Links); err != nil && ctx.Err() == nil {
+			if err := s.saveManualRuleProbe(ctx, probeKey(ruleID, interval, started), entryID, device.ID, out.HistorySource, out.Links); err != nil && ctx.Err() == nil {
 				slog.Warn("save manual rule probe", "rule", ruleID, "error", err)
 			}
 		}
 	case http.StatusTooManyRequests:
 		out.Status = "busy"
+	case http.StatusServiceUnavailable:
+		out.Status = "delivery_timeout"
 	default:
 		out.Status = "timeout"
 	}
@@ -580,13 +642,71 @@ func (s *Server) runDiagnostic(w http.ResponseWriter, r *http.Request, nodeID in
 }
 
 func (s *Server) waitDiagnostic(ctx context.Context, nodeID int64, task wire.DiagnosticTask) (wire.DiagnosticResult, int) {
+	result, _, status := s.waitManualProbe(ctx, nodeID, task, "", nil)
+	if status == http.StatusServiceUnavailable {
+		status = http.StatusGatewayTimeout
+	}
+	return result, status
+}
+
+func (s *Server) waitManualProbe(ctx context.Context, nodeID int64, task wire.DiagnosticTask, scope string, progress func(string)) (wire.DiagnosticResult, time.Time, int) {
+	probe, status := s.queueManualProbe(nodeID, task, scope)
+	if probe == nil {
+		return wire.DiagnosticResult{}, time.Time{}, status
+	}
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		probe.waiters--
+		if probe.waiters == 0 && s.diagnostics[nodeID].manual == probe {
+			delete(s.diagnostics, nodeID)
+		}
+	}()
+	timeout := time.NewTimer(time.Until(probe.started.Add(14 * time.Second)))
+	defer timeout.Stop()
+	delivered := probe.delivered
+	if progress != nil {
+		progress("waiting")
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return wire.DiagnosticResult{}, probe.started, http.StatusRequestTimeout
+		case <-timeout.C:
+			select {
+			case <-probe.done:
+				return *probe.result, probe.started, http.StatusOK
+			case <-probe.delivered:
+				return wire.DiagnosticResult{}, probe.started, http.StatusGatewayTimeout
+			default:
+				return wire.DiagnosticResult{}, probe.started, http.StatusServiceUnavailable
+			}
+		case <-delivered:
+			delivered = nil
+			if progress != nil {
+				progress("probing")
+			}
+		case <-probe.done:
+			return *probe.result, probe.started, http.StatusOK
+		}
+	}
+}
+
+func (s *Server) queueManualProbe(nodeID int64, task wire.DiagnosticTask, scope string) (*manualProbe, int) {
 	now := time.Now()
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	existing, exists := s.diagnostics[nodeID]
 	if exists && existing.expires.After(now) {
-		if !existing.background {
-			s.mu.Unlock()
-			return wire.DiagnosticResult{}, http.StatusTooManyRequests
+		if !existing.background && (existing.manual == nil || existing.manual.result == nil) {
+			probe := existing.manual
+			if scope != "" && probe != nil && probe.scope == scope && probe.waiters < 16 &&
+				existing.task.RuleID == task.RuleID && existing.task.Revision == task.Revision &&
+				existing.task.ProbeSamples == task.ProbeSamples && existing.task.ProbeExit == task.ProbeExit {
+				probe.waiters++
+				return probe, http.StatusOK
+			}
+			return nil, http.StatusTooManyRequests
 		}
 		delete(s.diagnostics, nodeID)
 	}
@@ -596,33 +716,15 @@ func (s *Server) waitDiagnostic(ctx context.Context, nodeID int64, task wire.Dia
 		}
 	}
 	if len(s.diagnostics) >= 32 {
-		s.mu.Unlock()
-		return wire.DiagnosticResult{}, http.StatusTooManyRequests
+		return nil, http.StatusTooManyRequests
 	}
-	done := make(chan struct{})
-	s.diagnostics[nodeID] = probeCheck{task: task, expires: now.Add(probeLease), done: done}
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		if s.diagnostics[nodeID].task.ID == task.ID {
-			delete(s.diagnostics, nodeID)
+	probe := &manualProbe{scope: scope, started: now, done: make(chan struct{}), delivered: make(chan struct{}), waiters: 1}
+	s.diagnostics[nodeID] = probeCheck{task: task, expires: now.Add(probeLease), manual: probe}
+	if wake := s.diagnosticPolls[nodeID]; scope != "" && wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
 		}
-		s.mu.Unlock()
-	}()
-	timeout := time.NewTimer(14 * time.Second)
-	defer timeout.Stop()
-	select {
-	case <-ctx.Done():
-		return wire.DiagnosticResult{}, http.StatusRequestTimeout
-	case <-timeout.C:
-		return wire.DiagnosticResult{}, http.StatusGatewayTimeout
-	case <-done:
-		s.mu.RLock()
-		current := s.diagnostics[nodeID]
-		s.mu.RUnlock()
-		if current.result != nil && current.task.ID == task.ID {
-			return *current.result, http.StatusOK
-		}
-		return wire.DiagnosticResult{}, http.StatusTooManyRequests
 	}
+	return probe, http.StatusOK
 }

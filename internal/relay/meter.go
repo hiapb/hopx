@@ -185,6 +185,9 @@ func (c *meterNegotiation) Read(p []byte) (int, error) {
 				return 0, err
 			}
 			c.timing.exit = readExitTiming(relayFeature(response.Features, lineProbeFeature))
+			if c.timing.exit != nil && c.timing.exit.Status == "failed" {
+				c.timing.exit.TimedOut = relayFeature(response.Features, lineProbeTimeoutFeature) == "1"
+			}
 		}
 		c.metered = response.Status == relay.StatusOK && trafficFeature(response.Features) == "1"
 		var header appendWriter
@@ -219,6 +222,9 @@ func (c *guard) Write(p []byte) (int, error) {
 	}
 	if timing != nil {
 		metadata[lineProbeFeature] = timing.Status + ":" + strconv.FormatInt(timing.LatencyMS, 10)
+		if timing.TimedOut {
+			metadata[lineProbeTimeoutFeature] = "1"
+		}
 	}
 	response.Features = append(response.Features, &relay.MetadataFeature{KVs: metadata})
 	var frame appendWriter
