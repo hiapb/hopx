@@ -17,6 +17,20 @@ import (
 	"time"
 )
 
+var epaySupportedMethods = []string{"alipay", "wxpay", "qqpay"}
+
+func (c paymentChannel) epayMethods() []string {
+	if len(c.Methods) > 0 {
+		return c.Methods
+	}
+	if target, err := gatewayURL(c.Endpoint); err == nil {
+		if method := target.Query().Get("type"); method != "" {
+			return []string{method}
+		}
+	}
+	return []string{"alipay"}
+}
+
 func epayFields(values url.Values, secret string) string {
 	keys := make([]string, 0, len(values))
 	for k := range values {
@@ -71,7 +85,10 @@ func (s *Server) paymentURL(ctx context.Context, config paymentChannel, referenc
 		target.Path = strings.TrimRight(target.Path, "/") + "/submit.php"
 	}
 	values.Set("pid", merchant)
-	values.Set("type", firstNonempty(values.Get("type"), channel))
+	if len(config.Methods) == 0 {
+		channel = firstNonempty(values.Get("type"), channel)
+	}
+	values.Set("type", channel)
 	if mapi {
 		values.Set("device", firstNonempty(values.Get("device"), "pc"))
 	}
@@ -142,10 +159,12 @@ func (s *Server) epayCheckout(w http.ResponseWriter, r *http.Request, u User) {
 	}
 	kind := config.Kind
 	if kind == "epay" {
-		switch input.Channel {
-		case "alipay", "wxpay", "qqpay":
-		default:
-			fail(w, 400, "支付方式无效")
+		methods := config.epayMethods()
+		if len(methods) == 1 && input.Channel == "" {
+			input.Channel = methods[0]
+		}
+		if !slices.Contains(methods, input.Channel) {
+			fail(w, 400, "此通道未开通所选支付方式")
 			return
 		}
 	}

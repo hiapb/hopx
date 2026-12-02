@@ -581,13 +581,13 @@ func (s *Server) site(w http.ResponseWriter, r *http.Request) {
 		if channel.Enabled && channel.ready(s.publicURL) {
 			available = append(available, kind)
 			fees[kind] = channel.Fee
-			options = append(options, channelOption{ID: kind, Kind: kind, Fee: channel.Fee})
+			options = append(options, channel.checkoutOption())
 		}
 	}
 	if channels, err := s.activePaymentChannels(); err == nil {
 		for _, channel := range channels {
 			if channel.Enabled && channel.ready(s.publicURL) {
-				options = append(options, channelOption{ID: channel.ID, Kind: channel.Kind, Name: channel.Name, Fee: channel.Fee})
+				options = append(options, channel.checkoutOption())
 			}
 		}
 	}

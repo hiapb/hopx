@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -14,22 +15,32 @@ import (
 var paymentChannelID = regexp.MustCompile(`^ch_[A-Za-z0-9]{26}$`)
 
 type paymentChannel struct {
-	ID           string `json:"id"`
-	Kind         string `json:"kind"`
-	Name         string `json:"name"`
-	Enabled      bool   `json:"enabled"`
-	Fee          int    `json:"fee"`
-	Callback     string `json:"callback"`
-	Revision     string `json:"revision,omitempty"`
+	ID           string   `json:"id"`
+	Kind         string   `json:"kind"`
+	Name         string   `json:"name"`
+	Enabled      bool     `json:"enabled"`
+	Fee          int      `json:"fee"`
+	Callback     string   `json:"callback"`
+	Methods      []string `json:"methods,omitempty"`
+	Revision     string   `json:"revision,omitempty"`
 	storedConfig string
 	gatewaySettings
 }
 
 type channelOption struct {
-	ID   string `json:"id"`
-	Kind string `json:"kind"`
-	Name string `json:"name,omitempty"`
-	Fee  int    `json:"fee"`
+	ID      string   `json:"id"`
+	Kind    string   `json:"kind"`
+	Name    string   `json:"name,omitempty"`
+	Fee     int      `json:"fee"`
+	Methods []string `json:"methods,omitempty"`
+}
+
+func (c paymentChannel) checkoutOption() channelOption {
+	option := channelOption{ID: firstNonempty(c.ID, c.Kind), Kind: c.Kind, Name: c.Name, Fee: c.Fee}
+	if c.Kind == "epay" {
+		option.Methods = c.epayMethods()
+	}
+	return option
 }
 
 func (s *Server) paymentChannel(id string) (paymentChannel, error) {
@@ -145,6 +156,14 @@ func savePaymentChannel(tx *sql.Tx, c *paymentChannel) error {
 	}
 	if !c.ready("configured") {
 		return paymentChannelError{400, "请填写 HTTPS 网关及该通道要求的密钥和商户号"}
+	}
+	if c.Kind != "epay" {
+		c.Methods = nil
+	}
+	for i, method := range c.Methods {
+		if !slices.Contains(epaySupportedMethods, method) || slices.Contains(c.Methods[:i], method) {
+			return paymentChannelError{400, "易支付方式无效或重复"}
+		}
 	}
 	id := c.ID
 	if id == "" {

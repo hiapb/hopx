@@ -10,7 +10,13 @@ export const paymentKinds: Record<string, string> = {
   cryptomus: "Cryptomus",
 };
 
-export type PaymentOption = { id: string; kind: string; name?: string; fee: number };
+export const epayMethodLabels: Record<string, string> = {
+  alipay: "支付宝",
+  wxpay: "微信支付",
+  qqpay: "QQ 钱包",
+};
+
+export type PaymentOption = { id: string; kind: string; name?: string; fee: number; methods?: string[] };
 
 type PaymentChannel = {
   id: string;
@@ -20,6 +26,7 @@ type PaymentChannel = {
   enabled: boolean;
   fee: number;
   callback: string;
+  methods?: string[];
   endpoint: string;
   merchant: string;
   secret: string;
@@ -146,7 +153,11 @@ export default function PaymentChannels() {
         <Form.Item name="fee" label="充值手续费率"><InputNumber min={0} max={100} precision={2} suffix="%" style={{ width: "100%" }} /></Form.Item>
         <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
         <Form.Item noStyle shouldUpdate={(before, after) => before.kind !== after.kind}>
-          {({ getFieldValue }) => getFieldValue("kind") !== "epay" && <>
+          {({ getFieldValue }) => getFieldValue("kind") === "epay" ? (
+            <Form.Item name="methods" label="可用支付方式" extra="留空时沿用网关地址的 type 参数。地址未指定时默认支付宝。">
+              <Select mode="multiple" options={Object.entries(epayMethodLabels).map(([value, label]) => ({ value, label }))} />
+            </Form.Item>
+          ) : <>
             <Form.Item name="currency" label="币种"><Input /></Form.Item>
             <Form.Item name="network" label="网络"><Input /></Form.Item>
             {getFieldValue("kind") !== "cryptomus" && <Form.Item name="sha256" label="HMAC-SHA256 签名" valuePropName="checked"><Switch /></Form.Item>}

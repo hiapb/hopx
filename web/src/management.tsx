@@ -56,7 +56,7 @@ import {
 import { api, bytes, currency, date, planExpiryLabel, ruleLimitLabel, useData } from "./api";
 import type { Group, Node, Plan, User } from "./api";
 import JsonEditor from "./json-editor";
-import { paymentKinds } from "./payment-channels";
+import { epayMethodLabels, paymentKinds } from "./payment-channels";
 import type { PaymentOption } from "./payment-channels";
 import { relayModes, relayModeHelp, relayModeLabel } from "./relay-protocols";
 import RefreshButton from "./refresh-button";
@@ -410,11 +410,15 @@ export default function Management({ page, user, refresh }: Props) {
   const [configSummary, setConfigSummary] = useState<GroupConfig & { groupName: string }>();
   const userPlans = useData<Plan[]>((page === "users" || page === "redeem") ? "/plans" : null, []);
   const [voucherQuote, setVoucherQuote] = useState<{ code: string; name: string; price: number; payable: number }>();
-  const [checkoutForm] = Form.useForm<{amount:number;channel:string;gateway:string}>();
+  const [checkoutForm] = Form.useForm<{ amount: number }>();
   const shopSite = useData<{ paymentChannels?: PaymentOption[]; minRecharge?: string }>("/site", {});
   const paymentGateways = shopSite.value.paymentChannels || [];
-  const gatewayID = Form.useWatch("gateway", checkoutForm) || paymentGateways[0]?.id;
-  const gateway = paymentGateways.find(({ id }) => id === gatewayID);
+  const [selectedGatewayID, setSelectedGatewayID] = useState<string>();
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<string>();
+  const gateway = paymentGateways.find(({ id }) => id === selectedGatewayID) ?? paymentGateways[0];
+  const paymentMethods = gateway?.methods ?? [];
+  const paymentMethod = selectedPaymentMethod && paymentMethods.includes(selectedPaymentMethod)
+    ? selectedPaymentMethod : paymentMethods[0];
   const checkoutAmount = Math.round((Form.useWatch("amount", checkoutForm) || 0) * 100);
   const minimumRecharge = Number(shopSite.value.minRecharge || 100);
   const paymentRate = gateway?.fee || 0;
@@ -726,13 +730,14 @@ export default function Management({ page, user, refresh }: Props) {
     setWorking(false);
   }
 
-  async function pay(value:{amount:number;channel:string;gateway:string}) {
+  async function pay(value: { amount: number }) {
+    if (!gateway) return;
     setWorking(true);
     try {
       const result = await api<{ url: string; qr?: boolean }>(
         "/payment/checkout",
         "POST",
-        { ...value, gateway: value.gateway || gatewayID, amount: Math.round(value.amount * 100) },
+        { gateway: gateway.id, channel: paymentMethod, amount: Math.round(value.amount * 100) },
       );
       if (result.qr) {
         showPaymentQR(result.url);
@@ -1074,20 +1079,22 @@ export default function Management({ page, user, refresh }: Props) {
                 <h2 id="shop-wallet"><Wallet size={17} aria-hidden="true" />我的钱包</h2>
                 <p className="shop-wallet-balance">{currency(user.balance)}</p>
                 {paymentGateways.length > 0 ? <Form layout="vertical" form={checkoutForm} onFinish={pay}
-                  initialValues={{ amount: Math.max(1000, minimumRecharge) / 100, channel: "alipay" }}>
+                  initialValues={{ amount: Math.max(1000, minimumRecharge) / 100 }}>
                   <div className="shop-payment-fields">
                     <Form.Item name="amount" label="充值金额" rules={[{ required: true, type: "number", min: minimumRecharge / 100 }]}>
                       <InputNumber prefix="¥" min={minimumRecharge / 100} max={1000000} precision={2} step={0.01} style={{ width: "100%" }} />
                     </Form.Item>
                     <Form.Item label="支付通道">
-                      <Select value={gatewayID} options={paymentGateways.map(option => ({
+                      <Select value={gateway?.id} options={paymentGateways.map(option => ({
                         value: option.id,
                         label: (option.name || paymentKinds[option.kind] || option.kind) + (option.fee > 0 ? " · " + option.fee / 100 + "% 手续费" : ""),
-                      }))} onChange={value => checkoutForm.setFieldValue("gateway", value)} />
-                      <Form.Item name="gateway" hidden><Input /></Form.Item>
+                      }))} onChange={value => { setSelectedGatewayID(value); setSelectedPaymentMethod(undefined); }} />
                     </Form.Item>
-                    {gateway?.kind === "epay" && <Form.Item name="channel" label="支付方式" rules={[{required:true}]}>
-                      <Select options={[{value:"alipay",label:"支付宝"}, {value:"wxpay",label:"微信支付"}, {value:"qqpay",label:"QQ 钱包"}]} />
+                    {paymentMethod && <Form.Item label="支付方式" htmlFor="checkout-payment-method">
+                      {paymentMethods.length === 1 ? (
+                        <Input id="checkout-payment-method" readOnly value={epayMethodLabels[paymentMethod] ?? paymentMethod} />
+                      ) : <Select id="checkout-payment-method" value={paymentMethod} onChange={setSelectedPaymentMethod}
+                        options={paymentMethods.map(method => ({ value: method, label: epayMethodLabels[method] ?? method }))} />}
                     </Form.Item>}
                   </div>
                   <Space wrap>
