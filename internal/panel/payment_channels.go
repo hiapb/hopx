@@ -81,6 +81,9 @@ func (c paymentChannel) callbackURL(origin string) string {
 
 func (c paymentChannel) ready(publicURL string) bool {
 	_, err := gatewayURL(c.Endpoint)
+	if c.Kind == "epay" {
+		publicURL = firstNonempty(publicURL, c.Callback)
+	}
 	return err == nil && publicURL != "" && c.Secret != "" && ((c.Kind != "epay" && c.Kind != "cryptomus") || c.Merchant != "")
 }
 

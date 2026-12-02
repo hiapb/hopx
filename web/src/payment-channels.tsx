@@ -147,7 +147,7 @@ export default function PaymentChannels() {
           <Select disabled={!!editor.id} options={Object.entries(paymentKinds).map(([value, label]) => ({ value, label }))} />
         </Form.Item>
         <Form.Item name="endpoint" label="HTTPS 网关" rules={[{ required: true }]}><Input /></Form.Item>
-        <Form.Item name="callback" label="HTTPS 回调站点"><Input /></Form.Item>
+        <Form.Item name="callback" label="HTTPS 回调站点"><Input placeholder="默认使用面板站点地址" /></Form.Item>
         <Form.Item name="merchant" label="商户号"><Input /></Form.Item>
         <Form.Item name="secret" label="密钥" rules={[{ required: true }]}><Input.Password autoComplete="new-password" /></Form.Item>
         <Form.Item name="fee" label="充值手续费率"><InputNumber min={0} max={100} precision={2} suffix="%" style={{ width: "100%" }} /></Form.Item>

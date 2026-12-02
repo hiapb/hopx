@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html/template"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -68,12 +70,38 @@ func cents(raw string) (int64, error) {
 	return int64(w*100 + f), nil
 }
 
-func (s *Server) paymentURL(ctx context.Context, config paymentChannel, reference string, amount int64, channel string) (checkoutDestination, error) {
-	origin := strings.TrimRight(s.publicURL, "/")
-	merchant, key := config.Merchant, config.Secret
-	target, err := gatewayURL(config.Endpoint)
-	if origin == "" || key == "" || merchant == "" || err != nil || target.Host == "" || target.Scheme != "https" || target.User != nil {
-		return checkoutDestination{}, fmt.Errorf("易支付未配置")
+func epaySiteOrigin(value string) string {
+	origin := browserOrigin(strings.TrimRight(strings.TrimSpace(value), "/"))
+	if origin == nil {
+		return ""
+	}
+	host := strings.TrimSuffix(strings.ToLower(origin.Hostname()), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return ""
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+			return ""
+		}
+	}
+	return origin.String()
+}
+
+func (s *Server) epayURLs(config paymentChannel) (notifyURL, returnURL string) {
+	site := epaySiteOrigin(s.publicURL)
+	config.Callback = firstNonempty(epaySiteOrigin(config.Callback), site)
+	site = firstNonempty(site, config.Callback)
+	if site == "" {
+		return "", ""
+	}
+	return config.callbackURL(site), site + "/api/payment/return"
+}
+
+func epayEndpoint(endpoint string) (*url.URL, url.Values, bool, error) {
+	target, err := gatewayURL(endpoint)
+	if err != nil {
+		return nil, nil, false, err
 	}
 	values := target.Query()
 	mapi := strings.HasSuffix(target.Path, "/mapi.php") || values.Get("mapi") == "1"
@@ -84,6 +112,20 @@ func (s *Server) paymentURL(ctx context.Context, config paymentChannel, referenc
 	if !mapi && !strings.HasSuffix(target.Path, "/submit.php") {
 		target.Path = strings.TrimRight(target.Path, "/") + "/submit.php"
 	}
+	target.RawQuery, target.Fragment, target.ForceQuery = "", "", false
+	return target, values, mapi, nil
+}
+
+func (s *Server) paymentURL(ctx context.Context, config paymentChannel, reference string, amount int64, channel string) (checkoutDestination, error) {
+	notifyURL, returnURL := s.epayURLs(config)
+	merchant, key := config.Merchant, config.Secret
+	target, values, mapi, err := epayEndpoint(config.Endpoint)
+	if key == "" || merchant == "" || err != nil {
+		return checkoutDestination{}, fmt.Errorf("易支付未配置")
+	}
+	if returnURL == "" {
+		return checkoutDestination{}, fmt.Errorf("请在易支付通道填写公网 HTTPS 回调站点")
+	}
 	values.Set("pid", merchant)
 	if len(config.Methods) == 0 {
 		channel = firstNonempty(values.Get("type"), channel)
@@ -93,8 +135,8 @@ func (s *Server) paymentURL(ctx context.Context, config paymentChannel, referenc
 		values.Set("device", firstNonempty(values.Get("device"), "pc"))
 	}
 	values.Set("out_trade_no", reference)
-	values.Set("notify_url", config.callbackURL(s.publicURL))
-	values.Set("return_url", origin+"/#/orders")
+	values.Set("notify_url", notifyURL)
+	values.Set("return_url", returnURL)
 	values.Set("name", "HopX 余额充值")
 	values.Set("money", fmt.Sprintf("%d.%02d", amount/100, amount%100))
 	values.Set("sign_type", "MD5")
@@ -103,7 +145,6 @@ func (s *Server) paymentURL(ctx context.Context, config paymentChannel, referenc
 		target.RawQuery = values.Encode()
 		return checkoutDestination{URL: target.String()}, nil
 	}
-	target.RawQuery = ""
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), strings.NewReader(values.Encode()))
 	if err != nil {
 		return checkoutDestination{}, err
@@ -172,6 +213,12 @@ func (s *Server) epayCheckout(w http.ResponseWriter, r *http.Request, u User) {
 		fail(w, 503, "支付网关未启用或未配置")
 		return
 	}
+	if kind == "epay" {
+		if _, returnURL := s.epayURLs(config); returnURL == "" {
+			fail(w, 503, "请在易支付通道填写公网 HTTPS 回调站点")
+			return
+		}
+	}
 	fee := gatewayFee(input.Amount, config.Fee)
 	total := input.Amount + fee
 	ref := token()
@@ -187,6 +234,11 @@ func (s *Server) epayCheckout(w http.ResponseWriter, r *http.Request, u User) {
 		fail(w, 409, "支付通道已更新，请重新选择")
 		return
 	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		dbFailure(w, err)
+		return
+	}
 	checkout, err := s.createCheckout(r.Context(), config, ref, total, u.ID, input.Channel)
 	if err != nil {
 		fail(w, 503, err.Error())
@@ -197,7 +249,37 @@ func (s *Server) epayCheckout(w http.ResponseWriter, r *http.Request, u User) {
 		return
 	}
 
-	respond(w, 201, checkout)
+	respond(w, 201, orderCheckoutDestination(checkout, kind, ref, id))
+}
+
+func checkoutReference(reference, kind string) (gateway, ref string) {
+	ref = strings.TrimPrefix(reference, kind+":")
+	if id, tail, found := strings.Cut(ref, ":"); found {
+		return id, tail
+	}
+	return kind, ref
+}
+
+func epaySubmitValues(raw, reference string) (*url.URL, url.Values) {
+	target, err := gatewayURL(raw)
+	if err != nil || !strings.HasSuffix(target.Path, "/submit.php") {
+		return nil, nil
+	}
+	values := target.Query()
+	if values.Get("out_trade_no") != reference || values.Get("sign_type") != "MD5" || values.Get("sign") == "" {
+		return nil, nil
+	}
+	target.RawQuery, target.Fragment, target.ForceQuery = "", "", false
+	return target, values
+}
+
+func orderCheckoutDestination(next checkoutDestination, kind, reference string, id int64) checkoutDestination {
+	if kind == "epay" && !next.QR {
+		if target, _ := epaySubmitValues(next.URL, reference); target != nil {
+			next.URL = fmt.Sprintf("/api/orders/%d/checkout", id)
+		}
+	}
+	return next
 }
 
 func (s *Server) resumeCheckout(w http.ResponseWriter, r *http.Request, u User) {
@@ -213,12 +295,8 @@ func (s *Server) resumeCheckout(w http.ResponseWriter, r *http.Request, u User) 
 		dbFailure(w, err)
 		return
 	}
+	gateway, ref := checkoutReference(reference, kind)
 	if next.URL == "" {
-		ref := strings.TrimPrefix(reference, kind+":")
-		gateway := kind
-		if id, tail, found := strings.Cut(ref, ":"); found {
-			gateway, ref = id, tail
-		}
 		config, lookupErr := s.paymentChannel(gateway)
 		if lookupErr != nil || config.Kind != kind {
 			fail(w, 503, "订单支付通道不可用")
@@ -235,7 +313,70 @@ func (s *Server) resumeCheckout(w http.ResponseWriter, r *http.Request, u User) 
 		}
 	}
 
-	respond(w, 200, next)
+	respond(w, 200, orderCheckoutDestination(next, kind, ref, pathID(r)))
+}
+
+var epaySubmitPage = template.Must(template.New("epay-submit").Parse(`<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>前往支付</title>
+<form id="checkout" action="{{.Action}}" method="post" accept-charset="UTF-8">
+{{range $name, $values := .Values}}{{range $value := $values}}
+<input type="hidden" name="{{$name}}" value="{{$value}}">
+{{end}}{{end}}
+<button type="submit">前往支付</button>
+</form>
+<script nonce="{{.Nonce}}">HTMLFormElement.prototype.submit.call(document.getElementById('checkout'))</script>
+</html>`))
+
+func (s *Server) epaySubmit(w http.ResponseWriter, r *http.Request, u User) {
+	var reference, raw string
+	err := s.db.QueryRowContext(r.Context(), `SELECT reference,checkout_url FROM orders
+		WHERE id=? AND user_id=? AND status='pending' AND kind='epay' AND checkout_qr=0`, pathID(r), u.ID).Scan(&reference, &raw)
+	if err == sql.ErrNoRows {
+		fail(w, 404, "待支付订单不存在")
+		return
+	}
+	if err != nil {
+		dbFailure(w, err)
+		return
+	}
+	gateway, ref := checkoutReference(reference, "epay")
+	target, values := epaySubmitValues(raw, ref)
+	if target == nil {
+		fail(w, 404, "待支付链接不存在")
+		return
+	}
+	config, err := s.paymentChannel(gateway)
+	if err != nil || config.Kind != "epay" || config.Secret == "" {
+		fail(w, 503, "订单支付通道不可用")
+		return
+	}
+	expected, _, mapi, err := epayEndpoint(config.Endpoint)
+	if err != nil || mapi || expected.String() != target.String() || config.Merchant != values.Get("pid") ||
+		subtle.ConstantTimeCompare([]byte(values.Get("sign")), []byte(epayFields(values, config.Secret))) != 1 {
+		fail(w, 503, "订单支付配置已变更，请重新发起充值")
+		return
+	}
+	notifyURL, returnURL := s.epayURLs(config)
+	if returnURL == "" {
+		fail(w, 503, "请在易支付通道填写公网 HTTPS 回调站点")
+		return
+	}
+	values.Set("notify_url", notifyURL)
+	values.Set("return_url", returnURL)
+	values.Set("sign", epayFields(values, config.Secret))
+
+	nonce := token()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	// The payment gateway can redirect the form submission to an HTTPS cashier.
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+nonce+"'; form-action https:; base-uri 'none'; frame-ancestors 'none'")
+	_ = epaySubmitPage.Execute(w, struct {
+		Action, Nonce string
+		Values        url.Values
+	}{target.String(), nonce, values})
 }
 
 func settleOrder(tx *sql.Tx, id, user, amount int64) error {
