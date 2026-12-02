@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Alert, App, Button, Form, Grid, Input, InputNumber, Select, Space, Switch, Table, Tag } from "antd";
+import { Alert, App, Button, Form, Grid, Input, InputNumber, Modal, Select, Space, Switch, Table, Tag } from "antd";
+import { CreditCard } from "lucide-react";
 import { api, useData } from "./api";
 import { useConfirmAction } from "./confirm-action";
 
@@ -41,12 +42,20 @@ export default function PaymentChannels() {
   const { message } = App.useApp();
   const confirmAction = useConfirmAction();
   const [editor, setEditor] = useState<Partial<PaymentChannel>>();
+  const [editorError, setEditorError] = useState("");
   const [json, setJSON] = useState<string>();
   const [jsonError, setJSONError] = useState("");
   const [working, setWorking] = useState(false);
 
+  function openEditor(channel?: PaymentChannel) {
+    setJSON(undefined);
+    setEditorError("");
+    setEditor(channel ? { ...channel, fee: channel.fee / 100 } : { kind: "epay", enabled: false, fee: 0 });
+  }
+
   async function save(values: PaymentChannel) {
     setWorking(true);
+    setEditorError("");
     try {
       const id = editor?.id;
       await api("/admin/payment-channels" + (id ? "/" + id : ""), id ? "PUT" : "POST", {
@@ -56,7 +65,7 @@ export default function PaymentChannels() {
       await channels.reload();
       message.success("支付通道已保存");
     } catch (error) {
-      message.error((error as Error).message);
+      setEditorError((error as Error).message);
     } finally {
       setWorking(false);
     }
@@ -103,7 +112,7 @@ export default function PaymentChannels() {
   return <>
     {channels.error && <Alert className="alert-gap" type="error" showIcon message={channels.error} />}
     <Space wrap={!narrow} className="list-toolbar">
-      <Button type="primary" disabled={working} onClick={() => { setJSON(undefined); setEditor({ kind: "epay", enabled: false, fee: 0 }); }}>添加支付通道</Button>
+      <Button type="primary" disabled={working} onClick={() => openEditor()}>添加支付通道</Button>
       <Button disabled={channels.busy || working || !!channels.error} onClick={() => {
         setEditor(undefined);
         setJSONError("");
@@ -123,7 +132,7 @@ export default function PaymentChannels() {
         { title: "费率", dataIndex: "fee", render: (fee: number) => (fee / 100) + "%" },
         { title: "状态", dataIndex: "enabled", render: (enabled: boolean) => <Tag color={enabled ? "success" : "default"}>{enabled ? "启用" : "停用"}</Tag> },
         { title: "操作", key: "action", render: (_, row) => <Space wrap={!narrow}>
-          <Button size="small" disabled={json !== undefined || working} onClick={() => setEditor({ ...row, fee: row.fee / 100 })}>编辑</Button>
+          <Button size="small" disabled={json !== undefined || working} onClick={() => openEditor(row)}>编辑</Button>
           <Button size="small" disabled={json !== undefined || working} onClick={() => archive(row)}>归档</Button>
         </Space> },
       ]}
@@ -139,35 +148,44 @@ export default function PaymentChannels() {
         <Button disabled={working} onClick={() => setJSON(undefined)}>取消</Button>
       </Space>
     </section>}
-    {editor && <Form<PaymentChannel> key={editor.id || "new"} layout="vertical" initialValues={editor} onFinish={save} className="channels-editor">
-      <h3>{editor.id ? "编辑支付通道" : "添加支付通道"}</h3>
-      <div className="settings-fields">
-        <Form.Item name="name" label="通道名称" rules={[{ required: true, max: 100 }]}><Input /></Form.Item>
-        <Form.Item name="kind" label="支付类型" rules={[{ required: true }]}>
-          <Select disabled={!!editor.id} options={Object.entries(paymentKinds).map(([value, label]) => ({ value, label }))} />
-        </Form.Item>
-        <Form.Item name="endpoint" label="HTTPS 网关" rules={[{ required: true }]}><Input /></Form.Item>
-        <Form.Item name="callback" label="HTTPS 回调站点"><Input placeholder="默认使用面板站点地址" /></Form.Item>
-        <Form.Item name="merchant" label="商户号"><Input /></Form.Item>
-        <Form.Item name="secret" label="密钥" rules={[{ required: true }]}><Input.Password autoComplete="new-password" /></Form.Item>
-        <Form.Item name="fee" label="充值手续费率"><InputNumber min={0} max={100} precision={2} suffix="%" style={{ width: "100%" }} /></Form.Item>
-        <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
-        <Form.Item noStyle shouldUpdate={(before, after) => before.kind !== after.kind}>
-          {({ getFieldValue }) => getFieldValue("kind") === "epay" ? (
-            <Form.Item name="methods" label="可用支付方式" extra="留空时沿用网关地址的 type 参数。地址未指定时默认支付宝。">
-              <Select mode="multiple" options={Object.entries(epayMethodLabels).map(([value, label]) => ({ value, label }))} />
-            </Form.Item>
-          ) : <>
-            <Form.Item name="currency" label="币种"><Input /></Form.Item>
-            <Form.Item name="network" label="网络"><Input /></Form.Item>
-            {getFieldValue("kind") !== "cryptomus" && <Form.Item name="sha256" label="HMAC-SHA256 签名" valuePropName="checked"><Switch /></Form.Item>}
-          </>}
-        </Form.Item>
-      </div>
-      <Space>
-        <Button type="primary" htmlType="submit" loading={working}>保存通道</Button>
-        <Button disabled={working} onClick={() => setEditor(undefined)}>取消</Button>
-      </Space>
-    </Form>}
+    <Modal className="payment-channel-modal" open={editor !== undefined} centered destroyOnHidden width={630}
+      title={<span className="payment-channel-title">
+        <span className="dialog-title-icon"><CreditCard size={20} aria-hidden="true" /></span>
+        {editor?.id ? "编辑支付通道" : "添加支付通道"}
+      </span>}
+      confirmLoading={working} closable={!working} keyboard={!working} maskClosable={false}
+      okText="保存通道" cancelText="取消"
+      okButtonProps={{ htmlType: "submit", form: "payment-channel-editor" }} cancelButtonProps={{ disabled: working }}
+      onCancel={() => { if (!working) setEditor(undefined); }}>
+      <Form<PaymentChannel> key={editor?.id || "new"} id="payment-channel-editor" name="payment-channel-editor"
+        layout="vertical" initialValues={editor} onFinish={save} scrollToFirstError={{ focus: true }} disabled={working}>
+        {editorError && <Alert className="alert-gap" type="error" showIcon message={editorError} />}
+        <div className="settings-fields payment-channel-fields">
+          <Form.Item name="name" label="通道名称" rules={[{ required: true, max: 100 }]}><Input /></Form.Item>
+          <Form.Item name="kind" label="支付类型" rules={[{ required: true }]}>
+            <Select disabled={working || !!editor?.id} options={Object.entries(paymentKinds).map(([value, label]) => ({ value, label }))} />
+          </Form.Item>
+          <Form.Item name="endpoint" label="HTTPS 网关" rules={[{ required: true }]}><Input /></Form.Item>
+          <Form.Item name="callback" label="HTTPS 回调站点"><Input placeholder="默认使用面板站点地址" /></Form.Item>
+          <Form.Item name="merchant" label="商户号"><Input /></Form.Item>
+          <Form.Item name="secret" label="密钥" rules={[{ required: true }]}><Input.Password autoComplete="new-password" /></Form.Item>
+          <Form.Item name="fee" label="充值手续费率"><InputNumber min={0} max={100} precision={2} suffix="%" style={{ width: "100%" }} /></Form.Item>
+          <Form.Item noStyle shouldUpdate={(before, after) => before.kind !== after.kind}>
+            {({ getFieldValue }) => getFieldValue("kind") === "epay" ? (
+              <Form.Item name="methods" label="可用支付方式" extra="留空时沿用网关地址的 type 参数。地址未指定时默认支付宝。">
+                <Select mode="multiple" options={Object.entries(epayMethodLabels).map(([value, label]) => ({ value, label }))} />
+              </Form.Item>
+            ) : <>
+              <Form.Item name="currency" label="币种"><Input /></Form.Item>
+              <Form.Item name="network" label="网络"><Input /></Form.Item>
+              {getFieldValue("kind") !== "cryptomus" && <Form.Item name="sha256" label="HMAC-SHA256 签名" valuePropName="checked"><Switch /></Form.Item>}
+            </>}
+          </Form.Item>
+          <Form.Item className="field-wide payment-channel-enabled" name="enabled" label="启用通道" valuePropName="checked">
+            <Switch aria-label="启用通道" />
+          </Form.Item>
+        </div>
+      </Form>
+    </Modal>
   </>;
 }

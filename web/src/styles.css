@@ -1524,6 +1524,22 @@ textarea.dialog-code.ant-input:hover, textarea.dialog-code.ant-input:focus { bor
 .channels-editor h3 { margin-bottom: 10px; font-size: 15px; }
 .settings-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 24px; padding: 6px 0; }
 .settings-fields .field-wide { grid-column: 1 / -1; }
+.ant-modal.payment-channel-modal .ant-modal-header { padding-block: 14px; }
+.ant-modal.payment-channel-modal .ant-modal-close { inset-block-start: 17px; }
+.payment-channel-title { display: flex; align-items: center; gap: 12px; }
+.payment-channel-fields { align-items: start; column-gap: 20px; padding: 0; }
+.payment-channel-fields > .ant-form-item { min-width: 0; }
+.ant-modal .payment-channel-enabled.ant-form-item {
+  margin: 0;
+  padding: 10px 13px;
+  border: 1px solid var(--dialog-line);
+  border-radius: 10px;
+  background: var(--dialog-soft);
+}
+.payment-channel-enabled .ant-form-item-row { align-items: center; justify-content: space-between; flex-flow: row nowrap; gap: 12px; }
+.ant-modal .payment-channel-enabled .ant-form-item-label,
+.ant-modal .payment-channel-enabled .ant-form-item-control { flex: 0 1 auto; width: auto; padding: 0; }
+.payment-channel-enabled .ant-form-item-control-input { min-height: 24px; }
 .home-link-settings { border-top: 1px solid var(--line); padding-block: 16px; }
 .home-link-settings h2 { margin-bottom: 12px; }
 .legacy-payment-settings { margin-bottom: 16px; }
