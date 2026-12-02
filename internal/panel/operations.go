@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -194,7 +195,10 @@ func (s *Server) removeUnusedUsers(w http.ResponseWriter, r *http.Request, _ Use
 }
 
 func (s *Server) editNode(w http.ResponseWriter, r *http.Request, user User) {
-	var input struct{ Name, Region, Address string }
+	var input struct {
+		Name, Region, Address string
+		RelayConnectIP        *string
+	}
 	if !decode(w, r, &input) {
 		return
 	}
@@ -203,14 +207,39 @@ func (s *Server) editNode(w http.ResponseWriter, r *http.Request, user User) {
 		fail(w, 400, "节点名称、地区或地址无效")
 		return
 	}
+	if input.RelayConnectIP != nil {
+		if !user.Admin {
+			fail(w, 403, "需要管理员权限")
+			return
+		}
+		value := strings.TrimSpace(*input.RelayConnectIP)
+		if value != "" {
+			ip, err := netip.ParseAddr(value)
+			if err != nil || ip.Zone() != "" {
+				fail(w, 400, "出口连接 IP 须为有效的 IPv4 或 IPv6 地址")
+				return
+			}
+			value = ip.Unmap().String()
+		}
+		input.RelayConnectIP = &value
+	}
 	id := pathID(r)
-	result, err := s.db.ExecContext(r.Context(), `UPDATE devices SET registration=json_set(registration,'$.name',?,'$.region',?,'$.address',?)
-		WHERE id=? AND ( ? OR group_id IN (SELECT id FROM groups WHERE owner=?))`, input.Name, input.Region, input.Address, id, user.Admin, user.ID)
+	result, err := s.db.ExecContext(r.Context(), `UPDATE devices SET registration=json_set(registration,'$.name',?1,'$.region',?2,'$.address',?3),
+		relay_connect_ip=coalesce(?4,relay_connect_ip)
+		WHERE id=?5 AND (?6 OR group_id IN (SELECT id FROM groups WHERE owner=?7))
+		AND (coalesce(?4,'')='' OR (token NOT LIKE 'revoked:%' AND coalesce(json_extract(registration,'$.relayAddress'),'')<>''
+			AND coalesce(json_extract(registration,'$.reverseId'),'')=''
+			AND group_id IN (SELECT id FROM groups WHERE kind IN ('exit','relay','both'))))`,
+		input.Name, input.Region, input.Address, input.RelayConnectIP, id, user.Admin, user.ID)
 	if err != nil {
 		dbFailure(w, err)
 		return
 	}
 	if count, _ := result.RowsAffected(); count == 0 {
+		if input.RelayConnectIP != nil && *input.RelayConnectIP != "" {
+			fail(w, 404, "找不到可设置连接 IP 的出口设备")
+			return
+		}
 		fail(w, 404, "设备不存在")
 		return
 	}

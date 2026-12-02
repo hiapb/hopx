@@ -146,6 +146,8 @@ export type NodeBandwidth = {
 type ResourceBytes = { used: number; total: number };
 
 export type Node = {
+  relayConnectIP?: string;
+  canSetRelayConnectIP?: boolean;
   countryCode?: string;
   acceptHAProxy?: boolean;
   relayTransport?: string;

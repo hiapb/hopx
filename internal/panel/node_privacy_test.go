@@ -134,7 +134,7 @@ func TestRoutingOnlyUsesConfiguredReverseNodes(t *testing.T) {
 	source := wire.DeviceGroup{ID: 1}
 	groups := map[int64]wire.DeviceGroup{2: {ID: 2}}
 	available := map[int64][]wire.Device{
-		2: {{Registration: wire.Registration{ReverseID: "reverse"}}, {Registration: wire.Registration{RelayAddress: "relay.example:443"}}},
+		2: {{Online: true, Registration: wire.Registration{ReverseID: "reverse"}}, {Online: true, Registration: wire.Registration{RelayAddress: "relay.example:443"}}},
 	}
 	s := &Server{}
 	for _, reverse := range []bool{false, true} {

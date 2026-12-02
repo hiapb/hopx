@@ -74,6 +74,7 @@ func (f *IngressFilter) BlocksUDP() bool {
 }
 
 type Hop struct {
+	FixedAddress   bool   `json:"fixedAddress,omitempty"`
 	NativeUDPMeter bool   `json:"nativeUDPMeter,omitempty"`
 	GroupID        int64  `json:"groupId,omitempty"`
 	NativeUDPKey   string `json:"nativeUDPKey,omitempty"`
@@ -402,6 +403,8 @@ type Sync struct {
 }
 
 type Device struct {
+	RelayConnectIP       string         `json:"relayConnectIP,omitempty"`
+	CanSetRelayConnectIP bool           `json:"canSetRelayConnectIP,omitempty"`
 	ProbeHistorySource   string         `json:"-"`
 	HostKey              string         `json:"-"`
 	Overlay              *OverlayStatus `json:"-"`

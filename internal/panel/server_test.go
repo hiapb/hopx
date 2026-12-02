@@ -97,6 +97,117 @@ func TestExitGroupChangeOffersProtocolToExistingNodes(t *testing.T) {
 	}
 }
 
+func TestFixedExitIPUsesRegisteredRelayPort(t *testing.T) {
+	s, err := Open(Options{Database: filepath.Join(t.TempDir(), "fixed-exit.db"), AdminPassword: "fixture-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	server := httptest.NewServer(s.Handler())
+	defer server.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	base := server.URL + "/api"
+	testRequest(t, client, "POST", base+"/login", nil, map[string]string{"name": "admin", "password": "fixture-password"}, 200, nil)
+
+	group := wire.DeviceGroup{Name: "exit", Kind: "exit", Ratio: 1000}
+	testRequest(t, client, "POST", base+"/admin/groups", nil, group, 200, &group)
+	path := fmt.Sprintf("%s/admin/groups/%d", base, group.ID)
+	device := wire.Device{Registration: wire.Registration{RelayAddress: "exit.test:47777", RelayTransport: "https"}}
+	group.Routing.AddressMode = "static"
+	for _, tc := range []struct {
+		address string
+		want    string
+	}{
+		{"192.0.2.19", "192.0.2.19:47777"},
+		{"2001:db8::19", "[2001:db8::19]:47777"},
+		{"ix.test:4443", "ix.test:4443"},
+		{"192.0.2.19:0", ""},
+	} {
+		t.Run(tc.address, func(t *testing.T) {
+			group.Routing.StaticAddress = tc.address
+			if tc.want == "" {
+				testRequest(t, client, "PUT", path, nil, group, 400, nil)
+				return
+			}
+			testRequest(t, client, "PUT", path, nil, group, 200, nil)
+			saved, err := scanGroup(s.db.QueryRow(groupSelect+" WHERE id=?", group.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hop, ok := routedHop(device, saved.Routing, false)
+			if !ok || hop.Addr != tc.want || hop.AdvertisedAddr != device.RelayAddress {
+				t.Fatalf("configured %q, got %+v, want dial address %q and original certificate address", tc.address, hop, tc.want)
+			}
+		})
+	}
+}
+
+func TestPerDeviceExitAddresses(t *testing.T) {
+	s, err := Open(Options{Database: filepath.Join(t.TempDir(), "exit-addresses.db"), AdminPassword: "fixture-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	giveFixtureUsersActivePlan(t, s)
+	if _, err := s.db.Exec(`
+		INSERT INTO groups(id,name,kind,first_port,last_port,ratio,user_group,offline_seconds,routing) VALUES
+		(1,'entry','entry',10000,20000,1000,0,30,'{}'),
+		(2,'exit','exit',10000,20000,1000,0,30,'{"addressMode":"static","staticAddress":"legacy.test:443"}');
+		INSERT INTO devices(id,group_id,token,registration) VALUES
+		(1,2,'one','{"name":"one","relayAddress":"one.test:46001","relayTransport":"https"}'),
+		(2,2,'two','{"name":"two","relayAddress":"two.test:46002","relayTransport":"https"}');
+		INSERT INTO rules(id,owner,entry,port,json) VALUES
+		(1,1,1,10001,'{"name":"rule","entry":1,"port":10001,"protocol":"tcp","enabled":true,"path":[2],"targets":["target.test:443"]}');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{1, 2} {
+		s.devices[id] = wire.Device{LastSeen: time.Now()}
+	}
+	server := httptest.NewServer(s.Handler())
+	defer server.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	base := server.URL + "/api"
+	testRequest(t, client, "POST", base+"/login", nil, map[string]string{"name": "admin", "password": "fixture-password"}, 200, nil)
+	testRequest(t, client, "PATCH", base+"/nodes/1", nil, map[string]string{"name": "one", "relayConnectIP": "192.0.2.19:80"}, 400, nil)
+	testRequest(t, client, "PATCH", base+"/nodes/1", nil, map[string]string{"name": "one", "relayConnectIP": "192.0.2.19"}, 204, nil)
+	testRequest(t, client, "PATCH", base+"/nodes/2", nil, map[string]string{"name": "two", "relayConnectIP": "2001:db8::19"}, 204, nil)
+	testRequest(t, client, "PATCH", base+"/nodes/1", nil, map[string]string{"name": "renamed"}, 204, nil)
+	var devices []wire.Device
+	testRequest(t, client, "GET", base+"/groups/2/devices", nil, nil, 200, &devices)
+	if len(devices) != 2 || !devices[0].CanSetRelayConnectIP || devices[0].RelayConnectIP != "192.0.2.19" {
+		t.Fatalf("device edit did not preserve its connection IP: %+v", devices)
+	}
+	devices = nil
+	testRequest(t, client, "GET", base+"/nodes", nil, nil, 200, &devices)
+	for _, device := range devices {
+		if device.RelayConnectIP != "" {
+			t.Fatal("node status disclosed a private routing setting")
+		}
+	}
+	checkRoutes := func(want ...string) wire.Config {
+		t.Helper()
+		config, err := s.compileGroup(1)
+		if err != nil || len(config.Rules) != 1 || len(config.Rules[0].Routes) != len(want) {
+			t.Fatalf("unexpected route configuration: %+v, %v", config, err)
+		}
+		for i, address := range want {
+			if hop := config.Rules[0].Routes[i][0]; hop.Addr != address {
+				t.Fatalf("hop %d uses %q, want %q", i, hop.Addr, address)
+			}
+		}
+		return config
+	}
+	config := checkRoutes("192.0.2.19:46001", "[2001:db8::19]:46002")
+	if len(legacyRelayAddress(config).Rules[0].Routes) != 0 {
+		t.Fatal("legacy client was offered the auto-reported addresses for pinned devices")
+	}
+	testRequest(t, client, "PATCH", base+"/nodes/2", nil, map[string]string{"name": "two", "relayConnectIP": ""}, 204, nil)
+	checkRoutes("192.0.2.19:46001", "two.test:46002")
+}
+
 func giveFixtureUsersActivePlan(t *testing.T, panel *Server) {
 	t.Helper()
 	_, err := panel.db.Exec(`

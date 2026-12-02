@@ -299,7 +299,7 @@ function FieldInput({ field, ...props }: { field: Field; [key: string]: any }) {
     case "tags":
       return <MultiSelect {...props} mode="tags" tokenSeparators={[",", "，"]} allowClear />;
     default:
-      return <Input {...props} />;
+      return <Input {...props} placeholder={field.placeholder} />;
   }
 }
 
@@ -536,7 +536,8 @@ export default function Management({ page, user, refresh }: Props) {
       { value: "static", label: "固定地址" },
     ] },
     { name: "nativeUDP", path: ["routing", "nativeUDP"], label: "单跳原生 UDP（出口开放同端口 UDP）", kind: "switch" },
-    { name: "staticAddress", path: ["routing", "staticAddress"], label: "固定出口地址（单节点，主机:端口）" },
+    { name: "staticAddress", path: ["routing", "staticAddress"], label: "固定出口地址（单节点）",
+      help: "直接填写 IP 即可沿用节点的中继端口。端口映射不同时可填写主机:端口。" },
     { name: "maxFailures", path: ["routing", "maxFailures"], label: "切换前连续失败次数（0 为关闭）", kind: "number" },
     { name: "recoverySeconds", path: ["routing", "recoverySeconds"], label: "失败线路恢复间隔（秒，默认 30）", kind: "number" },
     {
@@ -1738,16 +1739,19 @@ export default function Management({ page, user, refresh }: Props) {
   const originalKind = editor?.value.kind;
   const legacyKind = originalKind === "relay" || originalKind === "both";
   const editingGroup = isGroupEditor && Boolean(editor?.value.id);
+  const editingDevice = editor?.path.startsWith("/nodes/");
   const renderFields = (fields: Field[]) => fields.map((f) => (
     <Form.Item
       key={f.name}
-      className={f.kind === "area" || ["portRanges", "chain", "allowedTo"].includes(f.name) ? "field-wide" : undefined}
+      className={f.kind === "area" || ["portRanges", "chain", "allowedTo", "relayConnectIP"].includes(f.name) ||
+        editingDevice && f.name === "name" ? "field-wide" : undefined}
       name={f.path ?? f.name}
       label={f.kind === "checkbox" ? undefined : f.label}
       tooltip={f.kind === "checkbox" ? undefined : f.help}
       extra={f.kind === "checkbox" ? f.help
         : f.name === "quotaGiB" && !unlimitedTraffic ? "填 0 时，配额为 0 B。"
-        : f.name === "relayMode" ? relayModeHelp(groupTransport) : undefined}
+        : f.name === "relayMode" ? relayModeHelp(groupTransport)
+        : f.name === "relayConnectIP" ? "沿用节点的中继端口。" : undefined}
       valuePropName={f.kind === "switch" || f.kind === "checkbox" ? "checked" : "value"}
       {...(f.name === "ratio" && {
         getValueProps: (ratio: number | undefined) => ({ value: ratio == null ? undefined : ratio / 1000 }),
@@ -1825,7 +1829,7 @@ export default function Management({ page, user, refresh }: Props) {
           "aria-label": accounting ? "确认记账" : editor?.path.endsWith("/credit") ? "预览记账" : "保存",
           disabled: accounting !== undefined && accounting.after < 0,
         }}
-        width={editingUserPlan || pushingPlan ? 482 : page === "groups" || page === "plans" || page === "users" || page === "settings" ? 680 : 520}
+        width={editingUserPlan || pushingPlan ? 482 : editingDevice ? 540 : page === "groups" || page === "plans" || page === "users" || page === "settings" ? 680 : 520}
       >
         <Form name="management-editor" layout="vertical" form={form} onFinish={submit}>
           {editor?.path.endsWith("/password") && <p className="dialog-note">保存后，此账号的现有登录会失效。</p>}
@@ -1852,7 +1856,7 @@ export default function Management({ page, user, refresh }: Props) {
                 aria-controls="equipment-advanced"
                 onClick={() => setAdvancedGroup(!advancedGroup)}
               >
-                {advancedGroup ? "收起高级设置" : "设备组高级设置"}
+                {advancedGroup ? "收起高级设置" : editingDevice ? "高级设置" : "设备组高级设置"}
               </Button>
               <div id="equipment-advanced" hidden={!advancedGroup}>
                 <div className="equipment-editor group-editor-advanced">
@@ -2061,7 +2065,7 @@ export default function Management({ page, user, refresh }: Props) {
         </>}
       </Drawer>
       <Drawer
-        open={!!groupDetail}
+        open={!!groupDetail && !editingDevice}
         title={groupDetail?.name + " · 节点"}
         onClose={() => setGroupDetail(undefined)}
         width="min(760px, 100vw)"
@@ -2092,12 +2096,17 @@ export default function Management({ page, user, refresh }: Props) {
               render: (_, n) => (
                 <Space className={narrow ? "row-actions" : undefined} wrap={!narrow}>
                 <Button size="small" onClick={() => {
-                  setGroupDetail(undefined);
                   edit("编辑设备", "/nodes/" + n.id, "PATCH", [
                     { name: "name", label: "设备名称", required: true },
                     { name: "region", label: "地区" },
                     { name: "address", label: "展示地址" },
-                  ], { name: n.name, region: n.region, address: n.address });
+                    ...(n.canSetRelayConnectIP ? [{
+                      name: "relayConnectIP", label: "出口连接 IP", placeholder: "IPv4 或 IPv6，留空自动",
+                    }] : []),
+                  ], {
+                    name: n.name, region: n.region, address: n.address,
+                    ...(n.canSetRelayConnectIP ? { relayConnectIP: n.relayConnectIP ?? "" } : {}),
+                  });
                 }}>编辑</Button>
                 {user.admin && <Button
                   danger

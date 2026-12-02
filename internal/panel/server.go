@@ -166,7 +166,7 @@ func Open(o Options) (*Server, error) {
 		},
 		"user_groups":            {"show_order": "INTEGER NOT NULL DEFAULT 0"},
 		"rules":                  {"display_id": "INTEGER"},
-		"devices":                {"last_seen": "INTEGER NOT NULL DEFAULT 0", "status_hidden_at": "INTEGER NOT NULL DEFAULT 0", "in_bytes": "INTEGER", "out_bytes": "INTEGER"},
+		"devices":                {"last_seen": "INTEGER NOT NULL DEFAULT 0", "status_hidden_at": "INTEGER NOT NULL DEFAULT 0", "in_bytes": "INTEGER", "out_bytes": "INTEGER", "relay_connect_ip": "TEXT NOT NULL DEFAULT ''"},
 		"user_referral_settings": {"registration_enabled": "INTEGER NOT NULL DEFAULT 1"},
 		"payment_channels":       {"show_order": "INTEGER NOT NULL DEFAULT 0"},
 		"notifications":          {"topic": "TEXT NOT NULL DEFAULT ''"},

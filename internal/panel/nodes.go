@@ -245,7 +245,7 @@ func (s *Server) deviceGroupSnapshotForRule(forRouting bool, group, rule int64) 
 		probeCredential = "d.token"
 	}
 	query := "SELECT d.id,d.group_id,d.registration,g.offline_seconds,d.last_seen,d.token LIKE 'revoked:%'," + lastBucket +
-		",d.in_bytes,d.out_bytes,d.status_hidden_at," + probeCredential + " FROM devices d JOIN groups g ON g.id=d.group_id"
+		",d.in_bytes,d.out_bytes,d.status_hidden_at,d.relay_connect_ip," + probeCredential + " FROM devices d JOIN groups g ON g.id=d.group_id"
 	var args []any
 	if group != 0 {
 		query += " WHERE d.id IN(SELECT id FROM devices WHERE group_id=?1 UNION SELECT device FROM overlay_effective_members WHERE line=?1 AND role='entry')"
@@ -261,14 +261,15 @@ func (s *Server) deviceGroupSnapshotForRule(forRouting bool, group, rule int64) 
 	defer s.mu.RUnlock()
 	for rows.Next() {
 		var id, group, last, lastSeen, hiddenAt int64
-		var raw, credential string
+		var raw, credential, relayConnectIP string
 		var timeout int
 		var revoked bool
 		var inbound, outbound sql.NullInt64
-		if e = rows.Scan(&id, &group, &raw, &timeout, &lastSeen, &revoked, &last, &inbound, &outbound, &hiddenAt, &credential); e != nil {
+		if e = rows.Scan(&id, &group, &raw, &timeout, &lastSeen, &revoked, &last, &inbound, &outbound, &hiddenAt, &relayConnectIP, &credential); e != nil {
 			return nil, e
 		}
 		d := s.devices[id]
+		d.RelayConnectIP = relayConnectIP
 		if rule != 0 {
 			d.ProbeHistorySource = ruleProbeSource(rule, credential)
 		}
@@ -418,6 +419,11 @@ func (s *Server) visibleDevices(u User, equipmentGroup int64) ([]wire.Device, er
 		}
 		registration := d.Registration
 		d.Registration = wire.Registration{Name: registration.Name, Region: registration.Region, RelayTransport: registration.RelayTransport}
+		d.CanSetRelayConnectIP = equipmentGroup != 0 && u.Admin && !d.Revoked && registration.RelayAddress != "" && registration.ReverseID == "" &&
+			(g.Kind == "exit" || g.Kind == "relay" || g.Kind == "both")
+		if !d.CanSetRelayConnectIP {
+			d.RelayConnectIP = ""
+		}
 		if equipmentGroup != 0 && registration.RelayAddress != "" && g.Routing.ApplyRelayMode {
 			d.DesiredRelayMode = firstNonempty(g.RelayMode, "tls")
 		}
@@ -636,15 +642,21 @@ func routedHop(d wire.Device, policy wire.RelayRouting, preferIPv6 bool) (wire.H
 	if err != nil {
 		return hop, false
 	}
-	switch policy.AddressMode {
-	case "static":
+	switch {
+	case d.RelayConnectIP != "":
+		hop.Addr = net.JoinHostPort(d.RelayConnectIP, port)
+		hop.FixedAddress = true
+	case policy.AddressMode == "static":
 		hop.Addr = policy.StaticAddress
-	case "ipv4":
+		if net.ParseIP(hop.Addr) != nil {
+			hop.Addr = net.JoinHostPort(hop.Addr, port)
+		}
+	case policy.AddressMode == "ipv4":
 		if d.IPv4 == "" {
 			return hop, false
 		}
 		hop.Addr = net.JoinHostPort(d.IPv4, port)
-	case "ipv6":
+	case policy.AddressMode == "ipv6":
 		if d.IPv6 == "" {
 			return hop, false
 		}
@@ -671,9 +683,15 @@ func (s *Server) routes(path []int64, entry wire.DeviceGroup, groups map[int64]w
 		policy := groups[id].Routing
 		preferIPv6 := slices.Contains(source.Routing.IPv6Groups, 0) != slices.Contains(source.Routing.IPv6Groups, id)
 		reverse := i == 0 && reverseEnabled(entry, id)
+		if policy.AddressMode == "static" && !reverse && slices.ContainsFunc(available[id], func(device wire.Device) bool {
+			return device.ReverseID == "" && device.RelayConnectIP != ""
+		}) {
+			// Per-node addresses allow every device to use its own endpoint.
+			policy.AddressMode = ""
+		}
 		staticNodes := 0
 		for _, device := range available[id] {
-			if reverse != (device.ReverseID != "") {
+			if !device.Online || reverse != (device.ReverseID != "") {
 				continue
 			}
 			hop, ok := routedHop(device, policy, preferIPv6)
@@ -924,7 +942,7 @@ func (s *Server) compileGroupWithTickets(group int64, previous, tickets map[wire
 		}
 		available := make(map[int64][]wire.Device)
 		for _, d := range devices {
-			if d.Online && (d.RelayAddress != "" || d.ReverseID != "") {
+			if (d.Online || !d.Revoked && d.RelayConnectIP != "") && (d.RelayAddress != "" || d.ReverseID != "") {
 				available[d.GroupID] = append(available[d.GroupID], d)
 			}
 		}
@@ -1209,6 +1227,10 @@ func legacyRelayAddress(config wire.Config) wire.Config {
 			if &result[0] == &routes[0] {
 				result = slices.Clone(routes)
 			}
+			if slices.ContainsFunc(route, func(hop wire.Hop) bool { return hop.FixedAddress && hop.AdvertisedAddr != "" }) {
+				result[i] = nil
+				continue
+			}
 			result[i] = slices.Clone(route)
 			for j, hop := range result[i] {
 				if hop.AdvertisedAddr != "" {
@@ -1216,6 +1238,9 @@ func legacyRelayAddress(config wire.Config) wire.Config {
 					result[i][j] = hop
 				}
 			}
+		}
+		if &result[0] != &routes[0] {
+			result = slices.DeleteFunc(result, func(route []wire.Hop) bool { return len(route) == 0 })
 		}
 		if updates == nil {
 			updates = make(map[*[]wire.Hop][][]wire.Hop)
@@ -1225,7 +1250,9 @@ func legacyRelayAddress(config wire.Config) wire.Config {
 	}
 	for i, rule := range rules {
 		primary, backup := adapt(rule.Routes), adapt(rule.Backup)
-		same := func(a, b [][]wire.Hop) bool { return len(a) == 0 || &a[0] == &b[0] }
+		same := func(a, b [][]wire.Hop) bool {
+			return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+		}
 		if same(primary, rule.Routes) && same(backup, rule.Backup) {
 			continue
 		}

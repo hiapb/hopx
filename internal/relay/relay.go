@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-gost/core/auth"
@@ -40,9 +41,11 @@ func (a authentication) Authenticate(_ context.Context, user, password string, _
 }
 
 type Session struct {
-	reverse *ReverseHub
-	pool    *MuxPool
-	groups  []endpoint
+	reverse                  *ReverseHub
+	pool                     *MuxPool
+	groups                   []endpoint
+	fixedAddress             bool
+	retryTCP, retryNativeUDP atomic.Int64
 }
 
 type endpoint struct {
@@ -64,6 +67,7 @@ func PrepareWithReverse(path []wire.Hop, reverse *ReverseHub) (*Session, error) 
 func PrepareWithMux(path []wire.Hop, reverse *ReverseHub, pool *MuxPool) (*Session, error) {
 	s := &Session{reverse: reverse, pool: pool}
 	for _, hop := range path {
+		s.fixedAddress = s.fixedAddress || hop.FixedAddress
 		c := relayConnector.NewConnector(connector.LoggerOption(log), connector.AuthOption(url.UserPassword("hopx", hop.Token)))
 		if err := c.Init(metadata.NewMetadata(map[string]any{"noDelay": true, "connectTimeout": "5s"})); err != nil {
 			return nil, err
@@ -128,6 +132,19 @@ func (s *Session) FirstAddress() string {
 }
 
 func (s *Session) HopCount() int { return len(s.groups) }
+
+func (s *Session) HasFixedAddress() bool { return s.fixedAddress }
+
+func (s *Session) routeRetry(network string) *atomic.Int64 {
+	if network == "udp" && len(s.groups[0].nativeKey) != 0 {
+		return &s.retryNativeUDP
+	}
+	return &s.retryTCP
+}
+
+func (s *Session) CoolingDown(network string) bool {
+	return s.fixedAddress && s.routeRetry(network).Load() > time.Now().UnixNano()
+}
 
 func (s *Session) ProbeExitKey() string {
 	if len(s.groups) == 0 {
@@ -227,6 +244,20 @@ func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.Ro
 	var err error
 	multiplexed := false
 	first := s.groups[0]
+	trackRelay := trace == nil && s.fixedAddress
+	recordRelay := func(err error) {
+		if !trackRelay || errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
+		var next int64
+		if err != nil {
+			next = time.Now().Add(15 * time.Second).UnixNano()
+		}
+		s.routeRetry(network).Store(next)
+	}
+	if trackRelay {
+		dialer.Timeout = 2 * time.Second
+	}
 	var steps []wire.ProbeStep
 	var started time.Time
 	if trace != nil {
@@ -237,14 +268,28 @@ func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.Ro
 	}
 	if network == "udp" && len(first.nativeKey) != 0 {
 		if len(steps) == 0 {
+			handshaken := false
+			var onHandshake func()
+			if trackRelay {
+				onHandshake = func() { handshaken = true }
+			}
 			if ticket != "" && first.hop.NativeUDPMeter {
-				conn, accepted, err := dialNativeMetered(ctx, first.address, first.nativeKey, addr, ticket, nil)
+				conn, accepted, err := dialNativeMetered(ctx, first.address, first.nativeKey, addr, ticket, onHandshake)
 				if err == nil {
+					recordRelay(nil)
 					*metered = accepted
 					return conn, nil
 				}
+				if trackRelay && !handshaken {
+					recordRelay(err)
+					return nil, err
+				}
 			}
-			return dialNativeUDP(ctx, first.address, first.nativeKey, addr)
+			conn, err := dialNativeUDPWithHandshake(ctx, first.address, first.nativeKey, addr, onHandshake)
+			if !handshaken || err == nil {
+				recordRelay(err)
+			}
+			return conn, err
 		}
 		var targetStart time.Time
 		conn, err := dialNativeUDPWithHandshake(ctx, first.address, first.nativeKey, addr, func() {
@@ -263,7 +308,13 @@ func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.Ro
 		conn, err = s.reverse.Open(first.reverseID)
 	} else {
 		if (first.hop.Transport == "tls-mux" || first.hop.Transport == "wss-mux") && s.pool != nil && (trace == nil || timing != nil) {
-			conn, err = s.pool.open(ctx, first)
+			dialContext := ctx
+			cancel := func() {}
+			if trackRelay {
+				dialContext, cancel = context.WithTimeout(ctx, dialer.Timeout)
+			}
+			conn, err = s.pool.open(dialContext, first)
+			cancel()
 			multiplexed = err == nil
 		}
 		if !multiplexed {
@@ -271,6 +322,7 @@ func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.Ro
 		}
 	}
 	if err != nil {
+		recordRelay(err)
 		if len(steps) != 0 {
 			recordProbeStep(&steps[0], started, "relay_connect", err)
 		}
@@ -297,6 +349,7 @@ func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.Ro
 			transport = tlsConn
 		}
 		if err != nil {
+			recordRelay(err)
 			if len(steps) != 0 {
 				recordProbeStep(&steps[i], started, "handshake", err)
 			}
@@ -351,6 +404,9 @@ func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.Ro
 			recordProbeStep(&steps[i+1], started, phase, err)
 		}
 		if err != nil {
+			if !last {
+				recordRelay(err)
+			}
 			if len(steps) != 0 && !last && timing == nil {
 				recordProbeStep(&steps[i+1], started, "relay_connect", err)
 			}
@@ -362,6 +418,7 @@ func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.Ro
 		conn.Close()
 		return nil, err
 	}
+	recordRelay(nil)
 	return conn, nil
 }
 

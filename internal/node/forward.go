@@ -66,6 +66,7 @@ type ruleRuntime struct {
 	cert             *tls.Config
 	shared           map[string]*ruleRuntime
 	primary, backup  []*relay.Session
+	fixedRoutes      [2]bool
 	primaryWeights   []int
 	failover         *routeFailover
 	sequence         atomic.Uint64
@@ -309,6 +310,8 @@ func compile(f wire.Forward, stats, backupStats *counter, user, rule *admission,
 		}
 		rr.backup = append(rr.backup, s)
 	}
+	rr.fixedRoutes[0] = slices.ContainsFunc(rr.primary, (*relay.Session).HasFixedAddress)
+	rr.fixedRoutes[1] = slices.ContainsFunc(rr.backup, (*relay.Session).HasFixedAddress)
 	if f.UsesOverlay() && len(rr.primary) > 1 {
 		rr.primaryWeights = make([]int, len(rr.primary))
 		total := 0
@@ -882,6 +885,21 @@ func (rr *ruleRuntime) dialForward(ctx context.Context, netw, sourceIP string, m
 		if len(group) == 0 {
 			continue
 		}
+		var indices [16]int
+		var healthy []int
+		pathCount := len(group)
+		if rr.fixedRoutes[route] {
+			healthy = indices[:0]
+			for i, path := range group {
+				if !path.CoolingDown(netw) {
+					healthy = append(healthy, i)
+				}
+			}
+			pathCount = len(healthy)
+			if pathCount == 0 {
+				continue
+			}
+		}
 		routeContext := ctx
 		cancelRoute := func() {}
 		if route == 0 && len(rr.backup) > 0 {
@@ -895,14 +913,20 @@ func (rr *ruleRuntime) dialForward(ctx context.Context, netw, sourceIP string, m
 			pick := sequence%rr.primaryWeights[len(rr.primaryWeights)-1] + 1
 			pathStart, _ = slices.BinarySearch(rr.primaryWeights, pick)
 		}
-		for i := 0; i < max(len(group), len(rr.rule.Targets)) && attempts < 4; i++ {
+		for i := 0; i < max(pathCount, len(rr.rule.Targets)) && attempts < 4; i++ {
 			if routeContext.Err() != nil {
 				last = routeContext.Err()
 				break
 			}
 			targetIndex := (seq + i) % len(rr.rule.Targets)
-			pathIndex := (pathStart + i) % len(group)
+			pathIndex := (pathStart + i) % pathCount
+			if healthy != nil {
+				pathIndex = healthy[pathIndex]
+			}
 			path := group[pathIndex]
+			if healthy != nil && path.CoolingDown(netw) {
+				continue
+			}
 			address := path.FirstAddress()
 			overlayRoute, overlay := rr.rule.Overlay[address]
 			if rr.rule.OverlayLine && !overlay {

@@ -344,8 +344,8 @@ func (s *Server) saveGroup(w http.ResponseWriter, r *http.Request, u User) {
 	g.Routing.StaticAddress = strings.TrimSpace(g.Routing.StaticAddress)
 	switch g.Routing.AddressMode {
 	case "static":
-		if !targetOK(g.Routing.StaticAddress) {
-			fail(w, 400, "固定出口地址应为有效的主机及端口")
+		if net.ParseIP(g.Routing.StaticAddress) == nil && !targetOK(g.Routing.StaticAddress) {
+			fail(w, 400, "请输入有效的 IP 或主机:端口")
 			return
 		}
 	case "", "ipv4", "ipv6":

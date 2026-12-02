@@ -92,6 +92,37 @@ func exercise(t *testing.T, c net.Conn, expected byte) {
 	}
 }
 
+func TestFixedExitLoadBalancingSkipsUnreachableRelay(t *testing.T) {
+	ctx := t.Context()
+	down := nodeHop(t, ctx, "tls")
+	down.Addr, down.FixedAddress = freeTCP(t), true
+	first, second := nodeHop(t, ctx, "tls"), nodeHop(t, ctx, "tls")
+	first.FixedAddress, second.FixedAddress = true, true
+	target := tcpEcho(t, 'F')
+	rule := wire.Forward{
+		Rule:   wire.Rule{Protocol: "tcp", Targets: []string{target}, Path: []int64{1}, Strategy: "round-robin"},
+		Routes: [][]wire.Hop{{down}, {first}, {second}},
+	}
+	cache := pathCache{bySlice: make(map[hopSlice]*relay.Session), byHash: make(map[[32]byte]*relay.Session)}
+	runtime, err := compile(rule, nil, nil, nil, newAdmission(0), cache, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := make(map[string]int)
+	for range 5 {
+		conn, _, err := runtime.dial(ctx, "tcp", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		counts[conn.RemoteAddr().String()]++
+		exercise(t, conn, 'F')
+		conn.Close()
+	}
+	if !runtime.primary[0].CoolingDown("tcp") || counts[first.Addr] != 3 || counts[second.Addr] != 2 {
+		t.Fatalf("expected unavailable relay to cool down and traffic to balance: %v", counts)
+	}
+}
+
 func TestTLSInboundHandshakePolicy(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
