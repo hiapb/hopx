@@ -278,6 +278,7 @@ type Order struct {
 	Reference   string `json:"reference"`
 	Description string `json:"description"`
 	Created     int64  `json:"created"`
+	ExpiresAt   int64  `json:"expiresAt,omitempty"`
 }
 
 func (s *Server) listOrders(w http.ResponseWriter, r *http.Request, u User) {
@@ -291,15 +292,18 @@ func (s *Server) listOrders(w http.ResponseWriter, r *http.Request, u User) {
 	if limit <= 0 {
 		limit = 500
 	}
-	rows, e := s.db.Query(`SELECT o.id,o.user_id,u.name,o.amount,o.credit,o.kind,o.status,
+	rows, e := s.db.Query(`WITH checkout(expired_before,lifetime) AS (SELECT unixepoch()-?1,?1)
+		SELECT o.id,o.user_id,u.name,o.amount,o.credit,o.kind,
+		CASE WHEN o.status='pending' AND o.`+checkoutKindSQL+` AND o.created<=checkout.expired_before THEN 'expired' ELSE o.status END AS order_status,
 		coalesce(o.reference,''),o.description,o.created,
-		CASE WHEN o.status='paid' AND o.paid_at=0 THEN o.created ELSE o.paid_at END
-		FROM orders o JOIN users u ON u.id=o.user_id
+		CASE WHEN o.status='paid' AND o.paid_at=0 THEN o.created ELSE o.paid_at END,
+		CASE WHEN o.status='pending' AND o.`+checkoutKindSQL+` THEN o.created+checkout.lifetime ELSE 0 END
+		FROM orders o JOIN users u ON u.id=o.user_id CROSS JOIN checkout
 		WHERE o.archived=0 AND (o.user_id=? OR ?) AND
-		(o.kind IN ('referral','affiliate_transfer','affiliate_manual','legacy_affiliate'))=? AND (?='' OR o.kind=?) AND (?='' OR o.status=?)
+		(o.kind IN ('referral','affiliate_transfer','affiliate_manual','legacy_affiliate'))=? AND (?='' OR o.kind=?) AND (?='' OR order_status=?)
 		AND (?='' OR instr(lower(u.name),lower(?))>0 OR instr(lower(coalesce(o.reference,'')),lower(?))>0
 		OR CAST(o.id AS TEXT)=? OR CAST(o.user_id AS TEXT)=?)
-		ORDER BY o.id DESC LIMIT ? OFFSET ?`, u.ID, all, affiliate, kind, kind, status, status, name, name, name, name, name, min(limit, 500), max(0, offset))
+		ORDER BY o.id DESC LIMIT ? OFFSET ?`, checkoutLifetimeSeconds, u.ID, all, affiliate, kind, kind, status, status, name, name, name, name, name, min(limit, 500), max(0, offset))
 	if e != nil {
 		dbFailure(w, e)
 		return
@@ -308,7 +312,7 @@ func (s *Server) listOrders(w http.ResponseWriter, r *http.Request, u User) {
 	list := []Order{}
 	for rows.Next() {
 		var o Order
-		if e = rows.Scan(&o.ID, &o.UserID, &o.UserName, &o.Amount, &o.Credit, &o.Kind, &o.Status, &o.Reference, &o.Description, &o.Created, &o.PaidAt); e != nil {
+		if e = rows.Scan(&o.ID, &o.UserID, &o.UserName, &o.Amount, &o.Credit, &o.Kind, &o.Status, &o.Reference, &o.Description, &o.Created, &o.PaidAt, &o.ExpiresAt); e != nil {
 			dbFailure(w, e)
 			return
 		}

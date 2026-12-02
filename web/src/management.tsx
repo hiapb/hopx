@@ -113,6 +113,9 @@ const labels: Record<string, string> = {
  tokenpay:"TokenPay 充值",
  cryptomus:"Cryptomus 充值",
   pending: "待支付",
+  expired: "已过期",
+  cancelled: "已取消",
+  payment_review: "付款待核对",
   referral: "邀请返佣",
   affiliate_transfer: "佣金转入钱包",
   affiliate_manual: "佣金手动记账",
@@ -472,6 +475,19 @@ export default function Management({ page, user, refresh }: Props) {
   const dataPath = isOrderPage ? "/orders?" + orderParams : page === "users" ? "/admin/users?" + userParams : spec?.path || "/me";
   const isPaged = isOrderPage || page === "users";
   const data = useData<Row[] | Row>(dataPath, []);
+  const { value: pageData, reload: reloadPage } = data;
+  useEffect(() => {
+    if (!isOrderPage || ledger || !Array.isArray(pageData)) return;
+    const now = Date.now();
+    let nextExpiry = Infinity;
+    for (const order of pageData) {
+      const deadline = Number(order.expiresAt) * 1000;
+      if (order.status === "pending" && deadline >= now) nextExpiry = Math.min(nextExpiry, deadline);
+    }
+    if (!Number.isFinite(nextExpiry)) return;
+    const timeout = window.setTimeout(() => void reloadPage(), nextExpiry - now + 1000);
+    return () => window.clearTimeout(timeout);
+  }, [isOrderPage, ledger, pageData, reloadPage]);
   const userTotal = useData<{ total: number }>(page === "users" ? "/admin/users/count?" + userFilters : null, { total: 0 });
   useEffect(() => {
     if (page === "users" && !userTotal.busy && !userTotal.error) {
@@ -769,7 +785,32 @@ export default function Management({ page, user, refresh }: Props) {
       } else {
         window.location.assign(result.url);
       }
-    }catch(e){message.error((e as Error).message)}
+    } catch (e) {
+      message.error((e as Error).message);
+      await data.reload();
+    }
+  }
+
+  function cancelPayment(id: number) {
+    confirmAction({
+      title: "取消这笔充值订单？",
+      content: "取消后请关闭已打开的收银台。",
+      okText: "取消订单",
+      cancelText: "返回",
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        try {
+          await api("/orders/" + id + "/cancel", "POST");
+        } catch (error) {
+          message.error((error as Error).message);
+          await data.reload();
+          return false;
+        }
+        await data.reload();
+        message.success("订单已取消");
+        return true;
+      },
+    });
   }
 
   function confirm(
@@ -955,6 +996,7 @@ export default function Management({ page, user, refresh }: Props) {
           ]} />
           <Select aria-label="订单状态" value={orderStatus} onChange={value => { setOrderStatus(value); setOrderPage(0); }} options={[
             { value: "", label: "全部状态" }, { value: "pending", label: "待支付" }, { value: "paid", label: "已支付" },
+            ...(!ledger ? ["expired", "cancelled", "payment_review"].map(value => ({ value, label: labels[value] })) : []),
           ]} />
           {adminOrders && <Button disabled={!selectedOrders.length}
             onClick={() => confirmAction({ title: "移除选中的订单？", content: "账务记录会保留，可继续处理已创建的支付回调。",
@@ -1155,21 +1197,24 @@ export default function Management({ page, user, refresh }: Props) {
             {
               title: "状态",
               dataIndex: "status",
-              render: (v: string) => (
-                <Tag color={v === "paid" ? "green" : "orange"}>
-                  {labels[v] || v}
-                </Tag>
-              ),
+              render: (v: string) => <Tag color={v === "paid" ? "green" : v === "pending" ? "orange" : v === "payment_review" ? "gold" : undefined}>
+                {labels[v] || v}
+              </Tag>,
             },
             { title: "创建时间", dataIndex: "created", render: date },
+            ...(!ledger ? [{ title: "支付截止", dataIndex: "expiresAt", render: date }] : []),
             { title: "支付时间", dataIndex: "paidAt", render: date },
             {
               title:"操作",
               key:"operation",
               render: (_: unknown, row: Row) => <Space className={narrow ? "row-actions" : undefined} wrap={!narrow}>
-                {["epay", "epusdt", "tokenpay", "cryptomus"].includes(row.kind) && row.status === "pending" &&
-                  (adminOrders ? <Button size="small" onClick={() => confirm("确认已核实入账并补单？", "/admin/orders/" + row.id + "/settle", "POST")}>补单</Button> :
-                    <Button size="small" onClick={() => void resumePayment(row.id)}>继续支付</Button>)}
+                {["epay", "epusdt", "tokenpay", "cryptomus"].includes(row.kind) && (adminOrders ?
+                  (row.status === "pending" || row.status === "payment_review") && <Button size="small"
+                    onClick={() => confirm("确认已核实付款并充值入账？", "/admin/orders/" + row.id + "/settle", "POST")}>补单</Button> :
+                  row.status === "pending" && <>
+                    <Button size="small" onClick={() => void resumePayment(row.id)}>继续支付</Button>
+                    <Button size="small" onClick={() => cancelPayment(row.id)}>取消订单</Button>
+                  </>)}
                 {adminOrders && <Button size="small" onClick={() => confirm("移除此订单？", "/admin/orders/archive", "POST", { ids: [row.id] })}>删除</Button>}
               </Space>
             },

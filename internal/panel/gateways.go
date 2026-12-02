@@ -267,8 +267,10 @@ func (s *Server) gatewayCallbackChannel(w http.ResponseWriter, r *http.Request, 
 	defer tx.Rollback()
 	var id, user, expectedAmount, fee int64
 	var status string
-	err = tx.QueryRow("SELECT id,user_id,amount,checkout_fee,status FROM orders WHERE reference=? AND kind=?", config.reference(reference), kind).Scan(&id, &user, &expectedAmount, &fee, &status)
-	if err == sql.ErrNoRows || total != expectedAmount {
+	var active bool
+	err = tx.QueryRow(`SELECT id,user_id,amount,checkout_fee,status,(`+activeCheckoutSQL+`) FROM orders WHERE reference=? AND kind=?`,
+		checkoutLifetimeSeconds, config.reference(reference), kind).Scan(&id, &user, &expectedAmount, &fee, &status, &active)
+	if err == sql.ErrNoRows {
 		http.Error(w, "order mismatch", 400)
 		return
 	}
@@ -276,15 +278,16 @@ func (s *Server) gatewayCallbackChannel(w http.ResponseWriter, r *http.Request, 
 		dbFailure(w, err)
 		return
 	}
-	if status == "paid" {
-		_, _ = io.WriteString(w, receipt)
+	if total != expectedAmount {
+		http.Error(w, "order mismatch", 400)
 		return
 	}
-	if status != "pending" {
+	err = settleGatewayOrder(tx, id, user, total-fee, status, active)
+	if err == errOrderUnavailable {
 		http.Error(w, "order unavailable", 409)
 		return
 	}
-	if err = settleOrder(tx, id, user, total-fee); err == nil {
+	if err == nil {
 		err = tx.Commit()
 	}
 	if err != nil {

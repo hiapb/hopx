@@ -191,12 +191,15 @@ func savePaymentChannel(tx *sql.Tx, c *paymentChannel) error {
 			return paymentChannelError{400, "已有通道的支付类型不可更改"}
 		}
 		if previous.gatewaySettings != c.gatewaySettings {
-			var pending bool
-			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM orders WHERE reference GLOB ? AND status='pending')", c.reference("*")).Scan(&pending); err != nil {
+			authChanged := previous.Secret != c.Secret || previous.Merchant != c.Merchant || previous.SHA256 != c.SHA256 || previous.Currency != c.Currency
+			var hasOrders bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM orders WHERE reference GLOB ? AND
+				((`+activeCheckoutSQL+`) OR (? AND status IN ('pending','cancelled','expired') AND checkout_url<>'')))`,
+				c.reference("*"), checkoutLifetimeSeconds, authChanged).Scan(&hasOrders); err != nil {
 				return err
 			}
-			if pending {
-				return paymentChannelError{409, "此通道还有待支付订单，可先停用或归档，并另外添加通道"}
+			if hasOrders {
+				return paymentChannelError{409, "此通道已有未结清的支付订单，请归档后添加新通道，以保留原订单的回调校验"}
 			}
 		}
 	}

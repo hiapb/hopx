@@ -286,9 +286,11 @@ func (s *Server) resumeCheckout(w http.ResponseWriter, r *http.Request, u User) 
 	var reference, channel, kind string
 	var next checkoutDestination
 	var amount int64
-	err := s.db.QueryRow("SELECT reference,amount,checkout_channel,kind,checkout_url,checkout_qr FROM orders WHERE id=? AND user_id=? AND status='pending'", pathID(r), u.ID).Scan(&reference, &amount, &channel, &kind, &next.URL, &next.QR)
-	if err == sql.ErrNoRows || !enabledGateway(kind) {
-		fail(w, 404, "待支付订单不存在")
+	err := s.db.QueryRow(`SELECT reference,amount,checkout_channel,kind,checkout_url,checkout_qr FROM orders
+		WHERE id=? AND user_id=? AND `+checkoutKindSQL+` AND `+activeCheckoutSQL, pathID(r), u.ID, checkoutLifetimeSeconds).
+		Scan(&reference, &amount, &channel, &kind, &next.URL, &next.QR)
+	if err == sql.ErrNoRows {
+		fail(w, 404, "订单已结束或无法继续支付")
 		return
 	}
 	if err != nil {
@@ -307,8 +309,14 @@ func (s *Server) resumeCheckout(w http.ResponseWriter, r *http.Request, u User) 
 			fail(w, 503, err.Error())
 			return
 		}
-		if _, err = s.db.Exec("UPDATE orders SET checkout_url=?,checkout_qr=? WHERE id=?", next.URL, next.QR, pathID(r)); err != nil {
+		result, err := s.db.Exec(`UPDATE orders SET checkout_url=?,checkout_qr=? WHERE id=? AND `+activeCheckoutSQL,
+			next.URL, next.QR, pathID(r), checkoutLifetimeSeconds)
+		if err != nil {
 			dbFailure(w, err)
+			return
+		}
+		if count, _ := result.RowsAffected(); count == 0 {
+			fail(w, 409, "订单已结束或无法继续支付")
 			return
 		}
 	}
@@ -333,9 +341,10 @@ var epaySubmitPage = template.Must(template.New("epay-submit").Parse(`<!doctype 
 func (s *Server) epaySubmit(w http.ResponseWriter, r *http.Request, u User) {
 	var reference, raw string
 	err := s.db.QueryRowContext(r.Context(), `SELECT reference,checkout_url FROM orders
-		WHERE id=? AND user_id=? AND status='pending' AND kind='epay' AND checkout_qr=0`, pathID(r), u.ID).Scan(&reference, &raw)
+		WHERE id=? AND user_id=? AND kind='epay' AND checkout_qr=0 AND `+activeCheckoutSQL,
+		pathID(r), u.ID, checkoutLifetimeSeconds).Scan(&reference, &raw)
 	if err == sql.ErrNoRows {
-		fail(w, 404, "待支付订单不存在")
+		fail(w, 404, "订单已结束或无法继续支付")
 		return
 	}
 	if err != nil {
@@ -380,7 +389,7 @@ func (s *Server) epaySubmit(w http.ResponseWriter, r *http.Request, u User) {
 }
 
 func settleOrder(tx *sql.Tx, id, user, amount int64) error {
-	update, err := tx.Exec("UPDATE orders SET status='paid',credit=?,paid_at=unixepoch() WHERE id=? AND status='pending'", amount, id)
+	update, err := tx.Exec("UPDATE orders SET status='paid',credit=?,paid_at=unixepoch() WHERE id=? AND status IN ('pending','payment_review')", amount, id)
 	if err != nil {
 		return err
 	}
@@ -404,7 +413,9 @@ func (s *Server) manualSettle(w http.ResponseWriter, r *http.Request, u User) {
 	id := pathID(r)
 	var user, amount int64
 	var status string
-	err = tx.QueryRow("SELECT user_id,amount-checkout_fee,status FROM orders WHERE id=? AND kind IN ('epay','epusdt','tokenpay','cryptomus')", id).Scan(&user, &amount, &status)
+	var active bool
+	err = tx.QueryRow(`SELECT user_id,amount-checkout_fee,status,(`+activeCheckoutSQL+`) FROM orders WHERE id=? AND `+checkoutKindSQL,
+		checkoutLifetimeSeconds, id).Scan(&user, &amount, &status, &active)
 	if err == sql.ErrNoRows {
 		fail(w, 404, "充值订单不存在")
 		return
@@ -413,11 +424,11 @@ func (s *Server) manualSettle(w http.ResponseWriter, r *http.Request, u User) {
 		dbFailure(w, err)
 		return
 	}
-	if status != "paid" && status != "pending" {
+	if status != "paid" && status != "payment_review" && !active {
 		fail(w, 409, "订单无法补单")
 		return
 	}
-	if status == "pending" {
+	if status != "paid" {
 		err = settleOrder(tx, id, user, amount)
 	}
 	if err == nil {
@@ -469,8 +480,10 @@ func (s *Server) epayNotifyChannel(w http.ResponseWriter, r *http.Request, chann
 	defer tx.Rollback()
 	var order, user, expected, fee int64
 	var status string
-	e = tx.QueryRow("SELECT id,user_id,amount,checkout_fee,status FROM orders WHERE reference=? AND kind='epay'", channel.reference(ref)).Scan(&order, &user, &expected, &fee, &status)
-	if e == sql.ErrNoRows || amount != expected {
+	var active bool
+	e = tx.QueryRow(`SELECT id,user_id,amount,checkout_fee,status,(`+activeCheckoutSQL+`) FROM orders WHERE reference=? AND kind='epay'`,
+		checkoutLifetimeSeconds, channel.reference(ref)).Scan(&order, &user, &expected, &fee, &status, &active)
+	if e == sql.ErrNoRows {
 		http.Error(w, "order mismatch", 400)
 		return
 	}
@@ -478,15 +491,15 @@ func (s *Server) epayNotifyChannel(w http.ResponseWriter, r *http.Request, chann
 		dbFailure(w, e)
 		return
 	}
-	if status == "paid" {
-		_, _ = fmt.Fprint(w, "success")
+	if amount != expected {
+		http.Error(w, "order mismatch", 400)
 		return
 	}
-	if status != "pending" {
-		http.Error(w, "order is not pending", 409)
+	e = settleGatewayOrder(tx, order, user, amount-fee, status, active)
+	if e == errOrderUnavailable {
+		http.Error(w, "order unavailable", 409)
 		return
 	}
-	e = settleOrder(tx, order, user, amount-fee)
 	if e == nil {
 		e = tx.Commit()
 	}

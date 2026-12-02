@@ -656,6 +656,7 @@ func (s *Server) Handler() http.Handler {
 	user("POST /api/payment/checkout", s.epayCheckout)
 	user("POST /api/orders/{id}/checkout", s.resumeCheckout)
 	user("GET /api/orders/{id}/checkout", s.epaySubmit)
+	user("POST /api/orders/{id}/cancel", s.cancelCheckout)
 	admin("POST /api/admin/orders/{id}/settle", s.manualSettle)
 	admin("POST /api/admin/orders/archive", s.archiveOrders)
 	user("GET /api/me", s.me)
