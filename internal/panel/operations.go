@@ -198,6 +198,7 @@ func (s *Server) editNode(w http.ResponseWriter, r *http.Request, user User) {
 	var input struct {
 		Name, Region, Address string
 		RelayConnectIP        *string
+		ExitWeight            *int
 	}
 	if !decode(w, r, &input) {
 		return
@@ -207,11 +208,15 @@ func (s *Server) editNode(w http.ResponseWriter, r *http.Request, user User) {
 		fail(w, 400, "节点名称、地区或地址无效")
 		return
 	}
+	if !user.Admin && (input.RelayConnectIP != nil || input.ExitWeight != nil) {
+		fail(w, 403, "需要管理员权限")
+		return
+	}
+	if input.ExitWeight != nil && (*input.ExitWeight < 1 || *input.ExitWeight > wire.MaxExitWeight) {
+		fail(w, 400, "分流权重须为 1–100 的整数")
+		return
+	}
 	if input.RelayConnectIP != nil {
-		if !user.Admin {
-			fail(w, 403, "需要管理员权限")
-			return
-		}
 		value := strings.TrimSpace(*input.RelayConnectIP)
 		if value != "" {
 			ip, err := netip.ParseAddr(value)
@@ -225,17 +230,23 @@ func (s *Server) editNode(w http.ResponseWriter, r *http.Request, user User) {
 	}
 	id := pathID(r)
 	result, err := s.db.ExecContext(r.Context(), `UPDATE devices SET registration=json_set(registration,'$.name',?1,'$.region',?2,'$.address',?3),
-		relay_connect_ip=coalesce(?4,relay_connect_ip)
+		relay_connect_ip=coalesce(?4,relay_connect_ip),exit_weight=coalesce(?8,exit_weight)
 		WHERE id=?5 AND (?6 OR group_id IN (SELECT id FROM groups WHERE owner=?7))
 		AND (coalesce(?4,'')='' OR (token NOT LIKE 'revoked:%' AND coalesce(json_extract(registration,'$.relayAddress'),'')<>''
 			AND coalesce(json_extract(registration,'$.reverseId'),'')=''
-			AND group_id IN (SELECT id FROM groups WHERE kind IN ('exit','relay','both'))))`,
-		input.Name, input.Region, input.Address, input.RelayConnectIP, id, user.Admin, user.ID)
+			AND group_id IN (SELECT id FROM groups WHERE kind IN ('exit','relay','both'))))
+		AND (?8 IS NULL OR (token NOT LIKE 'revoked:%' AND group_id IN (SELECT id FROM groups WHERE kind IN ('exit','both'))
+			AND (coalesce(json_extract(registration,'$.relayAddress'),'')<>'' OR coalesce(json_extract(registration,'$.reverseId'),'')<>'')))`,
+		input.Name, input.Region, input.Address, input.RelayConnectIP, id, user.Admin, user.ID, input.ExitWeight)
 	if err != nil {
 		dbFailure(w, err)
 		return
 	}
 	if count, _ := result.RowsAffected(); count == 0 {
+		if input.ExitWeight != nil {
+			fail(w, 404, "找不到可设置分流权重的出口设备")
+			return
+		}
 		if input.RelayConnectIP != nil && *input.RelayConnectIP != "" {
 			fail(w, 404, "找不到可设置连接 IP 的出口设备")
 			return

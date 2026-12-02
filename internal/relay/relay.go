@@ -135,6 +135,13 @@ func (s *Session) HopCount() int { return len(s.groups) }
 
 func (s *Session) HasFixedAddress() bool { return s.fixedAddress }
 
+func (s *Session) ExitWeight() int {
+	if len(s.groups) == 0 {
+		return 0
+	}
+	return s.groups[len(s.groups)-1].hop.ExitWeight
+}
+
 func (s *Session) routeRetry(network string) *atomic.Int64 {
 	if network == "udp" && len(s.groups[0].nativeKey) != 0 {
 		return &s.retryNativeUDP
@@ -143,7 +150,7 @@ func (s *Session) routeRetry(network string) *atomic.Int64 {
 }
 
 func (s *Session) CoolingDown(network string) bool {
-	return s.fixedAddress && s.routeRetry(network).Load() > time.Now().UnixNano()
+	return len(s.groups) > 0 && s.routeRetry(network).Load() > time.Now().UnixNano()
 }
 
 func (s *Session) ProbeExitKey() string {
@@ -244,7 +251,7 @@ func (s *Session) dial(ctx context.Context, network, addr string, trace *wire.Ro
 	var err error
 	multiplexed := false
 	first := s.groups[0]
-	trackRelay := trace == nil && s.fixedAddress
+	trackRelay := trace == nil && (s.fixedAddress || s.ExitWeight() > 0)
 	recordRelay := func(err error) {
 		if !trackRelay || errors.Is(ctx.Err(), context.Canceled) {
 			return

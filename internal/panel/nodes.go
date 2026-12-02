@@ -245,7 +245,7 @@ func (s *Server) deviceGroupSnapshotForRule(forRouting bool, group, rule int64) 
 		probeCredential = "d.token"
 	}
 	query := "SELECT d.id,d.group_id,d.registration,g.offline_seconds,d.last_seen,d.token LIKE 'revoked:%'," + lastBucket +
-		",d.in_bytes,d.out_bytes,d.status_hidden_at,d.relay_connect_ip," + probeCredential + " FROM devices d JOIN groups g ON g.id=d.group_id"
+		",d.in_bytes,d.out_bytes,d.status_hidden_at,d.relay_connect_ip,d.exit_weight," + probeCredential + " FROM devices d JOIN groups g ON g.id=d.group_id"
 	var args []any
 	if group != 0 {
 		query += " WHERE d.id IN(SELECT id FROM devices WHERE group_id=?1 UNION SELECT device FROM overlay_effective_members WHERE line=?1 AND role='entry')"
@@ -262,14 +262,15 @@ func (s *Server) deviceGroupSnapshotForRule(forRouting bool, group, rule int64) 
 	for rows.Next() {
 		var id, group, last, lastSeen, hiddenAt int64
 		var raw, credential, relayConnectIP string
-		var timeout int
+		var timeout, exitWeight int
 		var revoked bool
 		var inbound, outbound sql.NullInt64
-		if e = rows.Scan(&id, &group, &raw, &timeout, &lastSeen, &revoked, &last, &inbound, &outbound, &hiddenAt, &relayConnectIP, &credential); e != nil {
+		if e = rows.Scan(&id, &group, &raw, &timeout, &lastSeen, &revoked, &last, &inbound, &outbound, &hiddenAt, &relayConnectIP, &exitWeight, &credential); e != nil {
 			return nil, e
 		}
 		d := s.devices[id]
 		d.RelayConnectIP = relayConnectIP
+		d.ExitWeight = exitWeight
 		if rule != 0 {
 			d.ProbeHistorySource = ruleProbeSource(rule, credential)
 		}
@@ -423,6 +424,10 @@ func (s *Server) visibleDevices(u User, equipmentGroup int64) ([]wire.Device, er
 			(g.Kind == "exit" || g.Kind == "relay" || g.Kind == "both")
 		if !d.CanSetRelayConnectIP {
 			d.RelayConnectIP = ""
+		}
+		if equipmentGroup == 0 || !u.Admin || d.Revoked || (g.Kind != "exit" && g.Kind != "both") ||
+			(registration.RelayAddress == "" && registration.ReverseID == "") {
+			d.ExitWeight = 0
 		}
 		if equipmentGroup != 0 && registration.RelayAddress != "" && g.Routing.ApplyRelayMode {
 			d.DesiredRelayMode = firstNonempty(g.RelayMode, "tls")
@@ -697,6 +702,9 @@ func (s *Server) routes(path []int64, entry wire.DeviceGroup, groups map[int64]w
 			hop, ok := routedHop(device, policy, preferIPv6)
 			if ok {
 				hop.GroupID = id
+				if i == len(path)-1 {
+					hop.ExitWeight = min(wire.MaxExitWeight, max(1, device.ExitWeight))
+				}
 				if len(path) == 1 && hop.ReverseID == "" && policy.NativeUDP {
 					hop.NativeUDPKey = device.NativeUDPKey
 					hop.NativeUDPMeter = device.AcceptExitMeter
@@ -714,6 +722,12 @@ func (s *Server) routes(path []int64, entry wire.DeviceGroup, groups map[int64]w
 		source = groups[id]
 		if len(choices[i]) == 0 {
 			return nil
+		}
+		if i == len(path)-1 && !slices.ContainsFunc(choices[i], func(hop wire.Hop) bool { return hop.ExitWeight > 1 }) {
+			// Preserve the existing selection policy when all exits have the default weight.
+			for j := range choices[i] {
+				choices[i][j].ExitWeight = 0
+			}
 		}
 		count = max(count, len(choices[i]))
 	}

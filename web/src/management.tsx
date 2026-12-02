@@ -1743,15 +1743,14 @@ export default function Management({ page, user, refresh }: Props) {
   const renderFields = (fields: Field[]) => fields.map((f) => (
     <Form.Item
       key={f.name}
-      className={f.kind === "area" || ["portRanges", "chain", "allowedTo", "relayConnectIP"].includes(f.name) ||
+      className={f.kind === "area" || ["portRanges", "chain", "allowedTo", "relayConnectIP", "exitWeight"].includes(f.name) ||
         editingDevice && f.name === "name" ? "field-wide" : undefined}
       name={f.path ?? f.name}
       label={f.kind === "checkbox" ? undefined : f.label}
       tooltip={f.kind === "checkbox" ? undefined : f.help}
       extra={f.kind === "checkbox" ? f.help
         : f.name === "quotaGiB" && !unlimitedTraffic ? "填 0 时，配额为 0 B。"
-        : f.name === "relayMode" ? relayModeHelp(groupTransport)
-        : f.name === "relayConnectIP" ? "沿用节点的中继端口。" : undefined}
+        : f.name === "relayMode" ? relayModeHelp(groupTransport) : undefined}
       valuePropName={f.kind === "switch" || f.kind === "checkbox" ? "checked" : "value"}
       {...(f.name === "ratio" && {
         getValueProps: (ratio: number | undefined) => ({ value: ratio == null ? undefined : ratio / 1000 }),
@@ -2103,9 +2102,14 @@ export default function Management({ page, user, refresh }: Props) {
                     ...(n.canSetRelayConnectIP ? [{
                       name: "relayConnectIP", label: "出口连接 IP", placeholder: "IPv4 或 IPv6，留空自动",
                     }] : []),
+                    ...(n.exitWeight ? [{
+                      name: "exitWeight", label: "分流权重", kind: "number" as const, min: 1, max: 100, required: true,
+                      help: "可用出口按权重分配新连接，例如 2 和 1 大致各分到三分之二和三分之一。",
+                    }] : []),
                   ], {
                     name: n.name, region: n.region, address: n.address,
                     ...(n.canSetRelayConnectIP ? { relayConnectIP: n.relayConnectIP ?? "" } : {}),
+                    ...(n.exitWeight ? { exitWeight: n.exitWeight } : {}),
                   });
                 }}>编辑</Button>
                 {user.admin && <Button

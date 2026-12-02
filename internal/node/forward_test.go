@@ -123,6 +123,51 @@ func TestFixedExitLoadBalancingSkipsUnreachableRelay(t *testing.T) {
 	}
 }
 
+func TestWeightedExitsSkipUnavailableRelay(t *testing.T) {
+	ctx := t.Context()
+	down := nodeHop(t, ctx, "tls")
+	down.Addr, down.ExitWeight = freeTCP(t), 100
+	first, second := nodeHop(t, ctx, "tls"), nodeHop(t, ctx, "tls")
+	first.ExitWeight, second.ExitWeight = 9, 1
+	target := tcpEcho(t, 'W')
+	rule := wire.Forward{
+		Rule:   wire.Rule{Protocol: "tcp", Targets: []string{target}, Path: []int64{2}, Strategy: "round-robin"},
+		Routes: [][]wire.Hop{{down}, {first}, {second}},
+	}
+	cache := pathCache{bySlice: make(map[hopSlice]*relay.Session), byHash: make(map[[32]byte]*relay.Session)}
+	compiled, err := compile(rule, nil, nil, nil, newAdmission(0), cache, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := compiled.primary[0].Dial(ctx, "tcp", target); err == nil {
+		conn.Close()
+		t.Fatal("fixture relay should be unreachable")
+	}
+	if !compiled.primary[0].CoolingDown("tcp") {
+		t.Fatal("unreachable relay did not enter cooldown")
+	}
+	counts := make(map[string]int)
+	for range 150 {
+		conn, _, err := compiled.dial(ctx, "tcp", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		counts[conn.RemoteAddr().String()]++
+		exercise(t, conn, 'W')
+		conn.Close()
+	}
+	if counts[second.Addr] == 0 || counts[second.Addr] > 45 || counts[first.Addr]+counts[second.Addr] != 150 {
+		t.Fatalf("expected the two reachable relays to share connections at roughly 9:1: %v", counts)
+	}
+
+	// Several possible intermediate hops must not multiply the exit's weight.
+	chained := []*relay.Session{compiled.primary[1], compiled.primary[1], compiled.primary[2]}
+	weights := routeExitWeights(chained)
+	if len(weights.weights) != 2 || weights.byPath[0] != weights.byPath[1] || weights.byPath[1] == weights.byPath[2] {
+		t.Fatal("candidate paths ending at the same exit were counted independently")
+	}
+}
+
 func TestTLSInboundHandshakePolicy(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

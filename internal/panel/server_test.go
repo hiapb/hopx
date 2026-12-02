@@ -173,6 +173,8 @@ func TestPerDeviceExitAddresses(t *testing.T) {
 	testRequest(t, client, "POST", base+"/login", nil, map[string]string{"name": "admin", "password": "fixture-password"}, 200, nil)
 	testRequest(t, client, "PATCH", base+"/nodes/1", nil, map[string]string{"name": "one", "relayConnectIP": "192.0.2.19:80"}, 400, nil)
 	testRequest(t, client, "PATCH", base+"/nodes/1", nil, map[string]string{"name": "one", "relayConnectIP": "192.0.2.19"}, 204, nil)
+	testRequest(t, client, "PATCH", base+"/nodes/1", nil, map[string]any{"name": "one", "exitWeight": 101}, 400, nil)
+	testRequest(t, client, "PATCH", base+"/nodes/1", nil, map[string]any{"name": "one", "exitWeight": 3}, 204, nil)
 	testRequest(t, client, "PATCH", base+"/nodes/2", nil, map[string]string{"name": "two", "relayConnectIP": "2001:db8::19"}, 204, nil)
 	testRequest(t, client, "PATCH", base+"/nodes/1", nil, map[string]string{"name": "renamed"}, 204, nil)
 	var devices []wire.Device
@@ -180,10 +182,13 @@ func TestPerDeviceExitAddresses(t *testing.T) {
 	if len(devices) != 2 || !devices[0].CanSetRelayConnectIP || devices[0].RelayConnectIP != "192.0.2.19" {
 		t.Fatalf("device edit did not preserve its connection IP: %+v", devices)
 	}
+	if devices[0].ExitWeight != 3 || devices[1].ExitWeight != 1 {
+		t.Fatalf("device edit did not preserve weights: %+v", devices)
+	}
 	devices = nil
 	testRequest(t, client, "GET", base+"/nodes", nil, nil, 200, &devices)
 	for _, device := range devices {
-		if device.RelayConnectIP != "" {
+		if device.RelayConnectIP != "" || device.ExitWeight != 0 {
 			t.Fatal("node status disclosed a private routing setting")
 		}
 	}
@@ -201,11 +206,18 @@ func TestPerDeviceExitAddresses(t *testing.T) {
 		return config
 	}
 	config := checkRoutes("192.0.2.19:46001", "[2001:db8::19]:46002")
+	if config.Rules[0].Routes[0][0].ExitWeight != 3 || config.Rules[0].Routes[1][0].ExitWeight != 1 {
+		t.Fatal("compiled configuration dropped exit weights")
+	}
 	if len(legacyRelayAddress(config).Rules[0].Routes) != 0 {
 		t.Fatal("legacy client was offered the auto-reported addresses for pinned devices")
 	}
 	testRequest(t, client, "PATCH", base+"/nodes/2", nil, map[string]string{"name": "two", "relayConnectIP": ""}, 204, nil)
-	checkRoutes("192.0.2.19:46001", "two.test:46002")
+	testRequest(t, client, "PATCH", base+"/nodes/1", nil, map[string]any{"name": "one", "exitWeight": 1}, 204, nil)
+	config = checkRoutes("192.0.2.19:46001", "two.test:46002")
+	if config.Rules[0].Routes[0][0].ExitWeight != 0 || config.Rules[0].Routes[1][0].ExitWeight != 0 {
+		t.Fatal("the default weights changed the existing route policy")
+	}
 }
 
 func giveFixtureUsersActivePlan(t *testing.T, panel *Server) {

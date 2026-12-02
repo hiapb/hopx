@@ -73,7 +73,10 @@ func (f *IngressFilter) BlocksUDP() bool {
 	return f != nil && (f.DisableUDP || len(f.AllowedHosts) != 0)
 }
 
+const MaxExitWeight = 100
+
 type Hop struct {
+	ExitWeight     int    `json:"exitWeight,omitempty"`
 	FixedAddress   bool   `json:"fixedAddress,omitempty"`
 	NativeUDPMeter bool   `json:"nativeUDPMeter,omitempty"`
 	GroupID        int64  `json:"groupId,omitempty"`
@@ -403,6 +406,7 @@ type Sync struct {
 }
 
 type Device struct {
+	ExitWeight           int            `json:"exitWeight,omitempty"`
 	RelayConnectIP       string         `json:"relayConnectIP,omitempty"`
 	CanSetRelayConnectIP bool           `json:"canSetRelayConnectIP,omitempty"`
 	ProbeHistorySource   string         `json:"-"`

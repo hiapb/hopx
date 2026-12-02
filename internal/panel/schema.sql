@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS devices (
  id INTEGER PRIMARY KEY, group_id INTEGER NOT NULL REFERENCES groups(id), token TEXT NOT NULL UNIQUE, registration TEXT NOT NULL,
  created INTEGER NOT NULL DEFAULT (unixepoch()), last_seen INTEGER NOT NULL DEFAULT 0,
  status_hidden_at INTEGER NOT NULL DEFAULT 0, in_bytes INTEGER, out_bytes INTEGER,
- relay_connect_ip TEXT NOT NULL DEFAULT ''
+ relay_connect_ip TEXT NOT NULL DEFAULT '', exit_weight INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS devices_group ON devices(group_id,id);
 CREATE TABLE IF NOT EXISTS overlay_lines (

@@ -66,7 +66,8 @@ type ruleRuntime struct {
 	cert             *tls.Config
 	shared           map[string]*ruleRuntime
 	primary, backup  []*relay.Session
-	fixedRoutes      [2]bool
+	checkRelayHealth [2]bool
+	exitWeights      [2]weightedExits
 	primaryWeights   []int
 	failover         *routeFailover
 	sequence         atomic.Uint64
@@ -97,6 +98,70 @@ type routeFailover struct {
 	threshold int
 	recovery  time.Duration
 	failures  map[dialCandidate]dialFailure
+}
+
+type weightedExits struct {
+	byPath  []int
+	weights []int
+}
+
+func routeExitWeights(paths []*relay.Session) weightedExits {
+	if len(paths) < 2 || !slices.ContainsFunc(paths, func(path *relay.Session) bool { return path.ExitWeight() > 1 }) {
+		return weightedExits{}
+	}
+	byExit := make(map[string]int, len(paths))
+	exits := weightedExits{byPath: make([]int, len(paths))}
+	for i, path := range paths {
+		key := path.ProbeExitKey()
+		exit, exists := byExit[key]
+		if !exists {
+			exit = len(exits.weights)
+			byExit[key] = exit
+			exits.weights = append(exits.weights, min(wire.MaxExitWeight, max(1, path.ExitWeight())))
+		}
+		exits.byPath[i] = exit
+	}
+	return exits
+}
+
+func (exits weightedExits) start(healthy []int) int {
+	if len(healthy) == 1 {
+		return 0
+	}
+	var slots [16]int
+	counts := slots[:]
+	if len(exits.weights) > len(counts) {
+		counts = make([]int, len(exits.weights))
+	}
+	counts = counts[:len(exits.weights)]
+	total := 0
+	for _, path := range healthy {
+		exit := exits.byPath[path]
+		if counts[exit] == 0 {
+			total += exits.weights[exit]
+		}
+		counts[exit]++
+	}
+	ticket := rand.IntN(total)
+	for exit, count := range counts {
+		if count == 0 {
+			continue
+		}
+		if ticket >= exits.weights[exit] {
+			ticket -= exits.weights[exit]
+			continue
+		}
+		variant := rand.IntN(count)
+		for i, path := range healthy {
+			if exits.byPath[path] == exit {
+				if variant == 0 {
+					return i
+				}
+				variant--
+			}
+		}
+	}
+	return 0
 }
 
 func (f *routeFailover) available(candidate dialCandidate) bool {
@@ -310,8 +375,14 @@ func compile(f wire.Forward, stats, backupStats *counter, user, rule *admission,
 		}
 		rr.backup = append(rr.backup, s)
 	}
-	rr.fixedRoutes[0] = slices.ContainsFunc(rr.primary, (*relay.Session).HasFixedAddress)
-	rr.fixedRoutes[1] = slices.ContainsFunc(rr.backup, (*relay.Session).HasFixedAddress)
+	for i, paths := range [2][]*relay.Session{rr.primary, rr.backup} {
+		rr.checkRelayHealth[i] = slices.ContainsFunc(paths, func(path *relay.Session) bool {
+			return path.HasFixedAddress() || path.ExitWeight() > 0
+		})
+		if !f.UsesOverlay() {
+			rr.exitWeights[i] = routeExitWeights(paths)
+		}
+	}
 	if f.UsesOverlay() && len(rr.primary) > 1 {
 		rr.primaryWeights = make([]int, len(rr.primary))
 		total := 0
@@ -888,7 +959,8 @@ func (rr *ruleRuntime) dialForward(ctx context.Context, netw, sourceIP string, m
 		var indices [16]int
 		var healthy []int
 		pathCount := len(group)
-		if rr.fixedRoutes[route] {
+		weights := rr.exitWeights[route]
+		if rr.checkRelayHealth[route] {
 			healthy = indices[:0]
 			for i, path := range group {
 				if !path.CoolingDown(netw) {
@@ -909,7 +981,9 @@ func (rr *ruleRuntime) dialForward(ctx context.Context, netw, sourceIP string, m
 		publicOnly := (route == 0 && rr.rule.PublicTargets) || (route > 0 && rr.rule.PublicBackupTargets)
 		attempts := 0
 		pathStart := seq
-		if route == 0 && len(rr.primaryWeights) > 0 {
+		if len(weights.weights) > 0 {
+			pathStart = weights.start(healthy)
+		} else if route == 0 && len(rr.primaryWeights) > 0 {
 			pick := sequence%rr.primaryWeights[len(rr.primaryWeights)-1] + 1
 			pathStart, _ = slices.BinarySearch(rr.primaryWeights, pick)
 		}

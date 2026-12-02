@@ -146,6 +146,7 @@ export type NodeBandwidth = {
 type ResourceBytes = { used: number; total: number };
 
 export type Node = {
+  exitWeight?: number;
   relayConnectIP?: string;
   canSetRelayConnectIP?: boolean;
   countryCode?: string;
