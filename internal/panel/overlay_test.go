@@ -171,6 +171,11 @@ func TestOverlayLineProjectsSharedNodesAndPreservesBilling(t *testing.T) {
 			t.Fatalf("user received a different address from the configured value %q: %+v", address, groups)
 		}
 	}
+	// Confirm the previous meter upgrade before testing an unrelated rule addition.
+	entry, _, err = s.projectOverlay(s.devices[1], cachedConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var memberRule wire.Rule
 	testRequest(t, member, "POST", base+"/rules", nil, wire.Rule{Name: "Member forwarding", Entry: line.ID, Port: 19082,
 		Enabled: true, Targets: []string{"8.8.8.8:80"}}, 200, &memberRule)
@@ -178,9 +183,21 @@ func TestOverlayLineProjectsSharedNodesAndPreservesBilling(t *testing.T) {
 	delete(s.configs, line.ID)
 	s.configMu.Unlock()
 	entryDevice := s.devices[1]
+	entryDevice.Revision = entry.value.Revision
+	s.devices[1] = entryDevice
 	entry, _, err = s.projectOverlay(entryDevice, cachedConfig{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	var statuses []ruleRow
+	testRequest(t, admin, "POST", base+"/rules/status", nil, []int64{first.ID, memberRule.ID}, 200, &statuses)
+	if len(statuses) != 2 || statuses[0].ID != memberRule.ID || statuses[0].Runtime != "syncing" || statuses[1].ID != first.ID || statuses[1].Runtime != "running" {
+		t.Fatalf("new overlay rule affected the existing one: %+v", statuses)
+	}
+	statuses = nil
+	testRequest(t, member, "POST", base+"/rules/status", nil, []int64{first.ID, memberRule.ID}, 200, &statuses)
+	if len(statuses) != 1 || statuses[0].ID != memberRule.ID {
+		t.Fatal("member saw another user's rule status")
 	}
 	s.mu.Lock()
 	entryDevice.Revision, entryDevice.AcceptRouteProbe, entryDevice.AcceptLinkProbe = entry.value.Revision, true, true

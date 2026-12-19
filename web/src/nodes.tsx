@@ -35,8 +35,9 @@ const trafficSize = (value = 0) => {
 };
 const uptime = (sec: number) => {
   const days = Math.floor(sec / 86400);
+  const hours = Math.floor(sec / 3600) % 24;
   return days > 0
-    ? days + " 天"
+    ? `${days}天 ${String(hours).padStart(2, "0")}小时`
     : new Date(Math.max(sec, 0) * 1000).toISOString().slice(11, 19);
 };
 const resources = [["cpu", "CPU"], ["ram", "内存"], ["disk", "磁盘"]] as const;
@@ -628,7 +629,8 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
       {
         title: "运行时长",
         key: "uptime",
-        width: 68,
+        width: 88,
+        className: "node-uptime-cell",
         render: (_: unknown, node: Node) => node.online ? uptime(node.metrics.uptime) : "—",
       },
     ] : []),

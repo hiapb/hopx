@@ -36,6 +36,8 @@ var schema string
 
 type cachedConfig struct {
 	previous        wire.Config
+	history         []ruleChanges
+	omitted         map[int64]bool
 	value           wire.Config
 	until           time.Time
 	meterTickets    map[wire.ExitMeter]string
@@ -689,6 +691,7 @@ func (s *Server) Handler() http.Handler {
 	user("GET /api/rules/folders", s.ruleFolders)
 	user("PUT /api/rules/folders", s.ruleFolders)
 	user("GET /api/rules/statistics", s.ruleStatistics)
+	user("POST /api/rules/status", s.listRules)
 	user("POST /api/rules/traffic", s.ruleTraffic)
 	user("POST /api/rules", s.saveRule)
 	user("POST /api/rules/preflight", s.preflightRule)

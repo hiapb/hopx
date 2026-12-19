@@ -1,7 +1,6 @@
 package panel
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -400,18 +399,14 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 	// Read the most recent configuration sent by a heartbeat. Diagnostics must not
 	// force the panel to recompile a large entry group on demand.
 	s.configMu.RLock()
-	config := s.configs[entryID].value
+	config := s.configs[entryID]
 	s.configMu.RUnlock()
-	index, compiled := slices.BinarySearchFunc(config.Rules, id, func(f wire.Forward, id int64) int {
-		return cmp.Compare(f.ID, id)
-	})
+	rule.ID, rule.Owner = id, ownerID
+	row := ruleRow{Rule: rule, EffectiveNetwork: effectiveRuleNetwork(group, rule)}
+	target, exists := ruleInConfig(config.value, id)
+	compiled := exists && rule.Enabled && row.matchesForward(target)
 	if compiled {
-		forward := config.Rules[index]
-		compiled = rule.Enabled && ownerID == forward.Owner && rule.UDPProbe == forward.UDPProbe &&
-			slices.Equal(rule.Targets, forward.Targets) && slices.Equal(rule.Path, forward.Path)
-		if compiled {
-			rule.BackupPath = forward.BackupPath
-		}
+		rule.BackupPath = target.BackupPath
 	}
 	query := r.URL.Query()
 	overview := query.Get("all") == "1"
@@ -495,10 +490,11 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		deviceConfig := config
 		if group.Kind == "overlay" || device.Overlay != nil {
 			s.configMu.RLock()
-			deviceConfig = s.publishedDeviceConfig(device)
+			deviceConfig = s.deviceConfigCache(device)
 			s.configMu.RUnlock()
 		}
-		forward, deviceCompiled := ruleInConfig(deviceConfig, id)
+		forward, deviceCompiled := ruleInConfig(deviceConfig.value, id)
+		acknowledged := compiled && deviceCompiled && row.matchesForward(forward) && deviceConfig.nodeAcknowledged(&device, forward)
 		number := start + i + 1
 		entry := entryDiagnostic{Number: number, Name: fmt.Sprintf("入口 %d", number), Online: device.Online && !device.Revoked,
 			HistorySource: device.ProbeHistorySource}
@@ -506,9 +502,9 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 			entry.Name, entry.ID, entry.Region = device.Name, device.ID, device.Region
 			entry.CountryCode = s.nodeCountry(device.Registration)
 		}
-		entry.Status = entryStatus(device, rule.Enabled, compiled && deviceCompiled, deviceConfig.Revision)
+		entry.Status = entryStatus(device, rule.Enabled, config.omitted[id], acknowledged)
 		if overview {
-			overviewJobs = append(overviewJobs, newProbeOverviewJob(entry, device, forward, deviceConfig.Revision, rule.TLSShared, !managedLine && u.Admin && showName, udpProbe, exitNames))
+			overviewJobs = append(overviewJobs, newProbeOverviewJob(entry, device, forward, device.Revision, rule.TLSShared, !managedLine && u.Admin && showName, udpProbe, exitNames))
 			continue
 		}
 		out := &results[i]
@@ -526,7 +522,7 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		if routeNames != nil && (!query.Has("node") || number == selected) {
 			routeNames[i] = probeRouteNames(forward, exitNames)
 		}
-		revisions[i] = deviceConfig.Revision
+		revisions[i] = device.Revision
 	}
 	if !statusOnly && !s.allowManualRuleProbe(w, u.ID) {
 		return
@@ -659,7 +655,7 @@ func customerLineTrace(trace wire.RouteTrace) wire.RouteTrace {
 	return trace
 }
 
-func entryStatus(device wire.Device, enabled, compiled bool, revision string) string {
+func entryStatus(device wire.Device, enabled, omitted, acknowledged bool) string {
 	switch {
 	case device.Revoked:
 		return "revoked"
@@ -667,12 +663,12 @@ func entryStatus(device wire.Device, enabled, compiled bool, revision string) st
 		return "offline"
 	case !enabled:
 		return "paused"
-	case device.ApplyError != "":
-		return "failed"
-	case revision == "" || device.Revision != revision:
-		return "syncing"
-	case !compiled:
+	case omitted:
 		return "inactive"
+	case !acknowledged && device.ApplyError != "":
+		return "failed"
+	case !acknowledged:
+		return "syncing"
 	case !device.AcceptRouteProbe:
 		return "upgrade"
 	default:

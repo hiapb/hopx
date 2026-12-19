@@ -1,197 +1,229 @@
 package panel
 
 import (
-	"cmp"
 	"encoding/json"
 	"net"
-	"slices"
+	"time"
 
 	"hopx/internal/wire"
 )
 
+type runtimeNode struct {
+	device *wire.Device
+	config cachedConfig
+}
+
 type entryRuntimeStatus struct {
 	online, matched, failed int
-	proxyReady              int
+	proxyReady, routes      int
 	reportedAt              int64
 }
 
-func (status *entryRuntimeStatus) add(node wire.Device, revision string) {
-	if !node.LastSeen.IsZero() {
-		status.reportedAt = max(status.reportedAt, node.LastSeen.Unix())
+// Read only membership and liveness, never the full device registration.
+// An empty selection is used by the failed-rules filter across all entries.
+func (s *Server) runtimeNodes(selected string, withLines bool) (map[int64][]runtimeNode, error) {
+	wanted := "SELECT id FROM groups"
+	var args []any
+	if selected != "" {
+		wanted = "SELECT value FROM json_each(?)"
+		args = append(args, selected)
 	}
-	if !node.Online {
-		return
+	query := "WITH wanted AS (" + wanted + `) SELECT d.group_id,d.id,d.group_id,d.last_seen,g.offline_seconds,d.token LIKE 'revoked:%'
+		FROM devices d JOIN groups g ON g.id=d.group_id WHERE d.group_id IN (SELECT * FROM wanted)`
+	if withLines {
+		query += ` UNION ALL SELECT m.line,d.id,d.group_id,d.last_seen,g.offline_seconds,d.token LIKE 'revoked:%'
+			FROM overlay_effective_members m JOIN overlay_lines l ON l.group_id=m.line
+			JOIN devices d ON d.id=m.device JOIN groups g ON g.id=d.group_id
+			WHERE m.role='entry' AND l.enabled AND m.line IN (SELECT * FROM wanted)`
 	}
-	status.online++
-	if node.AcceptHAProxy {
-		status.proxyReady++
-	}
-	if node.ApplyError != "" {
-		status.failed++
-	}
-	if revision != "" && node.Revision == revision {
-		status.matched++
-	}
-}
-
-func (status entryRuntimeStatus) syncFailed() bool {
-	return status.failed > 0 && status.matched == 0
-}
-
-func (s *Server) failedRuleEntries() ([]int64, error) {
-	devices, err := s.deviceSnapshot(false)
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
-	statuses := make(map[int64]entryRuntimeStatus)
-	memberships, err := s.overlayIngressMembership()
-	if err != nil {
+	defer rows.Close()
+	type membership struct {
+		entry, id, group, last, timeout int64
+		revoked                         bool
+	}
+	var members []membership
+	for rows.Next() {
+		var m membership
+		if err := rows.Scan(&m.entry, &m.id, &m.group, &m.last, &m.timeout, &m.revoked); err != nil {
+			return nil, err
+		}
+		members = append(members, m)
+	}
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	now := time.Now()
+	entries := make(map[int64][]runtimeNode)
+	s.mu.RLock()
+	for _, m := range members {
+		node := s.devices[m.id]
+		if m.entry != m.group && (node.Overlay == nil || node.Overlay.Address == "") {
+			continue
+		}
+		node.ID, node.GroupID = m.id, m.group
+		node.Online = !m.revoked && !node.LastSeen.IsZero() && now.Sub(node.LastSeen) < time.Duration(m.timeout)*time.Second
+		if node.LastSeen.IsZero() && m.last > 0 {
+			node.LastSeen = time.Unix(m.last, 0)
+		}
+		entries[m.entry] = append(entries[m.entry], runtimeNode{device: &node})
+	}
+	s.mu.RUnlock()
+	// Config slices are immutable after publication. Compare outside configMu.
 	s.configMu.RLock()
-	for _, node := range devices {
-		revision := s.publishedDeviceConfig(node).Revision
-		status := statuses[node.GroupID]
-		status.add(node, revision)
-		statuses[node.GroupID] = status
-		if node.Overlay != nil && node.Overlay.Address != "" {
-			for _, line := range memberships[node.ID] {
-				status := statuses[line]
-				status.add(node, revision)
-				statuses[line] = status
-			}
+	for _, nodes := range entries {
+		for i := range nodes {
+			nodes[i].config = s.deviceConfigCache(*nodes[i].device)
 		}
 	}
 	s.configMu.RUnlock()
-	ids := []int64{}
-	for id, status := range statuses {
-		if status.syncFailed() {
-			ids = append(ids, id)
+	return entries, nil
+}
+
+func runtimeForRule(nodes []runtimeNode, id int64, row *ruleRow) entryRuntimeStatus {
+	var status entryRuntimeStatus
+	for _, member := range nodes {
+		node := member.device
+		if !node.LastSeen.IsZero() {
+			status.reportedAt = max(status.reportedAt, node.LastSeen.Unix())
+		}
+		if !node.Online {
+			continue
+		}
+		status.online++
+		f, exists := ruleInConfig(member.config.value, id)
+		if node.AcceptHAProxy && (!f.HAProxyLimited() || node.AcceptHAProxyLimits) {
+			status.proxyReady++
+		}
+		if exists && member.config.nodeAcknowledged(node, f) &&
+			(row == nil || row.matchesForward(f)) {
+			status.matched++
+			if f.OverlayLine && node.Overlay != nil && overlayRouteReady(*node, f) {
+				status.routes++
+			}
+		} else if node.ApplyError != "" {
+			status.failed++
+		}
+	}
+	return status
+}
+
+func (s *Server) failedRuleIDs() ([]int64, error) {
+	entries, err := s.runtimeNodes("", true)
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	for entry, members := range entries {
+		candidates := make(map[int64]bool)
+		for _, member := range members {
+			if !member.device.Online || member.device.ApplyError == "" {
+				continue
+			}
+			for _, rule := range member.config.value.Rules {
+				if rule.Entry == entry && !member.config.nodeAcknowledged(member.device, rule) {
+					candidates[rule.ID] = true
+				}
+			}
+		}
+		for id := range candidates {
+			if status := runtimeForRule(members, id, nil); status.failed > 0 && status.matched == 0 {
+				ids = append(ids, id)
+			}
 		}
 	}
 	return ids, nil
 }
 
 func (s *Server) ruleRuntimeStatus(rows []ruleRow) error {
-	if len(rows) == 0 {
-		return nil
-	}
 	type groupStatus struct {
-		current    wire.Config
-		linePaused bool
-		routes     map[int64]int
-		ruleIDs    []int64
-		entryRuntimeStatus
+		overlay, paused bool
+		cache           cachedConfig
 	}
-	groupStatuses := make(map[int64]*groupStatus)
-	s.configMu.RLock()
-	for _, row := range rows {
-		if row.Enabled && row.RouteRepair == nil && row.ServiceBlock == "" {
-			status := groupStatuses[row.Entry]
-			if status == nil {
-				status = &groupStatus{current: s.configs[row.Entry].value}
-				groupStatuses[row.Entry] = status
-			}
-			status.ruleIDs = append(status.ruleIDs, row.ID)
-		}
-	}
-	s.configMu.RUnlock()
-	if len(groupStatuses) != 0 {
-		ids := make([]int64, 0, len(groupStatuses))
-		for id := range groupStatuses {
-			ids = append(ids, id)
-		}
-		selected, _ := json.Marshal(ids)
-		lines, err := s.db.Query("SELECT group_id, enabled FROM overlay_lines WHERE group_id IN (SELECT value FROM json_each(?))", string(selected))
-		if err != nil {
-			return err
-		}
-		for lines.Next() {
-			var id int64
-			var enabled bool
-			if err = lines.Scan(&id, &enabled); err != nil {
-				lines.Close()
-				return err
-			}
-			status := groupStatuses[id]
-			status.linePaused = !enabled
-			status.routes = make(map[int64]int)
-		}
-		err = lines.Err()
-		lines.Close()
-		if err != nil {
-			return err
-		}
-		devices, err := s.deviceSnapshot(false)
-		if err != nil {
-			return err
-		}
-		memberships, err := s.overlayIngressMembership()
-		if err != nil {
-			return err
-		}
-		s.configMu.RLock()
-		for _, node := range devices {
-			config := s.publishedDeviceConfig(node)
-			if status := groupStatuses[node.GroupID]; status != nil {
-				status.add(node, config.Revision)
-			}
-			for _, line := range memberships[node.ID] {
-				if status := groupStatuses[line]; status != nil && node.Overlay != nil && node.Overlay.Address != "" {
-					status.add(node, config.Revision)
-					if node.Online && node.Revision == config.Revision && config.Revision != "" {
-						for _, id := range status.ruleIDs {
-							if rule, exists := ruleInConfig(config, id); exists && overlayRouteReady(node, rule) {
-								status.routes[id]++
-							}
-						}
-					}
-				}
-			}
-		}
-		s.configMu.RUnlock()
-	}
+	groups := make(map[int64]groupStatus)
+	var ids []int64
 	for i := range rows {
 		row := &rows[i]
-		if row.RouteRepair != nil {
-			row.Runtime = "route_repair"
-			continue
-		}
-		row.Runtime = "paused"
-		if !row.Enabled {
-			continue
-		}
-		if row.ServiceBlock != "" {
-			row.Runtime = "subscription_blocked"
-			continue
-		}
-		status := groupStatuses[row.Entry]
-		row.ReportedAt = status.reportedAt
-		index, compiled := slices.BinarySearchFunc(status.current.Rules, row.ID, func(rule wire.Forward, id int64) int {
-			return cmp.Compare(rule.ID, id)
-		})
-		var forward wire.Forward
-		if compiled {
-			forward = status.current.Rules[index]
-		}
 		switch {
-		case status.linePaused:
+		case row.RouteRepair != nil:
+			row.Runtime = "route_repair"
+		case !row.Enabled:
+			row.Runtime = "paused"
+		case row.ServiceBlock != "":
+			row.Runtime = "subscription_blocked"
+		default:
+			row.Runtime = ""
+			if _, seen := groups[row.Entry]; !seen {
+				groups[row.Entry] = groupStatus{}
+				ids = append(ids, row.Entry)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	selected, _ := json.Marshal(ids)
+	lines, err := s.db.Query("SELECT group_id, enabled FROM overlay_lines WHERE group_id IN (SELECT value FROM json_each(?))", string(selected))
+	if err != nil {
+		return err
+	}
+	withLines := false
+	for lines.Next() {
+		withLines = true
+		var id int64
+		var enabled bool
+		if err = lines.Scan(&id, &enabled); err != nil {
+			lines.Close()
+			return err
+		}
+		groups[id] = groupStatus{overlay: true, paused: !enabled}
+	}
+	lines.Close()
+	if err = lines.Err(); err != nil {
+		return err
+	}
+	entries, err := s.runtimeNodes(string(selected), withLines)
+	if err != nil {
+		return err
+	}
+	s.configMu.RLock()
+	for id, group := range groups {
+		group.cache = s.configs[id]
+		groups[id] = group
+	}
+	s.configMu.RUnlock()
+	for i := range rows {
+		row := &rows[i]
+		if row.Runtime != "" {
+			continue
+		}
+		group := groups[row.Entry]
+		nodes := entries[row.Entry]
+		status := runtimeForRule(nodes, row.ID, row)
+		row.ReportedAt = status.reportedAt
+		config := group.cache.value
+		forward, compiled := ruleInConfig(config, row.ID)
+		switch {
+		case group.paused:
 			row.Runtime = "paused"
 		case status.online == 0:
 			row.Runtime = "offline"
 		case row.UsesHAProxy() && status.proxyReady == 0:
 			row.Runtime = "proxy_unavailable"
-		case status.syncFailed():
+		case status.failed > 0 && status.matched == 0:
 			row.Runtime = "failed"
-		case status.matched == 0:
-			row.Runtime = "syncing"
-		case !compiled:
+		case !compiled && group.cache.omitted[row.ID]:
 			row.Runtime = "inactive"
-		case status.routes != nil && status.routes[row.ID] == 0:
+		case status.matched == 0 || !compiled:
+			row.Runtime = "syncing"
+		case group.overlay && status.routes == 0:
 			row.Runtime = "waiting_exit"
 		case len(forward.Path) != 0 && len(forward.Routes)+len(forward.Backup) == 0:
 			row.Runtime = "waiting_exit"
-		case status.matched < status.online || status.failed > 0 || (status.routes != nil && status.routes[row.ID] < status.online):
+		case status.matched < status.online || (group.overlay && status.routes < status.online):
 			row.Runtime = "partial"
 		default:
 			row.Runtime = "running"

@@ -516,6 +516,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .node-table .ant-pagination { padding-inline: 12px; }
 .probe-group-empty { padding: 16px; color: var(--muted); font-size: 13px; }
 .probe-node { display: grid; justify-items: start; min-width: 0; }
+.node-uptime-cell { white-space: nowrap; }
 .probe-node .data-title { display: inline-flex; max-width: 100%; color: var(--text); font-size: 15px; font-weight: 680; }
 .probe-node .data-title > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .probe-node .data-title:hover { color: var(--accent); }

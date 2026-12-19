@@ -188,7 +188,7 @@ func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSinc
 		switch {
 		case !node.AcceptLinkProbe:
 			availability[node.ID] = "upgrade"
-		case node.ApplyError != "":
+		case node.ApplyError != "" && node.Revision == "":
 			availability[node.ID] = "not_ready"
 		case s.diagnostics[node.ID].expires.After(now), node.Metrics.CPU >= 85,
 			node.Metrics.ConnectionLimit > 0 && node.Metrics.Connections*10 >= int64(node.Metrics.ConnectionLimit)*9:
@@ -200,17 +200,17 @@ func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSinc
 	}
 	s.mu.Unlock()
 
-	configs := make(map[int64]wire.Config)
+	configs := make(map[int64]runtimeNode)
 	ready := make([]int64, 0, len(nodes))
 	if free > 0 {
 		s.configMu.RLock()
 		for _, node := range nodes {
-			config := s.publishedDeviceConfig(node)
-			if config.Revision == "" || node.Revision != config.Revision {
+			config := s.deviceConfigCache(node)
+			if config.value.Revision == "" || node.Revision == "" {
 				availability[node.ID] = "not_ready"
 				continue
 			}
-			configs[node.ID] = config
+			configs[node.ID] = runtimeNode{&node, config}
 			ready = append(ready, node.ID)
 		}
 		s.configMu.RUnlock()
@@ -264,15 +264,15 @@ func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSinc
 		if used[item.node] {
 			continue
 		}
-		config := configs[item.node]
-		if _, compiled := ruleInConfig(config, item.rule); !compiled {
+		member := configs[item.node]
+		if f, compiled := ruleInConfig(member.config.value, item.rule); !compiled || !member.config.nodeAcknowledged(member.device, f) {
 			if _, err := s.db.ExecContext(ctx, `UPDATE rule_probe_slots SET due=?,evidence='not_ready'
 				WHERE rule=? AND at=? AND interval=? AND node=? AND status='pending' AND tries=0`, now.Unix()+8, item.rule, item.at, item.interval, item.node); err != nil {
 				return err
 			}
 			continue
 		}
-		task := wire.DiagnosticTask{ID: token(), RuleID: item.rule, Revision: config.Revision, ProbeSamples: 1, ProbeOffset: item.at / item.interval}
+		task := wire.DiagnosticTask{ID: token(), RuleID: item.rule, Revision: member.device.Revision, ProbeSamples: 1, ProbeOffset: item.at / item.interval}
 		issued, err := s.issueRuleProbe(ctx, item, task, now)
 		if err != nil {
 			return err

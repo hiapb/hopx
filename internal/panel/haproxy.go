@@ -48,9 +48,8 @@ func validateHAProxyRule(owner User, entry wire.DeviceGroup, rule wire.Rule) err
 		return errors.New("此入口要求所有流量经过出口，请选择内置转发")
 	}
 	if entry.Ingress.InspectsTCP() || rule.UsesSharedTLS() ||
-		rule.TLSCert != "" || rule.HasTLSPolicy() || rule.ProxyIn || rule.ProxyOut ||
-		rule.RateMbps > 0 || rule.MaxIPs > 0 || rule.MaxConns > 0 {
-		return errors.New("TLS 策略、Proxy Protocol 和规则限额请选择内置转发")
+		rule.TLSCert != "" || rule.HasTLSPolicy() || rule.ProxyIn || rule.ProxyOut {
+		return errors.New("TLS 策略和 Proxy Protocol 请选择内置转发")
 	}
 	if rule.Protocol == "haproxy-both" && entry.Ingress.BlocksUDP() {
 		return errors.New("该入口设备组禁止 UDP，不能使用 HAProxy TCP + UDP")

@@ -92,8 +92,10 @@ const runtimeLabels: Record<string, { label: string; color: string }> = {
 
 function RuleStatus({ rule, managedLine }: { rule: Rule; managedLine?: boolean }) {
   const status = runtimeLabels[rule.runtime || (rule.enabled ? "syncing" : "paused")];
-  const title = rule.routeRepair ? "设备组权限已变更，请重新选择线路" :
-    rule.serviceBlock || (rule.reportedAt ? "最近心跳 " + date(rule.reportedAt) : undefined);
+  const title = rule.routeRepair ? "设备组权限已变更，请重新选择线路" : rule.serviceBlock ||
+    (rule.runtime === "syncing" ? "等待入口节点确认这条规则"
+      : rule.runtime === "partial" ? "部分入口已确认，其他入口尚未就绪"
+      : rule.reportedAt ? "最近心跳 " + date(rule.reportedAt) : undefined);
   const label = managedLine && rule.runtime === "waiting_exit" ? "线路暂不可用" : status?.label || "等待同步";
   const badge = <Tag className="rule-status" color={status?.color}>{label}</Tag>;
   return title ? <DismissibleTooltip title={title}>{badge}</DismissibleTooltip> : badge;
@@ -197,6 +199,63 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
     [],
   );
   const visibleRules = list.value;
+  const setRules = list.set;
+  useEffect(() => {
+    if (list.busy || list.error) return;
+    const ids = visibleRules.filter(rule =>
+      rule.runtime === "syncing" || rule.runtime === "partial" || rule.runtime === "failed" || rule.runtime === "proxy_unavailable"
+    ).map(rule => rule.id);
+    if (!ids.length) return;
+    type Update = Pick<Rule, "id" | "runtime" | "reportedAt">;
+    let request: AbortController | undefined;
+    let timer: number | undefined;
+    let attempts = 0;
+
+    async function refreshStatus() {
+      if (document.hidden || request) return;
+      const current = new AbortController();
+      request = current;
+      try {
+        const updates = await api<Update[]>("/rules/status", "POST", ids, current.signal);
+        if (current.signal.aborted) return;
+        const byID = new Map(updates.map(update => [update.id, update]));
+        setRules(rows => {
+          if (rows !== visibleRules) return rows;
+          let changed = false;
+          const next = rows.map(row => {
+            const update = byID.get(row.id);
+            if (!update || update.runtime === row.runtime) return row;
+            changed = true;
+            return { ...row, runtime: update.runtime, reportedAt: update.reportedAt };
+          });
+          return changed ? next : rows;
+        });
+      } catch {
+        // Retry a missed heartbeat without replacing the table with a loading state.
+      } finally {
+        if (request === current) {
+          request = undefined;
+          attempts++;
+          if (!document.hidden) timer = window.setTimeout(refreshStatus, attempts < 10 ? 1000 : attempts < 16 ? 5000 : 30000);
+        }
+      }
+    }
+    function stop() {
+      window.clearTimeout(timer);
+      request?.abort();
+      request = undefined;
+    }
+    function onVisibility() {
+      stop();
+      if (!document.hidden) void refreshStatus();
+    }
+    document.addEventListener("visibilitychange", onVisibility);
+    if (!document.hidden) timer = window.setTimeout(refreshStatus, 700);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      stop();
+    };
+  }, [visibleRules, list.busy, list.error, setRules]);
   const locatedDisplayID = ruleID ? visibleRules.find(rule => rule.id === ruleID)?.displayId : undefined;
   const showSummary = !owner && !adminSearch;
   const [trafficSnapshot, setTrafficSnapshot] = useState<{ visibleRules: Rule[]; data: RuleTraffic }>();
@@ -909,6 +968,8 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
                       {addresses.length} 个地址
                     </button>}
                   </div>}
+                  {addresses.length === 0 && groupsByID.get(r.entry)?.kind === "overlay" && (r.tlsSharedPort || r.port) > 0 &&
+                    <span className="data-secondary mono">监听端口 {r.tlsSharedPort || r.port}</span>}
                 </div>;
               },
             },

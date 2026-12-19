@@ -37,12 +37,24 @@ func autoRelayAddress(ctx context.Context, addresses wire.NodeAddresses, port in
 }
 
 func lookupRelayPublicIP(ctx context.Context) (netip.Addr, error) {
+	return lookupPublicIP(ctx, "https://api64.ipify.org")
+}
+
+func lookupPublicIPv4(ctx context.Context) (netip.Addr, error) {
+	return lookupPublicIP(ctx, "https://api.ipify.org")
+}
+
+func lookupPublicIP(ctx context.Context, endpoint string) (netip.Addr, error) {
 	// Use a direct HTTPS request whose only purpose is to discover the source IP.
 	transport := &http.Transport{}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 4 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api64.ipify.org", nil)
+	return lookupPublicIPWithClient(ctx, endpoint, client)
+}
+
+func lookupPublicIPWithClient(ctx context.Context, endpoint string, client *http.Client) (netip.Addr, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return netip.Addr{}, err
 	}

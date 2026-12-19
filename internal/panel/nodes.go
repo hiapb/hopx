@@ -756,14 +756,12 @@ func (s *Server) nodeConfig(group int64) (cachedConfig, error) {
 			return current, nil
 		}
 		tickets := make(map[wire.ExitMeter]string, len(current.meterTickets))
-		config, err := s.compileGroupWithTickets(group, current.meterTickets, tickets)
+		current.omitted = make(map[int64]bool)
+		config, err := s.compileGroupWithTickets(group, current.meterTickets, tickets, current.omitted)
 		if err != nil {
 			return nil, err
 		}
-		if current.value.Revision != config.Revision {
-			current.previous = current.value
-			current.value = config
-		}
+		current.publish(config)
 		current.until = time.Now().Add(time.Second)
 		current.meterTickets = tickets
 		s.configMu.Lock()
@@ -801,10 +799,10 @@ func configDelta(base, next wire.Config) *wire.ConfigDelta {
 }
 
 func (s *Server) compileGroup(group int64) (wire.Config, error) {
-	return s.compileGroupWithTickets(group, nil, make(map[wire.ExitMeter]string))
+	return s.compileGroupWithTickets(group, nil, make(map[wire.ExitMeter]string), make(map[int64]bool))
 }
 
-func (s *Server) compileGroupWithTickets(group int64, previous, tickets map[wire.ExitMeter]string) (wire.Config, error) {
+func (s *Server) compileGroupWithTickets(group int64, previous, tickets map[wire.ExitMeter]string, omitted map[int64]bool) (wire.Config, error) {
 	groups, e := s.groups()
 	if e != nil {
 		return wire.Config{}, e
@@ -863,10 +861,12 @@ func (s *Server) compileGroupWithTickets(group int64, previous, tickets map[wire
 		f.Label = ""
 		f.ProbeInterval = 0 // Sampling cadence is managed by the panel.
 		if !canUse(u, entry) || !entry.AllowsIngress(f.Rule) || !entry.AllowsIngressPath(f.Rule) {
+			omitted[id] = true
 			continue
 		}
 		f.HAProxy = f.Rule.UsesHAProxy()
-		if f.HAProxy && (validateHAProxyRule(u, entry, f.Rule) != nil || f.UserRate > 0 || f.UserIPs > 0 || f.UserConnections > 0) {
+		if f.HAProxy && validateHAProxyRule(u, entry, f.Rule) != nil {
+			omitted[id] = true
 			continue
 		}
 		if f.HAProxy {
@@ -877,6 +877,7 @@ func (s *Server) compileGroupWithTickets(group int64, previous, tickets map[wire
 		}
 		if entry.Ingress.BlocksUDP() {
 			if f.Protocol == "udp" {
+				omitted[id] = true
 				continue
 			}
 			if f.Protocol == "both" {
@@ -889,6 +890,7 @@ func (s *Server) compileGroupWithTickets(group int64, previous, tickets map[wire
 		primary, ratio, primaryErr := resolvePath(u, entry, f.Path, lookup)
 		backup, backupRatio, backupErr := resolvePath(u, entry, f.BackupPath, lookup)
 		if primaryErr != nil || backupErr != nil {
+			omitted[id] = true
 			continue
 		}
 		if len(f.BackupPath) == 0 && len(f.Path) != 0 {
@@ -990,7 +992,11 @@ func (s *Server) compileGroupWithTickets(group int64, previous, tickets map[wire
 			return false
 		}
 		parent, exists := parents[f.TLSSharedPort]
-		return !exists || !authorizeTLSNames(parent, f.Rule, adminTLSChildren[f.ID])
+		if !exists || !authorizeTLSNames(parent, f.Rule, adminTLSChildren[f.ID]) {
+			omitted[f.ID] = true
+			return true
+		}
+		return false
 	})
 	return withConfigRevision(config)
 }
@@ -1320,6 +1326,7 @@ func (s *Server) syncNode(w http.ResponseWriter, r *http.Request) {
 	d.AcceptLinkProbe = input.AcceptLinkProbe
 	d.AcceptOverlayProbe = input.AcceptOverlayProbe
 	d.AcceptHAProxy = input.AcceptHAProxy
+	d.AcceptHAProxyLimits = input.AcceptHAProxyLimits
 	d.AcceptHAProxyHandoff = input.AcceptHAProxyHandoff
 	d.AcceptPortCheck = input.AcceptPortCheck
 	d.AcceptExitMeter = input.AcceptExitMeter
@@ -1502,6 +1509,11 @@ func (s *Server) syncNode(w http.ResponseWriter, r *http.Request) {
 	if !input.AcceptHAProxy && slices.ContainsFunc(config.value.Rules, func(f wire.Forward) bool { return f.HAProxy }) {
 		config.value.Rules = slices.DeleteFunc(slices.Clone(config.value.Rules), func(f wire.Forward) bool { return f.HAProxy })
 		config.value.Revision = digest(config.value.Revision + ":without-haproxy")[:32]
+		config.previous = wire.Config{}
+	}
+	if !input.AcceptHAProxyLimits && slices.ContainsFunc(config.value.Rules, wire.Forward.HAProxyLimited) {
+		config.value.Rules = slices.DeleteFunc(slices.Clone(config.value.Rules), wire.Forward.HAProxyLimited)
+		config.value.Revision = withoutProxyLimitsRevision(config.value.Revision)
 		config.previous = wire.Config{}
 	}
 	if !input.AcceptHAProxyQuota && slices.ContainsFunc(config.value.Rules, wire.Forward.HAProxyQuotaManaged) {

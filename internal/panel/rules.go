@@ -559,18 +559,29 @@ func (s *Server) ruleFilters(r *http.Request, u User) (string, []any, error) {
 		q += " AND (coalesce(json_extract(r.json,'$.enabled'),0)=1 AND " + ruleRouteReadySQL + ")=?"
 		args = append(args, state == "enabled")
 	} else if state == "failed" {
-		ids, err := s.failedRuleEntries()
+		ids, err := s.failedRuleIDs()
 		if err != nil {
 			return "", nil, err
 		}
 		groups, _ := json.Marshal(ids)
-		q += " AND json_extract(r.json,'$.enabled')=1 AND " + ruleRouteReadySQL + " AND r.entry IN (SELECT value FROM json_each(?))"
+		q += " AND json_extract(r.json,'$.enabled')=1 AND " + ruleRouteReadySQL + " AND r.id IN (SELECT value FROM json_each(?))"
 		args = append(args, string(groups))
 	}
 	return q, args, nil
 }
 
 func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
+	statusOnly := r.Method == http.MethodPost
+	var selected []int64
+	if statusOnly {
+		if !decodeLimit(w, r, &selected, 24<<10) {
+			return
+		}
+		if len(selected) == 0 || len(selected) > 1000 || slices.ContainsFunc(selected, func(id int64) bool { return id <= 0 }) {
+			fail(w, 400, "规则编号无效")
+			return
+		}
+	}
 	cursor, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
 	if cursor < 1 {
 		cursor = 1 << 62
@@ -583,6 +594,12 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 	if err != nil {
 		dbFailure(w, err)
 		return
+	}
+	if statusOnly {
+		ids, _ := json.Marshal(selected)
+		where += " AND r.id IN (SELECT value FROM json_each(?))"
+		args = append(args, string(ids))
+		limit = len(selected)
 	}
 	ownerName := "''"
 	if u.Admin && r.URL.Query().Get("owners") == "1" {
@@ -642,14 +659,7 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 		if row.RouteRepair != nil && row.RouteRepair.Entry {
 			row.Port = 0
 		}
-		if group.Kind == "overlay" && row.Protocol == "inherit" {
-			row.EffectiveNetwork = "inherit"
-		} else {
-			row.EffectiveNetwork = group.RuleNetwork(row.Rule)
-		}
-		if group.Ingress.BlocksUDP() && row.EffectiveNetwork == "both" {
-			row.EffectiveNetwork = "tcp"
-		}
+		row.EffectiveNetwork = effectiveRuleNetwork(group, row.Rule)
 		list = append(list, row)
 	}
 	if e = rows.Err(); e != nil {
@@ -662,6 +672,19 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 	}
 	if err := s.ruleRuntimeStatus(list); err != nil {
 		dbFailure(w, err)
+		return
+	}
+	if statusOnly {
+		type update struct {
+			ID         int64  `json:"id"`
+			Runtime    string `json:"runtime"`
+			ReportedAt int64  `json:"reportedAt"`
+		}
+		updates := make([]update, 0, len(list))
+		for _, row := range list {
+			updates = append(updates, update{row.ID, row.Runtime, row.ReportedAt})
+		}
+		respond(w, 200, updates)
 		return
 	}
 	respond(w, 200, list)
@@ -990,21 +1013,6 @@ func (s *Server) storeRule(tx *sql.Tx, u User, rule *wire.Rule) error {
 	}
 	if occupied {
 		return fmt.Errorf("入口端口 %d 已分配给其他规则", rule.Port)
-	}
-	if rule.UsesHAProxy() {
-		if (owner.RateOverride != nil && *owner.RateOverride > 0) || (owner.IPsOverride != nil && *owner.IPsOverride > 0) ||
-			(owner.ConnectionsOverride != nil && *owner.ConnectionsOverride > 0) {
-			return errors.New("规则所属账号设有限额，请选择内置转发")
-		}
-		var restricted bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM plans WHERE id=? AND
-			(coalesce(?,rate_mbps)>0 OR coalesce(?,max_ips)>0 OR coalesce(?,max_connections)>0))`,
-			owner.PlanID, owner.RateOverride, owner.IPsOverride, owner.ConnectionsOverride).Scan(&restricted); err != nil {
-			return err
-		}
-		if restricted {
-			return errors.New("规则所属账号设有限额，请选择内置转发")
-		}
 	}
 	rule.RouteRepair, rule.ConfirmRoute = nil, false
 	raw, e := json.Marshal(rule)

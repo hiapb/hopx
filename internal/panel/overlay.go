@@ -1011,9 +1011,7 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 	}
 	s.configMu.Lock()
 	previous := s.configs[-node.ID]
-	if previous.value.Revision != config.Revision {
-		previous.previous, previous.value = previous.value, config
-	}
+	previous.publish(config)
 	previous.overlayKey, previous.overlayAccess, previous.overlayRevision, previous.overlayMeters = fingerprint, access, revision, meters
 	s.configs[-node.ID] = previous
 	s.configMu.Unlock()
@@ -1047,24 +1045,6 @@ func publicOverlayHost(host string) bool {
 		!strings.HasSuffix(domain, ".local") && !strings.HasSuffix(domain, ".localhost") && validTLSName(domain)
 }
 
-func (s *Server) overlayIngressMembership() (map[int64][]int64, error) {
-	rows, err := s.db.Query(`SELECT m.device,m.line FROM overlay_effective_members m JOIN overlay_lines l ON l.group_id=m.line
-		WHERE m.role='entry' AND l.enabled`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	memberships := make(map[int64][]int64)
-	for rows.Next() {
-		var device, line int64
-		if err := rows.Scan(&device, &line); err != nil {
-			return nil, err
-		}
-		memberships[device] = append(memberships[device], line)
-	}
-	return memberships, rows.Err()
-}
-
 func (s *Server) overlayRole(ctx context.Context, id int64) (wire.OverlayRole, bool, error) {
 	var entry, exit, configured bool
 	err := s.db.QueryRowContext(ctx, `SELECT coalesce(max(l.enabled AND m.role='entry'),0),
@@ -1083,11 +1063,11 @@ func (s *Server) overlayRole(ctx context.Context, id int64) (wire.OverlayRole, b
 }
 
 // Callers hold configMu while reading the published revisions.
-func (s *Server) publishedDeviceConfig(device wire.Device) wire.Config {
-	if config := s.configs[-device.ID].value; config.Revision != "" {
+func (s *Server) deviceConfigCache(device wire.Device) cachedConfig {
+	if config := s.configs[-device.ID]; config.value.Revision != "" {
 		return config
 	}
-	return s.configs[device.GroupID].value
+	return s.configs[device.GroupID]
 }
 
 func ruleInConfig(config wire.Config, id int64) (wire.Forward, bool) {

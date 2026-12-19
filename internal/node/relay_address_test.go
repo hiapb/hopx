@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -43,6 +44,19 @@ func TestAutoRelayAddress(t *testing.T) {
 				t.Fatalf("discovered IPv4 was not reported: %+v", addresses)
 			}
 		})
+	}
+}
+
+func TestLookupPublicIPv4(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "8.8.4.4\n")
+	}))
+	defer server.Close()
+	// The lookup helper uses the normal system trust store. Use a local test
+	// server only to verify response parsing through the shared lookup path.
+	ip, err := lookupPublicIPWithClient(t.Context(), server.URL, server.Client())
+	if err != nil || ip.String() != "8.8.4.4" || !ip.Is4() {
+		t.Fatalf("IPv4 lookup returned %v, %v", ip, err)
 	}
 }
 

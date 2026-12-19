@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,6 +110,24 @@ func TestForwardStopsWhenSubscriptionEnds(t *testing.T) {
 			requireClosed(client)
 			dial(siblingAddress)
 		})
+	}
+}
+
+func TestHAProxyRateLimitedRulesUseManagedSocket(t *testing.T) {
+	config, err := proxyConfig([]proxyRule{{Forward: wire.Forward{HAProxy: true, Rule: wire.Rule{ID: 10, Port: 40010}}},
+		{Forward: wire.Forward{HAProxy: true, Rule: wire.Rule{ID: 11, Port: 40011, RateMbps: 25}}}}, []string{"0.0.0.0"}, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(config, "bind fd@3") || !strings.Contains(config, "bind unix@__HOPX_PRIVATE_SOCKET_DIR__/q-11 accept-proxy") {
+		t.Fatalf("expected unthrottled rule to keep direct bind and limited rule to use managed socket:\n%s", config)
+	}
+	limited := wire.Forward{HAProxy: true, Rule: wire.Rule{RateMbps: 25}}
+	if !limited.HAProxyGoManaged() {
+		t.Fatal("rate-limited HAProxy rule bypasses the Go-managed stream path")
+	}
+	if (wire.Forward{HAProxy: true}).HAProxyGoManaged() {
+		t.Fatal("unlimited HAProxy rule should keep the direct shared-listener path")
 	}
 }
 
@@ -413,8 +432,17 @@ func TestHAProxyDeleteDuringDrainKeepsSiblingConnections(t *testing.T) {
 	exercise(t, oldSibling, 'x')
 	newSibling, newRemoved := dial(siblingAddress), dial(removedAddress)
 
-	if err := apply("removed", sibling, added); err == nil || err.Error() != "previous HAProxy process is draining connections" {
-		t.Fatalf("expected next reload to wait for the predecessor, got %v", err)
+	active := engine.proxy.active
+	if err := apply("removed", sibling, added); err != nil {
+		t.Fatal(err)
+	}
+	if rev, _, _ := engine.Status(); rev != "removed" || engine.proxy.active != active || engine.proxy.draining != predecessor {
+		t.Fatalf("deletion did not reuse the current worker: %q", rev)
+	}
+	changed := added
+	changed.Targets = []string{tcpEcho(t, 'y')}
+	if err := apply("changed", sibling, changed); err == nil || err.Error() != "previous HAProxy process is draining connections" {
+		t.Fatalf("a real backend edit still needs a new worker, got %v", err)
 	}
 	for _, conn := range []net.Conn{oldRemoved, newRemoved} {
 		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
@@ -433,7 +461,7 @@ func TestHAProxyDeleteDuringDrainKeepsSiblingConnections(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("idle predecessor did not exit")
 	}
-	if err := apply("removed", sibling, added); err != nil {
+	if err := apply("changed", sibling, changed); err != nil {
 		t.Fatal(err)
 	}
 	exercise(t, newSibling, 'x')
@@ -531,4 +559,75 @@ func TestForwardEnforcesByteQuota(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHAProxyLimitedStreamPreservesSibling(t *testing.T) {
+	engine := NewEngine("127.0.0.1", 16, 64)
+	engine.proxy.binary, _ = exec.LookPath("haproxy")
+	engine.proxy.stateDir = t.TempDir()
+	if runtime.GOOS != "linux" || !engine.proxy.available() {
+		t.Skip("requires Linux with HAProxy available")
+	}
+	defer engine.Close()
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		conn, err := target.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(conn, conn)
+	}()
+	makeForward := func(id int64, host string) (wire.Forward, string) {
+		address := freeTCP(t)
+		_, val, _ := net.SplitHostPort(address)
+		port, _ := strconv.Atoi(val)
+		return wire.Forward{HAProxy: true, Rule: wire.Rule{ID: id, Port: port, Enabled: true, Protocol: "tcp", Targets: []string{host}}}, address
+	}
+	sibling, first := makeForward(1, tcpEcho(t, 'a'))
+	limited, second := makeForward(2, target.Addr().String())
+	limited.RateMbps = 2
+	limited.MaxConns = 1
+	if err := engine.Apply(t.Context(), wire.Config{Revision: "one", Rules: []wire.Forward{sibling}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	dial := func(address string) net.Conn {
+		c, err := net.DialTimeout("tcp", address, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		c.SetDeadline(time.Now().Add(5 * time.Second))
+		return c
+	}
+	other := dial(first)
+	exercise(t, other, 'a')
+	if err := engine.Apply(t.Context(), wire.Config{Revision: "two", Rules: []wire.Forward{sibling, limited}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	c := dial(second)
+	start := time.Now()
+	payload := make([]byte, 160<<10)
+	if _, err = c.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.ReadFull(c, payload); err != nil {
+		t.Fatal(err)
+	}
+	// Both directions share 250000 B/s with a 128 KiB initial burst.
+	if elapsed := time.Since(start); elapsed < 650*time.Millisecond {
+		t.Fatalf("rate limit not applied: %v", elapsed)
+	}
+	extra := dial(second)
+	extra.SetDeadline(time.Now().Add(time.Second))
+	_, _ = extra.Write([]byte("x"))
+	if _, err = extra.Read(payload); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("connection limit was not enforced: %v", err)
+	}
+	exercise(t, other, 'a')
+	exercise(t, dial(first), 'a')
 }

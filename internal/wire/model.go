@@ -222,6 +222,14 @@ func (f Forward) HAProxyQuotaManaged() bool {
 	return f.HAProxy && f.QuotaManaged && f.HAProxyRatio > 0
 }
 
+func (f Forward) HAProxyGoManaged() bool {
+	return f.HAProxyQuotaManaged() || f.HAProxyLimited()
+}
+
+func (f Forward) HAProxyLimited() bool {
+	return f.HAProxy && (f.RateMbps > 0 || f.UserRate > 0 || f.MaxIPs > 0 || f.MaxConns > 0 || f.UserIPs > 0 || f.UserConnections > 0)
+}
+
 type Config struct {
 	Revision  string    `json:"revision"`
 	Rules     []Forward `json:"rules"`
@@ -313,6 +321,7 @@ type Heartbeat struct {
 	AcceptPortCheck             bool              `json:"acceptPortCheck,omitempty"`
 	AcceptHAProxy               bool              `json:"acceptHAProxy,omitempty"`
 	AcceptHAProxyHandoff        bool              `json:"acceptHAProxyHandoff,omitempty"`
+	AcceptHAProxyLimits         bool              `json:"acceptHAProxyLimits,omitempty"`
 	AcceptHAProxyQuota          bool              `json:"acceptHAProxyQuota,omitempty"`
 	AcceptPing                  bool              `json:"acceptPing,omitempty"`
 	ActiveRelayMode             string            `json:"activeRelayMode,omitempty"`
@@ -417,6 +426,7 @@ type Device struct {
 	AcceptExitMeter      bool           `json:"-"`
 	AcceptPortCheck      bool           `json:"-"`
 	AcceptHAProxy        bool           `json:"acceptHAProxy,omitempty"`
+	AcceptHAProxyLimits  bool           `json:"-"`
 	AcceptHAProxyHandoff bool           `json:"-"`
 	AcceptPing           bool           `json:"acceptPing,omitempty"`
 	ActiveRelayMode      string         `json:"-"`

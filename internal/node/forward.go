@@ -709,7 +709,7 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 		newListeners[key] = l
 	}
 	saved := false
-	staged, proxyConfig, err := e.stageProxy(ctx, proxyRules, newListeners, func() error {
+	staged, proxyConfig, err := e.stageProxy(ctx, proxyRules, newListeners, candidates, func() error {
 		err := save()
 		saved = err == nil
 		return err
@@ -740,8 +740,8 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 	}
 	routeFor := func(key listenerKey, rr *ruleRuntime) *listenerRoute {
 		route := &listenerRoute{ruleRuntime: rr}
-		if key.network == "tcp" && rr.rule.HAProxyQuotaManaged() {
-			route.proxyAddress = staged.quotaSockets[rr.rule.ID]
+		if key.network == "tcp" && rr.rule.HAProxyGoManaged() {
+			route.proxyAddress = staged.managedSockets[rr.rule.ID]
 		}
 		return route
 	}

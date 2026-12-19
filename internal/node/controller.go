@@ -128,10 +128,16 @@ func api(ctx context.Context, client *http.Client, panel, path, key string, id i
 }
 
 func nodeAddresses(settings Settings, previous wire.NodeAddresses) wire.NodeAddresses {
+	result, _ := nodeAddressesWithAvailability(settings, previous)
+	return result
+}
+
+func nodeAddressesWithAvailability(settings Settings, previous wire.NodeAddresses) (wire.NodeAddresses, bool) {
 	result := wire.NodeAddresses{IPv4: settings.IPv4, IPv6: settings.IPv6}
 	if result.IPv4 != "" && result.IPv6 != "" {
-		return result
+		return result, true
 	}
+	hasPublicIPv4 := false
 	addresses, _ := net.InterfaceAddrs()
 	for _, address := range addresses {
 		candidate, ok := address.(*net.IPNet)
@@ -144,14 +150,24 @@ func nodeAddresses(settings Settings, previous wire.NodeAddresses) wire.NodeAddr
 			continue
 		}
 		value := ip.String()
-		if ip.Is4() && settings.IPv4 == "" && (result.IPv4 == "" || value == previous.IPv4) {
-			result.IPv4 = value
+		if ip.Is4() && settings.IPv4 == "" {
+			hasPublicIPv4 = true
+			if result.IPv4 == "" || value == previous.IPv4 {
+				result.IPv4 = value
+			}
 		}
 		if ip.Is6() && settings.IPv6 == "" && (result.IPv6 == "" || value == previous.IPv6) {
 			result.IPv6 = value
 		}
 	}
-	return result
+	// On NAT hosts the discovered public IPv4 is not assigned to an interface.
+	// Keep the last advertised value between low-frequency external lookups.
+	if result.IPv4 == "" && !hasPublicIPv4 && settings.IPv4 == "" {
+		if previousIP, err := netip.ParseAddr(previous.IPv4); err == nil && previousIP.Unmap().Is4() && wire.PublicDestination(previousIP) {
+			result.IPv4 = previousIP.Unmap().String()
+		}
+	}
+	return result, hasPublicIPv4
 }
 
 func loadIdentity(ctx context.Context, settings Settings) (localState, error) {
@@ -456,6 +472,10 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 	nativeKey := hex.EncodeToString(key.Sum(nil))
 	addresses := wire.NodeAddresses{IPv4: state.Registration.IPv4, IPv6: state.Registration.IPv6}
 	var nextAddressCheck time.Time
+	var nextIPv4Discovery time.Time
+	ipv4DiscoveryPending := false
+	var hasInterfaceIPv4 bool
+	ipv4Discoveries := make(chan netip.Addr, 1)
 	hostKey := nodeHostKey()
 	var nextOverlayCheck time.Time
 	addressReportPending := false
@@ -483,9 +503,27 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 			nextMaintenance = now.Add(nodeMaintenanceInterval)
 		}
 		if now := time.Now(); !now.Before(nextAddressCheck) {
-			addresses = nodeAddresses(settings, addresses)
+			addresses, hasInterfaceIPv4 = nodeAddressesWithAvailability(settings, addresses)
 			nextAddressCheck = now.Add(30 * time.Second)
 			addressReportPending = true
+			if settings.IPv4 == "" && !hasInterfaceIPv4 && !ipv4DiscoveryPending && !time.Now().Before(nextIPv4Discovery) {
+				ipv4DiscoveryPending = true
+				nextIPv4Discovery = time.Now().Add(5 * time.Minute)
+				go func() {
+					lookupContext, cancel := context.WithTimeout(dataContext, 4*time.Second)
+					defer cancel()
+					ip, err := lookupPublicIPv4(lookupContext)
+					if err != nil || !wire.PublicDestination(ip) || !ip.Unmap().Is4() {
+						ip = netip.Addr{}
+					} else {
+						ip = ip.Unmap()
+					}
+					select {
+					case ipv4Discoveries <- ip:
+					case <-dataContext.Done():
+					}
+				}()
+			}
 		}
 		engine.mux.SweepIdle()
 		report, reportErr := prepareReport(engine, spool)
@@ -529,6 +567,7 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 		heartbeat.AcceptHAProxy = engine.proxy.available()
 		heartbeat.AcceptHAProxyHandoff = true
 		heartbeat.AcceptHAProxyQuota = true
+		heartbeat.AcceptHAProxyLimits = true
 		heartbeat.HostKey = hostKey
 		heartbeat.AcceptOverlayRole = true
 		heartbeat.AcceptOverlayProbe = true
@@ -785,6 +824,8 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 					_ = atomicFile(filepath.Join(settings.Directory, "apply.error"), []byte(e.Error()), 0600)
 				} else {
 					config = *next
+					// Confirm the new revision promptly without changing idle heartbeats.
+					delay = min(delay, 250*time.Millisecond)
 					forceSnapshot = false
 					_ = os.Remove(filepath.Join(settings.Directory, "apply.error"))
 				}
@@ -873,6 +914,12 @@ func Run(ctx context.Context, settings Settings) (runErr error) {
 			case <-ctx.Done():
 				timer.Stop()
 				return nil
+			case ip := <-ipv4Discoveries:
+				ipv4DiscoveryPending = false
+				if ip.IsValid() && settings.IPv4 == "" && !hasInterfaceIPv4 && wire.PublicDestination(ip) && ip.Is4() {
+					addresses.IPv4 = ip.String()
+					addressReportPending = true
+				}
 			case <-timer.C:
 				break waitForSync
 			case task := <-incoming:

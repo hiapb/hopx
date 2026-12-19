@@ -650,3 +650,133 @@ func TestUDPStopsAtSubscriptionExpiry(t *testing.T) {
 		}
 	}
 }
+
+func TestEditingOneRuleKeepsOtherRuleConnectionsAlive(t *testing.T) {
+	ctx := t.Context()
+	targetOne := tcpEcho(t, 'A')
+	targetTwo := tcpEcho(t, 'B')
+	portOne, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port1 := portOne.Addr().(*net.TCPAddr).Port
+	_ = portOne.Close()
+	portTwo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port2 := portTwo.Addr().(*net.TCPAddr).Port
+	_ = portTwo.Close()
+	makeRule := func(id int64, port int, target string) wire.Forward {
+		return wire.Forward{Rule: wire.Rule{ID: id, Enabled: true, Port: port, Protocol: "tcp", Targets: []string{target}}}
+	}
+	ruleOne := makeRule(1, port1, targetOne)
+	ruleTwo := makeRule(2, port2, targetOne)
+	engine := NewEngine("127.0.0.1", 8, 32)
+	defer engine.Close()
+	if err = engine.Apply(ctx, wire.Config{Revision: "before", Rules: []wire.Forward{ruleOne, ruleTwo}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	otherRuleConn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherRuleConn.Close()
+	exercise(t, otherRuleConn, 'A')
+
+	// A full snapshot with one edited rule is what the node applies after
+	// merging the panel's rule delta. The unchanged rule and its live session
+	// must remain intact during that switch.
+	ruleOne.Targets = []string{targetTwo}
+	if err = engine.Apply(ctx, wire.Config{Revision: "after", Rules: []wire.Forward{ruleOne, ruleTwo}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	exercise(t, otherRuleConn, 'A')
+	newConn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer newConn.Close()
+	exercise(t, newConn, 'A')
+	changedConn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer changedConn.Close()
+	exercise(t, changedConn, 'B')
+}
+
+func TestUnrelatedChangesPreserveUDPMapping(t *testing.T) {
+	backend, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	go func() {
+		buf := make([]byte, 16)
+		for {
+			_, src, err := backend.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = backend.WriteTo([]byte(src.String()), src)
+		}
+	}()
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := socket.LocalAddr().String()
+	port := socket.LocalAddr().(*net.UDPAddr).Port
+	socket.Close()
+	sibling := wire.Forward{Rule: wire.Rule{ID: 1, Enabled: true, Protocol: "udp", Port: port, Targets: []string{backend.LocalAddr().String()}}}
+	engine := NewEngine("127.0.0.1", 16, 64)
+	defer engine.Close()
+	apply := func(rev string, rules ...wire.Forward) {
+		t.Helper()
+		if err := engine.Apply(t.Context(), wire.Config{Revision: rev, Rules: rules}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply("initial", sibling)
+	conn, err := net.Dial("udp4", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	mapping := func() string {
+		t.Helper()
+		_ = conn.SetDeadline(time.Now().Add(time.Second))
+		if _, err := conn.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 64)
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(buf[:n])
+	}
+	original := mapping()
+	_, rawPort, _ := net.SplitHostPort(freeTCP(t))
+	otherPort, _ := strconv.Atoi(rawPort)
+	other := wire.Forward{Rule: wire.Rule{ID: 2, Enabled: true, Protocol: "tcp", Port: otherPort, Targets: []string{tcpEcho(t, 'x')}}}
+	for _, op := range []string{"add", "edit", "pause", "enable", "delete"} {
+		switch op {
+		case "edit":
+			other.Targets = []string{tcpEcho(t, 'y')}
+		case "pause":
+			other.Enabled = false
+		case "enable":
+			other.Enabled = true
+		}
+		if op == "delete" {
+			apply(op, sibling)
+		} else {
+			apply(op, sibling, other)
+		}
+		if got := mapping(); got != original {
+			t.Fatalf("%s changed UDP mapping from %s to %s", op, original, got)
+		}
+	}
+}
