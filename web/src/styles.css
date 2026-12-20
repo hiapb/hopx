@@ -360,6 +360,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .rule-summary > div:not(:last-child) { margin-inline-end: 16px; padding-inline-end: 16px; border-inline-end: 1px solid var(--line); }
 .rule-summary dt { color: var(--muted); }
 .rule-summary dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.rule-traffic-placeholder { display: inline-block; width: 11em; height: .85em; vertical-align: middle; border-radius: 4px; background: var(--line); }
 @media (max-width: 767px) {
   .operator-filters { margin-inline-start: 0; justify-content: flex-start; }
 }
