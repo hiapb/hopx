@@ -150,7 +150,7 @@ func relayFeature(features []relay.Feature, name string) string {
 type meterNegotiation struct {
 	net.Conn
 	ticket           string
-	reply            bytes.Reader
+	reply            []byte
 	checked, metered bool
 	timing           *lineTiming
 }
@@ -183,14 +183,18 @@ func (c *meterNegotiation) Read(p []byte) (int, error) {
 	if !c.checked {
 		c.checked = true
 		var response relay.Response
-		if _, err := response.ReadFrom(c.Conn); err != nil {
+		var header appendWriter
+		reader := io.TeeReader(c.Conn, &header)
+		if _, err := response.ReadFrom(reader); err != nil {
 			return 0, err
 		}
 		if c.timing != nil && response.Status == relay.StatusOK && relayFeature(response.Features, lineProbeFeature) == "ready" {
 			c.timing.line = &wire.ProbeStep{}
 			recordProbeStep(c.timing.line, c.timing.sent, "line_rtt", nil)
 			response = relay.Response{}
-			if _, err := response.ReadFrom(c.Conn); err != nil {
+			// The ready frame belongs to the probe, not the connector.
+			header = header[:0]
+			if _, err := response.ReadFrom(reader); err != nil {
 				return 0, err
 			}
 			c.timing.exit = readExitTiming(relayFeature(response.Features, lineProbeFeature))
@@ -205,14 +209,15 @@ func (c *meterNegotiation) Read(p []byte) (int, error) {
 			}
 		}
 		c.metered = response.Status == relay.StatusOK && trafficFeature(response.Features) == "1"
-		var header appendWriter
-		if _, err := response.WriteTo(&header); err != nil {
-			return 0, err
-		}
-		c.reply.Reset(header)
+		c.reply = header
 	}
-	if c.reply.Len() > 0 {
-		return c.reply.Read(p)
+	if len(c.reply) > 0 {
+		n := copy(p, c.reply)
+		c.reply = c.reply[n:]
+		if len(c.reply) == 0 {
+			c.reply = nil
+		}
+		return n, nil
 	}
 	return c.Conn.Read(p)
 }

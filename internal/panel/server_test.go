@@ -220,7 +220,7 @@ func TestPerDeviceExitAddresses(t *testing.T) {
 	}
 }
 
-func giveFixtureUsersActivePlan(t *testing.T, panel *Server) {
+func giveFixtureUsersActivePlan(t testing.TB, panel *Server) {
 	t.Helper()
 	_, err := panel.db.Exec(`
 		INSERT INTO plans(id,name,description,price,duration,quota,unlimited_traffic,rules,group_id) VALUES (1,'Fixture','',0,1,0,1,0,0);

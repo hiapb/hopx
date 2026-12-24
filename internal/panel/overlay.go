@@ -1,7 +1,6 @@
 package panel
 
 import (
-	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -876,7 +875,9 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 		return current, current.overlayAccess, nil
 	}
 
-	config := wire.Config{Rules: slices.Clone(base.value.Rules)}
+	// An exit-only projection never appends rules. Clip forces the first
+	// append on an entry to allocate before we sort the combined snapshot.
+	config := wire.Config{Rules: slices.Clip(base.value.Rules)}
 	var access []wire.OverlayAccess
 	var meters map[string]struct{}
 	for _, topology := range lines {
@@ -897,8 +898,15 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 			continue
 		}
 		var routes, backup [][]wire.Hop
+		rules := lineConfigs[line.ID].Rules
+		var entryGroup wire.DeviceGroup
 		// The hop lists are shared by all rules on the line. Tickets remain scoped to each rule.
 		if role == "entry" {
+			entryGroup, err = loadDeviceGroup(node)
+			if err != nil {
+				return base, nil, err
+			}
+			config.Rules = slices.Grow(config.Rules, len(rules))
 			exits = slices.DeleteFunc(exits, func(exit overlayMember) bool {
 				return devices[exit.Device].Overlay.Address == node.Overlay.Address
 			})
@@ -913,35 +921,21 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 					backup = append(backup, []wire.Hop{hop})
 				}
 			}
+		} else if node.Overlay.Hop != nil && len(entries) != 0 {
+			access = slices.Grow(access, len(rules))
 		}
-		for _, rule := range lineConfigs[line.ID].Rules {
-			if rule.TLSShared {
-				if role == "entry" {
-					group, err := loadDeviceGroup(node)
-					if err != nil {
-						return base, nil, err
-					}
-					network, allowed := overlayEntryNetwork(rule.Rule, group)
-					if !allowed {
-						continue
-					}
-					rule.Protocol = network
-					rule.OverlayLine = true
-					config.Rules = append(config.Rules, rule)
-				}
-				continue
-			}
+		for _, rule := range rules {
 			if role == "entry" {
-				group, err := loadDeviceGroup(node)
-				if err != nil {
-					return base, nil, err
-				}
-				network, allowed := overlayEntryNetwork(rule.Rule, group)
+				network, allowed := overlayEntryNetwork(rule.Rule, entryGroup)
 				if !allowed {
 					continue
 				}
 				rule.Protocol = network
 				rule.OverlayLine = true
+				if rule.TLSShared {
+					config.Rules = append(config.Rules, rule)
+					continue
+				}
 				rule.Path = []int64{line.ID}
 				rule.Routes, rule.Backup = routes, backup
 				if len(backup) != 0 {
@@ -959,7 +953,7 @@ func (s *Server) projectOverlay(node wire.Device, base cachedConfig) (cachedConf
 				}
 				rule.MaxFailures, rule.RecoverySeconds = 2, 15
 				config.Rules = append(config.Rules, rule)
-			} else if node.Overlay.Hop != nil {
+			} else if node.Overlay.Hop != nil && !rule.TLSShared {
 				ratio := ratios[node.ID]
 				var meter string
 				for _, entry := range entries {
@@ -1070,12 +1064,13 @@ func (s *Server) deviceConfigCache(device wire.Device) cachedConfig {
 	return s.configs[device.GroupID]
 }
 
-func ruleInConfig(config wire.Config, id int64) (wire.Forward, bool) {
-	index, found := slices.BinarySearchFunc(config.Rules, id, func(rule wire.Forward, id int64) int {
-		return cmp.Compare(rule.ID, id)
-	})
-	if !found {
-		return wire.Forward{}, false
+// Published configs are immutable. Search by index so each comparison reads
+// only the ID, and keep the original rule for status and revision checks.
+func ruleInConfig(config wire.Config, id int64) (*wire.Forward, bool) {
+	rules := config.Rules
+	index := sort.Search(len(rules), func(i int) bool { return rules[i].ID >= id })
+	if index == len(rules) || rules[index].ID != id {
+		return nil, false
 	}
-	return config.Rules[index], true
+	return &rules[index], true
 }

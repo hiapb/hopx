@@ -147,6 +147,32 @@ func exercise(t *testing.T, c net.Conn, expected byte) {
 	}
 }
 
+func TestSharedSingleHopKeepsDistinctSettings(t *testing.T) {
+	cache := newPathCache(nil)
+	hop := nodeHop(t, t.Context(), "tls")
+	prepare := func(h wire.Hop) *relay.Session {
+		session, err := sharedPath([]wire.Hop{h}, cache, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return session
+	}
+	first := prepare(hop)
+	if prepare(hop) != first {
+		t.Fatal("identical hop was rebuilt")
+	}
+	changed := hop
+	changed.Token = rand.Text()
+	if prepare(changed) == first {
+		t.Fatal("different credentials shared a session")
+	}
+	changed = hop
+	changed.ExitWeight = 10
+	if prepare(changed) == first {
+		t.Fatal("different weights shared a session")
+	}
+}
+
 func TestFixedExitLoadBalancingSkipsUnreachableRelay(t *testing.T) {
 	ctx := t.Context()
 	down := nodeHop(t, ctx, "tls")
@@ -158,7 +184,7 @@ func TestFixedExitLoadBalancingSkipsUnreachableRelay(t *testing.T) {
 		Rule:   wire.Rule{Protocol: "tcp", Targets: []string{target}, Path: []int64{1}, Strategy: "round-robin"},
 		Routes: [][]wire.Hop{{down}, {first}, {second}},
 	}
-	cache := pathCache{bySlice: make(map[hopSlice]*relay.Session), byHash: make(map[[32]byte]*relay.Session)}
+	cache := newPathCache(nil)
 	runtime, err := compile(rule, nil, nil, nil, newAdmission(0), cache, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -189,7 +215,7 @@ func TestWeightedExitsSkipUnavailableRelay(t *testing.T) {
 		Rule:   wire.Rule{Protocol: "tcp", Targets: []string{target}, Path: []int64{2}, Strategy: "round-robin"},
 		Routes: [][]wire.Hop{{down}, {first}, {second}},
 	}
-	cache := pathCache{bySlice: make(map[hopSlice]*relay.Session), byHash: make(map[[32]byte]*relay.Session)}
+	cache := newPathCache(nil)
 	compiled, err := compile(rule, nil, nil, nil, newAdmission(0), cache, nil, nil)
 	if err != nil {
 		t.Fatal(err)

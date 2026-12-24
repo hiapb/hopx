@@ -17,6 +17,7 @@ services:
       - ./releases:/releases:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:38471/healthz"]
-      interval: 5s
+      start_period: 15s
+      interval: 15s
       timeout: 4s
-      retries: 15
+      retries: 5

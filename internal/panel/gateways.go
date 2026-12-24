@@ -30,10 +30,10 @@ type gatewaySettings struct {
 	SHA256   bool   `json:"sha256"`
 }
 
-func (s *Server) gateway(kind string) gatewaySettings {
+func gatewayFromSettings(kind string, setting func(string, string) string) gatewaySettings {
 	return gatewaySettings{
-		Endpoint: s.setting(kind+"Gateway", ""), Merchant: s.setting(kind+"PID", ""), Secret: s.setting(kind+"Key", ""),
-		Network: s.setting(kind+"Network", ""), Currency: s.setting(kind+"Currency", ""), SHA256: s.setting(kind+"SHA256", "false") == "true",
+		Endpoint: setting(kind+"Gateway", ""), Merchant: setting(kind+"PID", ""), Secret: setting(kind+"Key", ""),
+		Network: setting(kind+"Network", ""), Currency: setting(kind+"Currency", ""), SHA256: setting(kind+"SHA256", "false") == "true",
 	}
 }
 

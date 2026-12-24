@@ -148,7 +148,19 @@ func (s *Server) monitorRuleLinks(ctx context.Context) {
 }
 
 func (s *Server) planRuleProbes(ctx context.Context, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `WITH eligible AS (
+	// Both supported intervals start on a minute boundary. Keep checking for
+	// changes every ten seconds, but don't rebuild the same slots on each tick.
+	s.probePlanMu.Lock()
+	defer s.probePlanMu.Unlock()
+	generation, err := s.configGeneration(ctx)
+	if err != nil {
+		return err
+	}
+	minute := now.Unix() / 60
+	if s.probePlanMinute == minute && s.probePlanGeneration == generation {
+		return nil
+	}
+	_, err = s.db.ExecContext(ctx, `WITH eligible AS (
 		SELECT r.id,r.entry,`+ruleProbeIntervalSQL+` AS interval FROM rules r
 		JOIN users u ON u.id=r.owner WHERE `+ruleProbeEligibleSQL+`
 	), entrances AS (
@@ -161,6 +173,9 @@ func (s *Server) planRuleProbes(ctx context.Context, now time.Time) error {
 	)
 	INSERT OR IGNORE INTO rule_probe_slots(rule,at,interval,entry,node,due)
 	SELECT id,at,interval,entry,node,at+((id%1009)*137+(at/interval)*(id%13+1)+(node%1009)*73)%(interval-20) FROM slots`, now.Unix())
+	if err == nil {
+		s.probePlanMinute, s.probePlanGeneration = minute, generation
+	}
 	return err
 }
 
@@ -170,6 +185,12 @@ type scheduledRuleProbe struct {
 }
 
 func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSince int64) error {
+	var pendingWork, expired bool
+	if err := s.db.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM rule_probe_slots WHERE status='pending'),
+		EXISTS(SELECT 1 FROM rule_probe_slots WHERE status='pending' AND deadline<=?)`, now.Unix()).Scan(&pendingWork, &expired); err != nil {
+		return err
+	}
 	nodes := make([]wire.Device, 0)
 	availability := make(map[int64]string)
 	free := maxBackgroundChecks
@@ -180,6 +201,10 @@ func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSinc
 		} else if check.background {
 			free--
 		}
+	}
+	if !pendingWork {
+		s.mu.Unlock()
+		return nil
 	}
 	for _, node := range s.devices {
 		if node.Revoked || now.Sub(node.LastSeen) >= 20*time.Second {
@@ -221,17 +246,22 @@ func (s *Server) probeRuleBatch(ctx context.Context, now time.Time, observedSinc
 	if now.Before(s.warmUntil.Add(5 * time.Second)) {
 		observedSince = now.Unix()
 	}
-	availabilityJSON, _ := json.Marshal(availability)
-	_, err := s.db.ExecContext(ctx, `UPDATE rule_probe_slots AS p SET status=CASE
+	if expired {
+		availabilityJSON, _ := json.Marshal(availability)
+		_, err := s.db.ExecContext(ctx, `UPDATE rule_probe_slots AS p SET status=CASE
 		WHEN p.evidence<>'' THEN p.evidence
 		WHEN p.deadline<=? THEN 'unreported'
 		WHEN p.node=0 THEN 'no_entry'
 		ELSE coalesce(json_extract(?, '$."'||p.node||'"'), 'offline') END
 		WHERE (p.rule,p.at,p.interval,p.node) IN (
 			SELECT rule,at,interval,node FROM rule_probe_slots WHERE status='pending' AND deadline<=? ORDER BY deadline LIMIT 256)`,
-		observedSince, string(availabilityJSON), now.Unix())
-	if err != nil || len(ready) == 0 {
-		return err
+			observedSince, string(availabilityJSON), now.Unix())
+		if err != nil {
+			return err
+		}
+	}
+	if len(ready) == 0 {
+		return nil
 	}
 
 	// A transient busy response near the boundary can still complete the same slot during its grace period.

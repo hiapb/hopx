@@ -317,9 +317,19 @@ func NewEngine(bind string, maxListeners, maxConnections int) *Engine {
 }
 
 type pathCache struct {
+	single  map[wire.Hop]*relay.Session
 	bySlice map[hopSlice]*relay.Session
 	byHash  map[[32]byte]*relay.Session
 	mux     *relay.MuxPool
+}
+
+func newPathCache(mux *relay.MuxPool) pathCache {
+	return pathCache{
+		single:  make(map[wire.Hop]*relay.Session),
+		bySlice: make(map[hopSlice]*relay.Session),
+		byHash:  make(map[[32]byte]*relay.Session),
+		mux:     mux,
+	}
 }
 
 type hopSlice struct {
@@ -479,6 +489,18 @@ func sharedPath(path []wire.Hop, cache pathCache, reverse *relay.ReverseHub) (*r
 	if len(path) == 0 {
 		return nil, errors.New("empty relay route")
 	}
+	// Single exits (including overlay peers) can use the complete comparable
+	// hop directly. Different credentials, transports and weights stay isolated.
+	if len(path) == 1 {
+		if current := cache.single[path[0]]; current != nil {
+			return current, nil
+		}
+		current, err := relay.PrepareWithMux(path, reverse, cache.mux)
+		if err == nil {
+			cache.single[path[0]] = current
+		}
+		return current, err
+	}
 	identity := hopSlice{first: &path[0], count: len(path)}
 	if current := cache.bySlice[identity]; current != nil {
 		return current, nil
@@ -590,7 +612,7 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 	users := make(map[int64]*admission)
 	rules := make(map[int64]*admission, len(c.Rules))
 	candidates := make(map[int64]*ruleRuntime, len(c.Rules))
-	paths := pathCache{bySlice: make(map[hopSlice]*relay.Session), byHash: make(map[[32]byte]*relay.Session), mux: &e.mux}
+	paths := newPathCache(&e.mux)
 	for i := range c.Rules {
 		f := c.Rules[i]
 		if !f.Enabled {

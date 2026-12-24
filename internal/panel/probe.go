@@ -498,6 +498,9 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		}
 		forward, deviceCompiled := ruleInConfig(deviceConfig.value, id)
 		acknowledged := compiled && deviceCompiled && row.matchesForward(forward) && deviceConfig.nodeAcknowledged(&device, forward)
+		if !deviceCompiled {
+			forward = &wire.Forward{}
+		}
 		number := start + i + 1
 		entry := entryDiagnostic{Number: number, Name: fmt.Sprintf("入口 %d", number), Online: device.Online && !device.Revoked,
 			HistorySource: device.ProbeHistorySource}
@@ -507,13 +510,13 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 		}
 		entry.Status = entryStatus(device, rule.Enabled, config.omitted[id], acknowledged)
 		if overview {
-			overviewJobs = append(overviewJobs, newProbeOverviewJob(entry, device, forward, device.Revision, rule.TLSShared, !managedLine && u.Admin && showName, udpProbe, exitNames))
+			overviewJobs = append(overviewJobs, newProbeOverviewJob(entry, device, *forward, device.Revision, rule.TLSShared, !managedLine && u.Admin && showName, udpProbe, exitNames))
 			continue
 		}
 		out := &results[i]
 		*out = entry
 		if number == selected && selectedExit != 0 && device.AcceptOverlayProbe && out.Status == "running" {
-			out.Exits = s.diagnosticExits(forward)
+			out.Exits = s.diagnosticExits(*forward)
 		}
 		if number == selected && selectedExit != 0 && !slices.ContainsFunc(out.Exits, func(exit diagnosticExit) bool { return exit.ID == selectedExit }) {
 			fail(w, 400, "所选出口当前不可用，请刷新后重试")
@@ -523,7 +526,7 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request, u User) {
 			out.ApplyError = device.ApplyError
 		}
 		if routeNames != nil && (!query.Has("node") || number == selected) {
-			routeNames[i] = probeRouteNames(forward, exitNames)
+			routeNames[i] = probeRouteNames(*forward, exitNames)
 		}
 		revisions[i] = device.Revision
 	}

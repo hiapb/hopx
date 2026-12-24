@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -106,15 +107,93 @@ func TestOverlayRenewsLeaseWithoutReplacingScopedPermission(t *testing.T) {
 func TestOverlayStopsExitWithoutClearingEntryPaths(t *testing.T) {
 	overlay := &nodeOverlay{ctx: t.Context(), seen: time.Now(), paths: map[string]string{"100.64.0.2": "direct"}}
 	overlay.status = wire.OverlayStatus{Address: "100.64.0.1", Hop: &wire.Hop{Addr: "100.64.0.1:38473"}}
-	overlay.syncPermissions(0, "current", []wire.OverlayAccess{{Ticket: "scoped", Expires: time.Now().Add(time.Minute).Unix()}})
-	permission := overlay.active["scoped"]
+	overlay.syncPermissions(0, "current", []wire.OverlayAccess{{Ticket: "scoped", Source: "100.64.0.2", Network: "tcp", Targets: []string{"example.org:443"}, Expires: time.Now().Add(time.Minute).Unix()}})
+	route, err := overlay.authorize(t.Context(), &net.TCPAddr{IP: net.ParseIP("100.64.0.2")}, "scoped", "tcp", "example.org:443", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	overlay.stopExit()
 	status, generation, revision := overlay.snapshot()
-	if permission.Err() == nil || generation != 1 || revision != "" || status.Hop != nil {
+	if route.Lifetime.Err() == nil || generation != 1 || revision != "" || status.Hop != nil {
 		t.Fatal("exit permissions or listener survived role removal")
 	}
 	if status.Address != "100.64.0.1" || !overlay.allowDirect("100.64.0.2:38473") {
 		t.Fatal("removing the exit role disabled a surviving direct entry route")
+	}
+}
+
+func TestOverlayLifetimesFollowActiveGrants(t *testing.T) {
+	o := &nodeOverlay{ctx: t.Context()}
+	defer o.update(nil)
+	grant := wire.OverlayAccess{Ticket: "grant", Meter: "first", Network: "both", Source: "100.64.0.1", Targets: []string{"1.1.1.1:443"}, PublicOnly: true, Expires: time.Now().Add(time.Hour).Unix()}
+	o.update([]wire.OverlayAccess{grant})
+	source := &net.UDPAddr{IP: net.ParseIP(grant.Source)}
+	if _, err := o.authorize(t.Context(), source, grant.Ticket, "udp", "2.2.2.2:443", nil); err == nil || len(o.lifetimes) != 0 {
+		t.Fatal("unauthorized request acquired a lifetime")
+	}
+	open := func() relay.AuthorizedTarget {
+		r, err := o.authorize(t.Context(), source, grant.Ticket, "udp4", grant.Targets[0], nil)
+		if err != nil || r.Lifetime.Err() != nil || r.Meter != grant.Meter {
+			t.Fatalf("grant: %+v, %v", r, err)
+		}
+		return r
+	}
+	first := open()
+	o.update([]wire.OverlayAccess{grant})
+	if open().Lifetime != first.Lifetime {
+		t.Fatal("full refresh interrupted unchanged grant")
+	}
+	grant.Meter = "second"
+	o.update([]wire.OverlayAccess{grant})
+	if first.Lifetime.Err() == nil {
+		t.Fatal("replaced meter retained old grant")
+	}
+	second := open()
+	o.mu.Lock()
+	o.lease = time.Now().Add(-time.Second)
+	o.mu.Unlock()
+	o.update([]wire.OverlayAccess{grant})
+	if second.Lifetime.Err() == nil {
+		t.Fatal("late full sync revived expired lifetime")
+	}
+	open()
+}
+
+func TestOverlayConcurrentFirstUseAndRefresh(t *testing.T) {
+	o := &nodeOverlay{ctx: t.Context()}
+	grant := wire.OverlayAccess{Ticket: "shared", Source: "100.64.0.1", Network: "tcp", Targets: []string{"example.org:443"}, Expires: time.Now().Add(time.Hour).Unix()}
+	source := &net.TCPAddr{IP: net.ParseIP(grant.Source)}
+	o.update([]wire.OverlayAccess{grant})
+	defer o.update(nil)
+	var workers sync.WaitGroup
+	start := make(chan struct{})
+	var lives [64]context.Context
+	for i := range lives {
+		workers.Go(func() {
+			<-start
+			for range 8 {
+				route, err := o.authorize(t.Context(), source, grant.Ticket, "tcp", grant.Targets[0], nil)
+				if err != nil || lives[i] != nil && lives[i] != route.Lifetime {
+					t.Errorf("unstable grant: %v", err)
+					return
+				}
+				lives[i] = route.Lifetime
+			}
+		})
+	}
+	close(start)
+	for range 16 {
+		o.update([]wire.OverlayAccess{grant})
+	}
+	workers.Wait()
+	for _, life := range lives {
+		if life == nil || life != lives[0] || life.Err() != nil {
+			t.Fatal("concurrent streams did not share one valid lifetime")
+		}
+	}
+	o.update(nil)
+	if lives[0].Err() == nil {
+		t.Fatal("revocation did not cancel shared lifetime")
 	}
 }
 

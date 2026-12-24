@@ -40,8 +40,7 @@ func nodeHostKey() string {
 	return hex.EncodeToString(digest[:])
 }
 
-type overlayPermission struct {
-	wire.OverlayAccess
+type overlayLifetime struct {
 	context.Context
 	cancel context.CancelFunc
 }
@@ -58,7 +57,8 @@ type nodeOverlay struct {
 	directory     string
 	localAPI      *http.Client
 	mu            sync.RWMutex
-	active        map[string]overlayPermission
+	active        map[string]*wire.OverlayAccess
+	lifetimes     map[string]overlayLifetime
 	revision      string
 	generation    uint64
 	timer         *time.Timer
@@ -664,7 +664,8 @@ func (o *nodeOverlay) syncPermissions(generation uint64, revision string, access
 }
 
 func (o *nodeOverlay) applyPermissions(now time.Time, revision string, access []wire.OverlayAccess) {
-	unchanged := revision != "" && revision == o.revision && len(access) == 0 && now.Before(o.lease)
+	wasLive := now.Before(o.lease)
+	unchanged := revision != "" && revision == o.revision && len(access) == 0 && wasLive
 	if len(access) == 0 && !unchanged {
 		revision = ""
 	}
@@ -677,24 +678,24 @@ func (o *nodeOverlay) applyPermissions(now time.Time, revision string, access []
 		}
 		return
 	}
-	var next map[string]overlayPermission
+	// Each full reply owns a fresh, immutable slice. Index it directly instead
+	// of copying every grant and registering thousands of idle child contexts.
+	var next map[string]*wire.OverlayAccess
 	if len(access) > 0 {
-		next = make(map[string]overlayPermission, len(access))
+		next = make(map[string]*wire.OverlayAccess, len(access))
 	}
-	for _, current := range access {
-		if current.Expires <= now.Unix() {
-			continue
+	for i := range access {
+		if access[i].Expires > now.Unix() {
+			next[access[i].Ticket] = &access[i]
 		}
-		if previous, ok := o.active[current.Ticket]; ok && previous.Err() == nil {
-			next[current.Ticket] = previous
-			continue
-		}
-		ctx, cancel := context.WithCancel(o.ctx)
-		next[current.Ticket] = overlayPermission{current, ctx, cancel}
 	}
-	for token, permission := range o.active {
-		if _, ok := next[token]; !ok {
-			permission.cancel()
+	for token, life := range o.lifetimes {
+		old, grant := o.active[token], next[token]
+		if !wasLive || grant == nil || old.Expires != grant.Expires || old.Source != grant.Source ||
+			old.Network != grant.Network || old.Meter != grant.Meter || old.PublicOnly != grant.PublicOnly ||
+			!slices.Equal(old.Targets, grant.Targets) {
+			life.cancel()
+			delete(o.lifetimes, token)
 		}
 	}
 	o.active = next
@@ -710,7 +711,10 @@ func (o *nodeOverlay) expirePermissions(now time.Time) {
 	for token, permission := range o.active {
 		expires := time.Unix(permission.Expires, 0)
 		if !now.Before(expires) || !now.Before(o.lease) {
-			permission.cancel()
+			if life, ok := o.lifetimes[token]; ok {
+				life.cancel()
+				delete(o.lifetimes, token)
+			}
 			delete(o.active, token)
 		} else if o.nextExpiry.IsZero() || expires.Before(o.nextExpiry) {
 			o.nextExpiry = expires
@@ -718,6 +722,9 @@ func (o *nodeOverlay) expirePermissions(now time.Time) {
 	}
 	if len(o.active) == 0 {
 		o.active = nil
+	}
+	if len(o.lifetimes) == 0 {
+		o.lifetimes = nil
 	}
 	o.scheduleExpiry()
 }
@@ -745,20 +752,64 @@ func (o *nodeOverlay) scheduleExpiry() {
 	}
 }
 
-func (o *nodeOverlay) authorize(ctx context.Context, source net.Addr, ticket, network, address string, onAuthorized func() error) (relay.AuthorizedTarget, error) {
-	if source == nil {
-		return relay.AuthorizedTarget{}, errors.New("overlay source unavailable")
-	}
-	host, _, err := net.SplitHostPort(source.String())
+func (o *nodeOverlay) permission(ip netip.Addr, ticket, network, address string) (*wire.OverlayAccess, context.Context) {
+	// Existing grants only need a shared lock. First use may race a new
+	// snapshot, so validate the current grant again after taking the write lock.
 	o.mu.RLock()
-	permission, ok := o.active[ticket]
-	now := time.Now()
-	valid := err == nil && ok && permission.Err() == nil && now.Before(o.lease) && now.Unix() < permission.Expires
+	grant := o.active[ticket]
+	life := o.lifetimes[ticket]
+	lease := o.lease
 	o.mu.RUnlock()
-	ip, err := netip.ParseAddr(host)
+	valid := func(grant *wire.OverlayAccess, lease time.Time) bool {
+		now := time.Now()
+		if grant == nil || !now.Before(lease) || now.Unix() >= grant.Expires || o.ctx.Err() != nil {
+			return false
+		}
+		expected, err := netip.ParseAddr(grant.Source)
+		return err == nil && ip.Unmap() == expected && (grant.Network == "both" || grant.Network == network) && slices.Contains(grant.Targets, address)
+	}
+	if !valid(grant, lease) {
+		return nil, nil
+	}
+	if life.Context != nil {
+		if life.Err() != nil {
+			return nil, nil
+		}
+		return grant, life.Context
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	grant = o.active[ticket]
+	if !valid(grant, o.lease) {
+		return nil, nil
+	}
+	life = o.lifetimes[ticket]
+	if life.Context == nil {
+		if o.lifetimes == nil {
+			o.lifetimes = make(map[string]overlayLifetime)
+		}
+		life.Context, life.cancel = context.WithCancel(o.ctx)
+		o.lifetimes[ticket] = life
+	}
+	return grant, life.Context
+}
+
+func (o *nodeOverlay) authorize(ctx context.Context, source net.Addr, ticket, network, address string, onAuthorized func() error) (relay.AuthorizedTarget, error) {
+	var ip netip.Addr
+	switch addr := source.(type) {
+	case nil:
+		return relay.AuthorizedTarget{}, errors.New("overlay source unavailable")
+	case *net.TCPAddr:
+		ip = addr.AddrPort().Addr()
+	case *net.UDPAddr:
+		ip = addr.AddrPort().Addr()
+	default:
+		host, _, _ := net.SplitHostPort(source.String())
+		ip, _ = netip.ParseAddr(host)
+	}
 	network = strings.TrimSuffix(strings.TrimSuffix(network, "4"), "6")
-	if !valid || err != nil || ip.Unmap().String() != permission.Source ||
-		(permission.Network != "both" && permission.Network != network) || !slices.Contains(permission.Targets, address) {
+	permission, lifetime := o.permission(ip, ticket, network, address)
+	if permission == nil {
 		return relay.AuthorizedTarget{}, errors.New("overlay target authorization denied")
 	}
 	if onAuthorized != nil {
@@ -766,13 +817,10 @@ func (o *nodeOverlay) authorize(ctx context.Context, source net.Addr, ticket, ne
 			return relay.AuthorizedTarget{}, err
 		}
 	}
-	route := relay.AuthorizedTarget{Address: address, Meter: permission.Meter, Lifetime: permission.Context}
+	route := relay.AuthorizedTarget{Address: address, Meter: permission.Meter, Lifetime: lifetime}
+	var err error
 	if permission.PublicOnly {
-		dns, cancel := context.WithTimeout(ctx, 2*time.Second)
-		stop := context.AfterFunc(permission.Context, cancel)
-		defer stop()
-		defer cancel()
-		route.Address, route.Alternate, err = resolvePublicTarget(dns, address)
+		route.Address, route.Alternate, err = resolveScopedPublicTarget(ctx, lifetime, address)
 	}
 	return route, err
 }

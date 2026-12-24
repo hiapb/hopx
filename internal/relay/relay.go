@@ -20,7 +20,6 @@ import (
 	gostdial "github.com/go-gost/core/dialer"
 	"github.com/go-gost/core/handler"
 	gostlisten "github.com/go-gost/core/listener"
-	"github.com/go-gost/core/logger"
 	"github.com/go-gost/relay"
 	xchain "github.com/go-gost/x/chain"
 	relayConnector "github.com/go-gost/x/connector/relay"
@@ -32,7 +31,8 @@ import (
 	"hopx/internal/wire"
 )
 
-var log = xlogger.NewLogger(xlogger.LevelOption(logger.ErrorLevel), xlogger.OutputOption(io.Discard))
+// GOST enriches the logger on every stream, even with a discarded output.
+var log = xlogger.Nop()
 
 type authentication string
 
@@ -65,7 +65,7 @@ func PrepareWithReverse(path []wire.Hop, reverse *ReverseHub) (*Session, error) 
 }
 
 func PrepareWithMux(path []wire.Hop, reverse *ReverseHub, pool *MuxPool) (*Session, error) {
-	s := &Session{reverse: reverse, pool: pool}
+	s := &Session{reverse: reverse, pool: pool, groups: make([]endpoint, 0, len(path))}
 	for _, hop := range path {
 		s.fixedAddress = s.fixedAddress || hop.FixedAddress
 		c := relayConnector.NewConnector(connector.LoggerOption(log), connector.AuthOption(url.UserPassword("hopx", hop.Token)))
@@ -445,7 +445,10 @@ func (c *guard) Read(p []byte) (int, error) {
 	if !c.checked {
 		c.checked = true
 		var req relay.Request
-		if _, err := req.ReadFrom(c.Conn); err != nil {
+		// Capture exactly the frame consumed by GOST, leaving pipelined data
+		// on the connection. Only expose it to the handler after validation.
+		var data appendWriter
+		if _, err := req.ReadFrom(io.TeeReader(c.Conn, &data)); err != nil {
 			return 0, err
 		}
 		if req.Version != relay.Version1 || req.Cmd&relay.CmdMask != relay.CmdConnect {
@@ -458,15 +461,14 @@ func (c *guard) Read(p []byte) (int, error) {
 		}
 		c.ticket = trafficFeature(req.Features)
 		c.lineProbe = relayFeature(req.Features, lineProbeFeature)
-		var data appendWriter
-		if _, err := req.WriteTo(&data); err != nil {
-			return 0, err
-		}
 		c.first = data
 	}
 	if len(c.first) > 0 {
 		n := copy(p, c.first)
 		c.first = c.first[n:]
+		if len(c.first) == 0 {
+			c.first = nil
+		}
 		return n, nil
 	}
 	return c.Conn.Read(p)

@@ -85,7 +85,8 @@ func (s *Server) runtimeNodes(selected string, withLines bool) (map[int64][]runt
 
 func runtimeForRule(nodes []runtimeNode, id int64, row *ruleRow) entryRuntimeStatus {
 	var status entryRuntimeStatus
-	for _, member := range nodes {
+	for i := range nodes {
+		member := &nodes[i]
 		node := member.device
 		if !node.LastSeen.IsZero() {
 			status.reportedAt = max(status.reportedAt, node.LastSeen.Unix())
@@ -95,13 +96,13 @@ func runtimeForRule(nodes []runtimeNode, id int64, row *ruleRow) entryRuntimeSta
 		}
 		status.online++
 		f, exists := ruleInConfig(member.config.value, id)
-		if node.AcceptHAProxy && (!f.HAProxyLimited() || node.AcceptHAProxyLimits) {
+		if node.AcceptHAProxy && (!exists || !f.HAProxyLimited() || node.AcceptHAProxyLimits) {
 			status.proxyReady++
 		}
 		if exists && member.config.nodeAcknowledged(node, f) &&
 			(row == nil || row.matchesForward(f)) {
 			status.matched++
-			if f.OverlayLine && node.Overlay != nil && overlayRouteReady(*node, f) {
+			if f.OverlayLine && node.Overlay != nil && overlayRouteReady(*node, *f) {
 				status.routes++
 			}
 		} else if node.ApplyError != "" {
@@ -123,7 +124,8 @@ func (s *Server) failedRuleIDs() ([]int64, error) {
 			if !member.device.Online || member.device.ApplyError == "" {
 				continue
 			}
-			for _, rule := range member.config.value.Rules {
+			for i := range member.config.value.Rules {
+				rule := &member.config.value.Rules[i]
 				if rule.Entry == entry && !member.config.nodeAcknowledged(member.device, rule) {
 					candidates[rule.ID] = true
 				}

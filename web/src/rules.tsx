@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Key, ReactNode } from "react";
 import {
   Alert,
@@ -202,10 +202,12 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
   const setRules = list.set;
   useEffect(() => {
     if (list.busy || list.error) return;
-    const ids = visibleRules.filter(rule =>
+    const pending = visibleRules.filter(rule =>
       rule.runtime === "syncing" || rule.runtime === "partial" || rule.runtime === "failed" || rule.runtime === "proxy_unavailable"
     ).map(rule => rule.id);
-    if (!ids.length) return;
+    const recovering = visibleRules.filter(rule => rule.runtime === "waiting_exit" || rule.runtime === "offline").map(rule => rule.id);
+    if (!pending.length && !recovering.length) return;
+    const allPending = pending.concat(recovering);
     type Update = Pick<Rule, "id" | "runtime" | "reportedAt">;
     let request: AbortController | undefined;
     let timer: number | undefined;
@@ -216,6 +218,8 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
       const current = new AbortController();
       request = current;
       try {
+        // Recheck unavailable routes less often than edits awaiting acknowledgement.
+        const ids = pending.length && attempts < 10 && attempts % 5 !== 0 ? pending : allPending;
         const updates = await api<Update[]>("/rules/status", "POST", ids, current.signal);
         if (current.signal.aborted) return;
         const byID = new Map(updates.map(update => [update.id, update]));
@@ -236,7 +240,7 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
         if (request === current) {
           request = undefined;
           attempts++;
-          if (!document.hidden) timer = window.setTimeout(refreshStatus, attempts < 10 ? 1000 : attempts < 16 ? 5000 : 30000);
+          if (!document.hidden) timer = window.setTimeout(refreshStatus, pending.length && attempts < 10 ? 1000 : attempts < 16 ? 5000 : 30000);
         }
       }
     }
@@ -334,24 +338,30 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
     () => new Map(groups.value.map(group => [group.id, group])),
     [groups.value],
   );
-  const groupLabel = (id: number, showRatio = true) => {
+  const groupLabel = useCallback((id: number, showRatio = true) => {
     const group = groupsByID.get(id);
     return <span className="rule-group-label">
       <span>{group?.name || (id ? "#" + id : "未选择")}</span>
       {showRatio && <TrafficRatio ratio={group?.ratio} />}
     </span>;
-  };
-  const toOption = (group: Group) => ({
-    value: group.id,
-    disabled: group.overlayEnabled === false,
-    label: group.name,
-    displayLabel: groupLabel(group.id),
-    description: [
-      group.kind === "chain" ? "链式出口" : group.owner ? "自有出口" : "",
-      ["relay", "exit", "both"].includes(group.kind) ? "GOST · " + relayModeLabel(group.relayMode) : "",
-      group.overlayEnabled === false ? "线路已暂停" : group.onlineDevices === 0 ? "无在线节点" : "",
-    ].filter(Boolean).join(" · "),
-  });
+  }, [groupsByID]);
+  const { entries, hops } = useMemo(() => {
+    const toOption = (group: Group) => ({
+      value: group.id,
+      disabled: group.overlayEnabled === false,
+      label: group.name,
+      displayLabel: groupLabel(group.id),
+      description: [
+        group.kind === "chain" ? "链式出口" : group.owner ? "自有出口" : "",
+        ["relay", "exit", "both"].includes(group.kind) ? "GOST · " + relayModeLabel(group.relayMode) : "",
+        group.overlayEnabled === false ? "线路已暂停" : group.onlineDevices === 0 ? "无在线节点" : "",
+      ].filter(Boolean).join(" · "),
+    });
+    return {
+      entries: groups.value.filter(g => g.kind === "entry" || g.kind === "both" || g.kind === "overlay").map(toOption),
+      hops: groups.value.filter(g => g.kind !== "entry" && g.kind !== "monitor" && g.kind !== "overlay").map(toOption),
+    };
+  }, [groups.value, groupLabel]);
   const renderGroupOption = ({ data }: { data: { label: string; displayLabel?: ReactNode; description?: string } }) => (
     <div className="route-option">
       {data.displayLabel ?? <span>{data.label}</span>}
@@ -359,16 +369,10 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
     </div>
   );
   const groupSelect = { optionFilterProp: "label", optionLabelProp: "displayLabel", optionRender: renderGroupOption };
-  const entries = groups.value
-    .filter((g) => g.kind === "entry" || g.kind === "both" || g.kind === "overlay")
-    .map(toOption);
-  const hops = groups.value
-    .filter((g) => g.kind !== "entry" && g.kind !== "monitor" && g.kind !== "overlay")
-    .map(toOption);
-  const chosenEntry = groups.value.find(group => group.id === ruleEntry);
+  const chosenEntry = groupsByID.get(ruleEntry ?? 0);
   const chosenEntryHosts = configuredHosts(chosenEntry);
-  const chosenBulkEntry = groups.value.find(group => group.id === bulkEntry);
-  const chosenImportEntry = groups.value.find(group => group.id === importEntry);
+  const chosenBulkEntry = groupsByID.get(bulkEntry ?? 0);
+  const chosenImportEntry = groupsByID.get(importEntry ?? 0);
   const routeUsesOverlay = groupsByID.get(routeEntry ?? 0)?.kind === "overlay";
   const configuredExit = groupsByID.get(rulePath?.at(-1) ?? 0);
   const ingress = chosenEntry?.ingress;
@@ -381,20 +385,20 @@ export default function Rules({ user, initialQuery, refreshUser, siteProbeInterv
     { key: "sni", label: "TLS", value: ingress?.rejectEmptySNI ? ["拒绝空 SNI"] : [] },
   ].filter(item => item.value?.length);
   const selectedHops = (rulePath || []).flatMap(id => {
-    const group = groups.value.find(group => group.id === id);
+    const group = groupsByID.get(id);
     return group?.kind === "chain" && group.chain?.length ? group.chain : [id];
-  }).map(id => groups.value.find(group => group.id === id));
+  }).map(id => groupsByID.get(id));
   const requiresExit = (group?: Group) => group?.routing?.ingressMode === "relay" || group?.routing?.ingressMode === "personal";
   const overlayEntry = chosenEntry?.kind === "overlay";
   const directEntry = chosenEntry?.routing?.ingressMode === "direct" || overlayEntry || pureHAProxy;
   const confirmWithoutPrimary = editing?.routeRepair?.path && !sharedTLS && !requiresExit(chosenEntry) && (directEntry || !rulePath?.length);
   const confirmWithoutBackup = editing?.routeRepair?.backupPath && (directEntry || !backupPath?.length);
   function exitOptions(entry: Group | undefined, selected: number[] = []) {
-    const previous = groups.value.find(group => group.id === selected.at(-1)) || entry;
+    const previous = groupsByID.get(selected.at(-1) ?? 0) || entry;
     return hops.filter(({value}) => {
       if (selected.includes(value)) return true;
       if (value === entry?.id || previous?.kind === "chain") return false;
-      const next = groups.value.find(group => group.id === value);
+      const next = groupsByID.get(value);
       if (!next || (next.kind === "chain" && selected.length > 0)) return false;
       if (entry?.routing?.ingressMode === "personal") return selected.length === 0 && next.owner === (owner ?? user.id);
       if (next.owner && previous?.ingress?.blockPersonal) return false;

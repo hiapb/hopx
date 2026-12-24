@@ -54,7 +54,7 @@ func (c *cachedConfig) publish(next wire.Config) {
 
 // The caller has already located target in c.value. A missing or unknown
 // acknowledgement is never proof that a rule is running.
-func (c cachedConfig) acknowledged(revision string, target wire.Forward) bool {
+func (c *cachedConfig) acknowledged(revision string, target *wire.Forward) bool {
 	if revision == "" || c.value.Revision == "" {
 		return false
 	}
@@ -62,7 +62,7 @@ func (c cachedConfig) acknowledged(revision string, target wire.Forward) bool {
 		return true
 	}
 	old, found := ruleInConfig(c.previous, target.ID)
-	if !found || !reflect.DeepEqual(&old, &target) {
+	if !found || !reflect.DeepEqual(old, target) {
 		return false
 	}
 	if revision == c.previous.Revision {
@@ -81,12 +81,17 @@ func (c cachedConfig) acknowledged(revision string, target wire.Forward) bool {
 
 // A saved row can be newer than the latest heartbeat. Ignore panel-only
 // metadata and account for the compiler's network and fallback expansion.
-func (row ruleRow) matchesForward(f wire.Forward) bool {
-	want := row.Rule
-	want.Label, want.ProbeInterval = "", 0
-	if want.UsesHAProxy() != f.HAProxy {
+func (row *ruleRow) matchesForward(f *wire.Forward) bool {
+	if row.UsesHAProxy() != f.HAProxy {
 		return false
 	}
+	// Compare ordinary, already normalized rules in place.
+	if row.Label == "" && row.ProbeInterval == 0 && row.Protocol == row.EffectiveNetwork &&
+		!f.OverlayLine && (len(row.BackupPath) > 0 || row.BackupPath == nil && f.BackupPath == nil) {
+		return reflect.DeepEqual(&row.Rule, &f.Rule)
+	}
+	want := row.Rule
+	want.Label, want.ProbeInterval = "", 0
 	if row.EffectiveNetwork != "" {
 		want.Protocol = row.EffectiveNetwork
 	}
@@ -107,7 +112,7 @@ func withoutProxyLimitsRevision(revision string) string {
 
 // Old nodes receive a filtered snapshot. Only the unrestricted rules
 // within it can be acknowledged.
-func (c cachedConfig) nodeAcknowledged(node *wire.Device, f wire.Forward) bool {
+func (c *cachedConfig) nodeAcknowledged(node *wire.Device, f *wire.Forward) bool {
 	if !node.AcceptHAProxyLimits && f.HAProxyLimited() {
 		return false
 	}

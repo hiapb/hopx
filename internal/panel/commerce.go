@@ -935,10 +935,16 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request, u User) {
 		keys[kind+"Enabled"], keys[kind+"Fee"], keys[kind+"Callback"] = "auto", "0", ""
 	}
 	if r.Method == "GET" {
-		for k, d := range keys {
+		names := make([]string, 0, len(keys))
+		for k := range keys {
 			if k != "registrationTurnstileSecret" {
-				keys[k] = s.setting(k, d)
+				names = append(names, k)
 			}
+		}
+		requested, _ := json.Marshal(names)
+		if err := s.loadSettings(r.Context(), string(requested), keys); err != nil {
+			dbFailure(w, err)
+			return
 		}
 		registration, err := readRegistrationVerification(s.db)
 		if err != nil {

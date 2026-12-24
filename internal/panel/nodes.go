@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
@@ -510,14 +511,22 @@ func (s *Server) collectDevices(u User, equipmentGroup, nodeID int64, stream *no
 }
 
 func (s *Server) pruneDeviceSessions() {
-	groups, err := s.groups()
+	rows, err := s.db.Query("SELECT id,offline_seconds FROM groups")
 	if err != nil {
 		return
 	}
+	defer rows.Close()
 	now := time.Now()
-	expiry := make(map[int64]time.Time, len(groups))
-	for _, group := range groups {
-		expiry[group.ID] = now.Add(-time.Duration(group.OfflineSeconds)*time.Second - time.Hour)
+	expiry := make(map[int64]time.Time)
+	for rows.Next() {
+		var id, seconds int64
+		if err := rows.Scan(&id, &seconds); err != nil {
+			return
+		}
+		expiry[id] = now.Add(-time.Duration(seconds)*time.Second - time.Hour)
+	}
+	if rows.Err() != nil {
+		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -528,6 +537,19 @@ func (s *Server) pruneDeviceSessions() {
 			s.clearNodeBandwidth(id)
 			delete(s.probeStored, id)
 			delete(s.diagnostics, id)
+		}
+	}
+	// Release both revisions, ticket maps and overlay grants after a group
+	// stops syncing. Registration and offline history remain in SQLite.
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	for id, c := range s.configs {
+		if id < 0 {
+			if _, live := s.devices[-id]; !live {
+				delete(s.configs, id)
+			}
+		} else if c.until.Before(now.Add(-time.Hour)) {
+			delete(s.configs, id)
 		}
 	}
 }
@@ -850,15 +872,29 @@ func (s *Server) nodeConfig(group int64) (cachedConfig, error) {
 		if time.Now().Before(current.until) {
 			return current, nil
 		}
-		tickets := make(map[wire.ExitMeter]string, len(current.meterTickets))
-		current.omitted = make(map[int64]bool)
-		config, err := s.compileGroupWithTickets(group, current.meterTickets, tickets, current.omitted)
+		// Read before compiling. A concurrent edit then necessarily has a
+		// different generation at the next check, even during a slow build.
+		generation, err := s.configGeneration(context.Background())
 		if err != nil {
 			return nil, err
 		}
-		current.publish(config)
-		current.until = time.Now().Add(time.Second)
-		current.meterTickets = tickets
+		now := time.Now()
+		if !s.inputsCurrent(current.inputs, generation, now) {
+			tickets := make(map[wire.ExitMeter]string, len(current.meterTickets))
+			current.omitted = make(map[int64]bool)
+			inputs := &configInputs{generation: generation, built: now.Unix()}
+			config, err := s.compileGroupWithTickets(group, current.meterTickets, tickets, current.omitted, inputs, len(current.value.Rules))
+			if err != nil {
+				return nil, err
+			}
+			current.publish(config)
+			current.inputs = inputs
+			current.meterTickets = tickets
+		}
+		current.until = now.Add(time.Second)
+		if expires := current.inputs.expires; expires > 0 && current.until.Unix() >= expires {
+			current.until = time.Unix(expires, 0)
+		}
 		s.configMu.Lock()
 		s.configs[group] = current
 		s.configMu.Unlock()
@@ -901,10 +937,10 @@ func configDelta(base, next wire.Config) *wire.ConfigDelta {
 }
 
 func (s *Server) compileGroup(group int64) (wire.Config, error) {
-	return s.compileGroupWithTickets(group, nil, make(map[wire.ExitMeter]string), make(map[int64]bool))
+	return s.compileGroupWithTickets(group, nil, make(map[wire.ExitMeter]string), make(map[int64]bool), &configInputs{}, 0)
 }
 
-func (s *Server) compileGroupWithTickets(group int64, previous, tickets map[wire.ExitMeter]string, omitted map[int64]bool) (wire.Config, error) {
+func (s *Server) compileGroupWithTickets(group int64, previous, tickets map[wire.ExitMeter]string, omitted map[int64]bool, inputs *configInputs, previousCount int) (wire.Config, error) {
 	groups, e := s.groups()
 	if e != nil {
 		return wire.Config{}, e
@@ -948,18 +984,21 @@ func (s *Server) compileGroupWithTickets(group int64, previous, tickets map[wire
 	}
 	var routed []rulePaths
 	var adminTLSChildren map[int64]bool
+	var raw sql.RawBytes
+	var u User
+	var id int64
 	for rows.Next() {
 		var f wire.Forward
-		var raw string
-		var id int64
-		var u User
 		if e = rows.Scan(&id, &raw, &u.ID, &u.Admin, &u.Group, &f.Ratio, &f.Expires, &f.QuotaEpoch, &u.UnlimitedTraffic, &f.UserRate, &f.UserIPs, &f.UserConnections); e != nil {
 			return config, e
 		}
-		if e = json.Unmarshal([]byte(raw), &f.Rule); e != nil {
+		if e = json.Unmarshal(raw, &f.Rule); e != nil {
 			return config, e
 		}
 		f.ID, f.Owner = id, u.ID
+		if inputs.expires == 0 || f.Expires < inputs.expires {
+			inputs.expires = f.Expires
+		}
 		f.Label = ""
 		f.ProbeInterval = 0 // Sampling cadence is managed by the panel.
 		if !canUse(u, entry) || !entry.AllowsIngress(f.Rule) || !entry.AllowsIngressPath(f.Rule) {
@@ -1047,20 +1086,39 @@ func (s *Server) compileGroupWithTickets(group int64, previous, tickets map[wire
 			}
 			adminTLSChildren[id] = true
 		}
+		if len(config.Rules) == 0 && previousCount > 0 {
+			config.Rules = make([]wire.Forward, 0, previousCount)
+		}
 		config.Rules = append(config.Rules, f)
 	}
 	if e = rows.Err(); e != nil {
 		return config, e
 	}
 	rows.Close()
+	if cap(config.Rules) > 2*len(config.Rules) {
+		config.Rules = slices.Clone(config.Rules)
+	}
 	if len(routed) != 0 {
+		relevant := make(map[int64]bool)
+		for _, rule := range routed {
+			for _, id := range rule.primary {
+				relevant[id] = true
+			}
+			for _, id := range rule.backup {
+				relevant[id] = true
+			}
+		}
 		devices, err := s.deviceSnapshot(true)
 		if err != nil {
 			return config, err
 		}
 		available := make(map[int64][]wire.Device)
 		for _, d := range devices {
-			if (d.Online || !d.Revoked && d.RelayConnectIP != "") && (d.RelayAddress != "" || d.ReverseID != "") {
+			if !relevant[d.GroupID] || d.Revoked {
+				continue
+			}
+			inputs.peers = append(inputs.peers, routePeer{id: d.ID, timeout: time.Duration(allowedGroups[d.GroupID].OfflineSeconds) * time.Second, online: d.Online, mode: d.ActiveRelayMode, nativeKey: d.NativeUDPKey, acceptMeter: d.AcceptExitMeter})
+			if (d.Online || d.RelayConnectIP != "") && (d.RelayAddress != "" || d.ReverseID != "") {
 				available[d.GroupID] = append(available[d.GroupID], d)
 			}
 		}

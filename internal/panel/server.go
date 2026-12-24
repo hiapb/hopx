@@ -35,6 +35,7 @@ import (
 var schema string
 
 type cachedConfig struct {
+	inputs          *configInputs
 	previous        wire.Config
 	history         []ruleChanges
 	omitted         map[int64]bool
@@ -48,41 +49,44 @@ type cachedConfig struct {
 }
 
 type Server struct {
-	countryDB          *maxminddb.Reader
-	meterKey           ed25519.PrivateKey
-	warmUntil          time.Time
-	version            string
-	diagnostics        map[int64]probeCheck
-	diagnosticPolls    map[int64]chan struct{}
-	diagnosticRate     diagnosticRateLimit
-	probeOverviews     int
-	guard              authGuard
-	captcha            captchaStore
-	db                 *sql.DB
-	ui                 fs.FS
-	publicURL          string
-	mesh               *meshControl
-	managedMesh        *managedMesh
-	releaseDir         string
-	paymentSecret      string
-	mu                 sync.RWMutex
-	devices            map[int64]wire.Device
-	nodeBandwidth      map[int64]*nodeBandwidth
-	releaseMu          sync.Mutex
-	releaseUntil       time.Time
-	releases           map[string]wire.Release
-	rolloutMu          sync.Mutex
-	rollout            nodeRollout
-	nodeStatusMu       sync.Mutex
-	nodeStatus         nodeStatusSnapshot
-	reverseMu          sync.Mutex
-	reverseRoutes      map[int64][]reverseRoute
-	reverseRoutesUntil time.Time
-	configMu           sync.RWMutex
-	configBuild        singleflight.Group
-	configs            map[int64]cachedConfig
-	telegramNodeStatus map[int64]bool
-	probeStored        map[int64]int64
+	countryDB           *maxminddb.Reader
+	meterKey            ed25519.PrivateKey
+	warmUntil           time.Time
+	version             string
+	diagnostics         map[int64]probeCheck
+	diagnosticPolls     map[int64]chan struct{}
+	diagnosticRate      diagnosticRateLimit
+	probeOverviews      int
+	guard               authGuard
+	captcha             captchaStore
+	db                  *sql.DB
+	ui                  fs.FS
+	publicURL           string
+	mesh                *meshControl
+	managedMesh         *managedMesh
+	releaseDir          string
+	paymentSecret       string
+	mu                  sync.RWMutex
+	devices             map[int64]wire.Device
+	nodeBandwidth       map[int64]*nodeBandwidth
+	releaseMu           sync.Mutex
+	releaseUntil        time.Time
+	releases            map[string]wire.Release
+	rolloutMu           sync.Mutex
+	rollout             nodeRollout
+	nodeStatusMu        sync.Mutex
+	nodeStatus          nodeStatusSnapshot
+	reverseMu           sync.Mutex
+	reverseRoutes       map[int64][]reverseRoute
+	reverseRoutesUntil  time.Time
+	configMu            sync.RWMutex
+	configBuild         singleflight.Group
+	configs             map[int64]cachedConfig
+	probePlanMu         sync.Mutex
+	probePlanMinute     int64
+	probePlanGeneration int64
+	telegramNodeStatus  map[int64]bool
+	probeStored         map[int64]int64
 }
 
 type Options struct {
@@ -198,6 +202,10 @@ func Open(o Options) (*Server, error) {
 		return nil, err
 	}
 	if err = prepareRuleProbeSchema(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = prepareConfigInputs(db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -574,12 +582,52 @@ func (s *Server) profile(w http.ResponseWriter, r *http.Request, u User) {
 	w.WriteHeader(204)
 }
 
+// Read only the requested keys, once per request. In particular, never return
+// the payment settings map itself in a public response.
+func (s *Server) loadSettings(ctx context.Context, keys string, values map[string]string) error {
+	rows, err := s.db.QueryContext(ctx, "SELECT key,value FROM settings WHERE key IN (SELECT value FROM json_each(?))", keys)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return err
+		}
+		values[key] = value
+	}
+	return rows.Err()
+}
+
+var siteSettingKeys = func() string {
+	keys := []string{"name", "announcement", "homeLinks", "personalTunnels", "minRecharge", "lookingGlass", "hideAdminIPs", "ruleProbeInterval", "showShop", "showOrders", "showNodeStatus", "invitesEnabled"}
+	for _, kind := range gatewayKinds {
+		for _, field := range []string{"Enabled", "Fee", "Callback", "Gateway", "PID", "Key", "Network", "Currency", "SHA256"} {
+			keys = append(keys, kind+field)
+		}
+	}
+	data, _ := json.Marshal(keys)
+	return string(data)
+}()
+
 func (s *Server) site(w http.ResponseWriter, r *http.Request) {
+	values := make(map[string]string)
+	if err := s.loadSettings(r.Context(), siteSettingKeys, values); err != nil {
+		dbFailure(w, err)
+		return
+	}
+	setting := func(key, fallback string) string {
+		if value, ok := values[key]; ok {
+			return value
+		}
+		return fallback
+	}
 	available := []string{}
 	fees := make(map[string]int, len(gatewayKinds))
 	options := []channelOption{}
 	for _, kind := range gatewayKinds {
-		channel, _ := s.paymentChannel(kind)
+		channel := legacyPaymentChannel(kind, setting)
 		if channel.Enabled && channel.ready(s.publicURL) {
 			available = append(available, kind)
 			fees[kind] = channel.Fee
@@ -593,7 +641,7 @@ func (s *Server) site(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	homeLinks, _ := parseHomeLinks(s.setting("homeLinks", "[]"))
+	homeLinks, _ := parseHomeLinks(setting("homeLinks", "[]"))
 	registration, err := readRegistrationVerification(s.db)
 	if err != nil {
 		dbFailure(w, err)
@@ -604,17 +652,17 @@ func (s *Server) site(w http.ResponseWriter, r *http.Request) {
 		turnstileSiteKey = registration.siteKey
 	}
 	respond(w, 200, map[string]any{
-		"name": s.setting("name", "HopX"), "announcement": s.setting("announcement", ""), "homeLinks": homeLinks,
+		"name": setting("name", "HopX"), "announcement": setting("announcement", ""), "homeLinks": homeLinks,
 		"registration": registration.mode, "registrationVerification": registration.kind,
 		"registrationPasswordBytes": map[string]int{"min": minPasswordBytes, "max": maxPasswordBytes},
 		"registrationChallenge":     strconv.FormatBool(registration.kind == verificationArithmetic), "registrationTurnstileSiteKey": turnstileSiteKey,
-		"personalTunnels": s.setting("personalTunnels", "false"), "epay": strconv.FormatBool(slices.Contains(available, "epay")),
-		"paymentGateways": strings.Join(available, ","), "paymentFees": fees, "paymentChannels": options, "minRecharge": s.setting("minRecharge", "100"), "version": s.version,
-		"lookingGlass":      s.setting("lookingGlass", "false"),
-		"showAdminNodeIPs":  s.setting("hideAdminIPs", "false") != "true",
-		"ruleProbeInterval": s.setting("ruleProbeInterval", "300"),
-		"showShop":          s.setting("showShop", "true"), "showOrders": s.setting("showOrders", "true"),
-		"showNodeStatus": s.setting("showNodeStatus", "true"), "invitesEnabled": s.setting("invitesEnabled", "true"),
+		"personalTunnels": setting("personalTunnels", "false"), "epay": strconv.FormatBool(slices.Contains(available, "epay")),
+		"paymentGateways": strings.Join(available, ","), "paymentFees": fees, "paymentChannels": options, "minRecharge": setting("minRecharge", "100"), "version": s.version,
+		"lookingGlass":      setting("lookingGlass", "false"),
+		"showAdminNodeIPs":  setting("hideAdminIPs", "false") != "true",
+		"ruleProbeInterval": setting("ruleProbeInterval", "300"),
+		"showShop":          setting("showShop", "true"), "showOrders": setting("showOrders", "true"),
+		"showNodeStatus": setting("showNodeStatus", "true"), "invitesEnabled": setting("invitesEnabled", "true"),
 	})
 }
 

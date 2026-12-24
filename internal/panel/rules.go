@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -477,7 +478,8 @@ const ruleServiceBlockSQL = `CASE
 const ruleServiceActiveSQL = "(" + ruleServiceBlockSQL + ")=''"
 
 func (s *Server) ruleCount(w http.ResponseWriter, r *http.Request, u User) {
-	where, args, err := s.ruleFilters(r, u)
+	params := r.URL.Query()
+	where, args, err := s.ruleFilters(params, u)
 	if err != nil {
 		dbFailure(w, err)
 		return
@@ -494,7 +496,7 @@ func (s *Server) ruleCount(w http.ResponseWriter, r *http.Request, u User) {
 		ServiceBlock string `json:"serviceBlock,omitempty"`
 	}{Total: total}
 	if u.Admin {
-		if owner, _ := strconv.ParseInt(r.URL.Query().Get("owner"), 10, 64); owner > 0 {
+		if owner, _ := strconv.ParseInt(params.Get("owner"), 10, 64); owner > 0 {
 			out.Owner = owner
 			err := s.db.QueryRowContext(r.Context(), "SELECT "+ruleServiceBlockSQL+" FROM users u WHERE id=?", owner).Scan(&out.ServiceBlock)
 			switch {
@@ -509,53 +511,53 @@ func (s *Server) ruleCount(w http.ResponseWriter, r *http.Request, u User) {
 	respond(w, 200, out)
 }
 
-func (s *Server) ruleFilters(r *http.Request, u User) (string, []any, error) {
+func (s *Server) ruleFilters(params url.Values, u User) (string, []any, error) {
 	q := " WHERE 1=1"
 	var args []any
-	if id, _ := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64); id > 0 {
+	if id, _ := strconv.ParseInt(params.Get("id"), 10, 64); id > 0 {
 		q += " AND r.id=?"
 		args = append(args, id)
 	}
 	if !u.Admin {
 		q += " AND r.owner=?"
 		args = append(args, u.ID)
-	} else if owner, _ := strconv.ParseInt(r.URL.Query().Get("owner"), 10, 64); owner > 0 {
+	} else if owner, _ := strconv.ParseInt(params.Get("owner"), 10, 64); owner > 0 {
 		q += " AND r.owner=?"
 		args = append(args, owner)
 	}
-	if search := r.URL.Query().Get("q"); search != "" {
+	if search := params.Get("q"); search != "" {
 		q += " AND (instr(json_extract(r.json,'$.name'),?)>0 OR instr(r.json,?)>0)"
 		args = append(args, search, search)
 	}
-	if name := strings.TrimSpace(r.URL.Query().Get("name")); name != "" {
+	if name := strings.TrimSpace(params.Get("name")); name != "" {
 		q += " AND instr(lower(json_extract(r.json,'$.name')),lower(?))>0"
 		args = append(args, name)
 	}
-	if entry, _ := strconv.ParseInt(r.URL.Query().Get("entry"), 10, 64); entry > 0 {
+	if entry, _ := strconv.ParseInt(params.Get("entry"), 10, 64); entry > 0 {
 		q += " AND r.entry=? AND coalesce(json_extract(r.json,'$.routeRepair.entry'),0)=0"
 		args = append(args, entry)
 	}
-	if exit := r.URL.Query().Get("exit"); exit == "0" {
+	if exit := params.Get("exit"); exit == "0" {
 		q += " AND coalesce(json_array_length(json_extract(r.json,'$.path')),0)=0 AND coalesce(json_extract(r.json,'$.routeRepair.path'),0)=0"
 	} else if id, _ := strconv.ParseInt(exit, 10, 64); id > 0 {
 		q += " AND json_extract(r.json,'$.path[#-1]')=?"
 		args = append(args, id)
 	}
-	if port, _ := strconv.Atoi(r.URL.Query().Get("port")); port >= 1 && port <= 65535 {
+	if port, _ := strconv.Atoi(params.Get("port")); port >= 1 && port <= 65535 {
 		q += " AND r.port=? AND coalesce(json_extract(r.json,'$.routeRepair.entry'),0)=0"
 		args = append(args, port)
 	}
-	if target := strings.TrimSpace(r.URL.Query().Get("target")); target != "" {
+	if target := strings.TrimSpace(params.Get("target")); target != "" {
 		q += " AND EXISTS(SELECT 1 FROM json_each(r.json,'$.targets') WHERE instr(lower(value),lower(?))>0)"
 		args = append(args, target)
 	}
-	if label := r.URL.Query().Get("label"); label != "" {
+	if label := params.Get("label"); label != "" {
 		q += " AND json_extract(r.json,'$.label')=?"
 		args = append(args, label)
-	} else if r.URL.Query().Get("ungrouped") == "1" {
+	} else if params.Get("ungrouped") == "1" {
 		q += " AND coalesce(json_extract(r.json,'$.label'),'')=''"
 	}
-	if state := r.URL.Query().Get("state"); state == "enabled" || state == "disabled" {
+	if state := params.Get("state"); state == "enabled" || state == "disabled" {
 		q += " AND (coalesce(json_extract(r.json,'$.enabled'),0)=1 AND " + ruleRouteReadySQL + ")=?"
 		args = append(args, state == "enabled")
 	} else if state == "failed" {
@@ -582,15 +584,16 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 			return
 		}
 	}
-	cursor, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+	params := r.URL.Query()
+	cursor, _ := strconv.ParseInt(params.Get("before"), 10, 64)
 	if cursor < 1 {
 		cursor = 1 << 62
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	limit, _ := strconv.Atoi(params.Get("limit"))
 	if limit < 1 || limit > 1000 {
 		limit = 100
 	}
-	where, args, err := s.ruleFilters(r, u)
+	where, args, err := s.ruleFilters(params, u)
 	if err != nil {
 		dbFailure(w, err)
 		return
@@ -602,16 +605,23 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 		limit = len(selected)
 	}
 	ownerName := "''"
-	if u.Admin && r.URL.Query().Get("owners") == "1" {
+	if u.Admin && params.Get("owners") == "1" {
 		ownerName = "u.name"
 	}
-	q := "SELECT r.id,r.owner,r.json,coalesce(r.display_id,0),coalesce(t.inbound,0),coalesce(t.outbound,0),g.kind,g.default_network,g.ingress," + ownerName + "," + ruleServiceBlockSQL +
-		" FROM rules r JOIN users u ON u.id=r.owner JOIN groups g ON g.id=r.entry LEFT JOIN traffic t ON r.id=t.rule_id" + where + " AND r.id<?"
+	counters := "coalesce(t.inbound,0),coalesce(t.outbound,0)"
+	trafficJoin := " LEFT JOIN traffic t ON r.id=t.rule_id"
+	if statusOnly {
+		counters = "0,0"
+		if params.Get("sort") != "traffic" {
+			trafficJoin = ""
+		}
+	}
+	q := "SELECT r.id,r.owner,r.json,coalesce(r.display_id,0)," + counters + ",g.kind,g.default_network,g.ingress," + ownerName + "," + ruleServiceBlockSQL +
+		" FROM rules r JOIN users u ON u.id=r.owner JOIN groups g ON g.id=r.entry" + trafficJoin + where + " AND r.id<?"
 	args = append(args, cursor)
 	order := "r.id DESC"
-	query := r.URL.Query()
 	column, direction := "", "ASC"
-	switch query.Get("sort") {
+	switch params.Get("sort") {
 	case "name":
 		column = "json_extract(r.json,'$.name') COLLATE NOCASE"
 	case "port":
@@ -624,7 +634,7 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 		column = "coalesce((SELECT name FROM groups WHERE id=json_extract(r.json,'$.path[#-1]')), '') COLLATE NOCASE"
 	}
 	if column != "" {
-		switch query.Get("direction") {
+		switch params.Get("direction") {
 		case "asc":
 			direction = "ASC"
 		case "desc":
@@ -632,24 +642,32 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 		}
 		order = column + " " + direction + ", r.id DESC"
 	}
-	offset, _ := strconv.Atoi(query.Get("offset"))
-	rows, e := s.db.Query(q+" ORDER BY "+order+" LIMIT ? OFFSET ?", append(args, limit, max(offset, 0))...)
+	offset, _ := strconv.Atoi(params.Get("offset"))
+	rows, e := s.db.QueryContext(r.Context(), q+" ORDER BY "+order+" LIMIT ? OFFSET ?", append(args, limit, max(offset, 0))...)
 	if e != nil {
 		dbFailure(w, e)
 		return
 	}
 	defer rows.Close()
-	list := []ruleRow{}
+	const initialRows = 32
+	list := make([]ruleRow, 0, min(limit, initialRows))
+	var raw sql.RawBytes
+	var ingress, lastIngress string
+	var group wire.DeviceGroup
+	var id, owner int64
 	for rows.Next() {
-		var row ruleRow
-		var raw, ingress string
-		var group wire.DeviceGroup
-		var id, owner int64
-		if e = rows.Scan(&id, &owner, &raw, &row.DisplayID, &row.In, &row.Out, &group.Kind, &group.DefaultNetwork, &ingress, &row.OwnerName, &row.ServiceBlock); e == nil {
-			e = json.Unmarshal([]byte(raw), &row.Rule)
+		if len(list) == initialRows {
+			list = slices.Grow(list, limit-len(list))
 		}
-		if e == nil {
+		list = append(list, ruleRow{})
+		row := &list[len(list)-1]
+		if e = rows.Scan(&id, &owner, &raw, &row.DisplayID, &row.In, &row.Out, &group.Kind, &group.DefaultNetwork, &ingress, &row.OwnerName, &row.ServiceBlock); e == nil {
+			e = json.Unmarshal(raw, &row.Rule)
+		}
+		if e == nil && (len(list) == 1 || ingress != lastIngress) {
+			group.Ingress = nil
 			e = json.Unmarshal([]byte(ingress), &group.Ingress)
+			lastIngress = ingress
 		}
 		if e != nil {
 			dbFailure(w, e)
@@ -660,7 +678,6 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 			row.Port = 0
 		}
 		row.EffectiveNetwork = effectiveRuleNetwork(group, row.Rule)
-		list = append(list, row)
 	}
 	if e = rows.Err(); e != nil {
 		dbFailure(w, e)
@@ -681,7 +698,8 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request, u User) {
 			ReportedAt int64  `json:"reportedAt"`
 		}
 		updates := make([]update, 0, len(list))
-		for _, row := range list {
+		for i := range list {
+			row := &list[i]
 			updates = append(updates, update{row.ID, row.Runtime, row.ReportedAt})
 		}
 		respond(w, 200, updates)

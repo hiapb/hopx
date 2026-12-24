@@ -43,11 +43,15 @@ func (c paymentChannel) checkoutOption() channelOption {
 	return option
 }
 
+func legacyPaymentChannel(id string, setting func(string, string) string) paymentChannel {
+	fee, _ := strconv.Atoi(setting(id+"Fee", "0"))
+	return paymentChannel{Kind: id, Enabled: setting(id+"Enabled", "auto") != "false", Fee: fee,
+		Callback: setting(id+"Callback", ""), gatewaySettings: gatewayFromSettings(id, setting)}
+}
+
 func (s *Server) paymentChannel(id string) (paymentChannel, error) {
 	if enabledGateway(id) {
-		fee, _ := strconv.Atoi(s.setting(id+"Fee", "0"))
-		return paymentChannel{Kind: id, Enabled: s.setting(id+"Enabled", "auto") != "false", Fee: fee,
-			Callback: s.setting(id+"Callback", ""), gatewaySettings: s.gateway(id)}, nil
+		return legacyPaymentChannel(id, s.setting), nil
 	}
 	if !paymentChannelID.MatchString(id) {
 		return paymentChannel{}, sql.ErrNoRows
