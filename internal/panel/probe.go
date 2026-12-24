@@ -19,15 +19,18 @@ import (
 )
 
 func (s *Server) probeNode(w http.ResponseWriter, r *http.Request, u User) (wire.Device, bool) {
-	devices, e := s.visibleNodes(u)
+	id := pathID(r)
+	if id <= 0 {
+		fail(w, 404, "节点不可见或不存在")
+		return wire.Device{}, false
+	}
+	devices, e := s.filteredDevices(u, 0, id)
 	if e != nil {
 		dbFailure(w, e)
 		return wire.Device{}, false
 	}
-	for _, d := range devices {
-		if d.ID == pathID(r) {
-			return d, true
-		}
+	if len(devices) == 1 && devices[0].ID == id {
+		return devices[0], true
 	}
 	fail(w, 404, "节点不可见或不存在")
 	return wire.Device{}, false

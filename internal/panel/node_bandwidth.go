@@ -109,13 +109,12 @@ func (s *Server) bandwidthUploadStatus(id int64, credential string, now time.Tim
 	}
 }
 
-func (s *Server) bandwidthUpdates(previous map[int64]wire.Device) []bandwidthEvent {
-	var changes []bandwidthEvent
+func (s *Server) bandwidthUpdates(previous map[int64]*wire.Device, changes []bandwidthEvent) []bandwidthEvent {
 	now := time.Now()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if len(s.nodeBandwidth) == 0 {
-		return nil
+		return changes
 	}
 	for id, node := range previous {
 		if !node.Online {
@@ -131,7 +130,6 @@ func (s *Server) bandwidthUpdates(previous map[int64]wire.Device) []bandwidthEve
 			continue
 		}
 		node.Metrics.Bandwidth = state.metrics
-		previous[id] = node
 		changes = append(changes, bandwidthEvent{ID: id, Bandwidth: state.metrics})
 	}
 	return changes

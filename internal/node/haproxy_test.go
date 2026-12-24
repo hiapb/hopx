@@ -17,6 +17,41 @@ import (
 	"hopx/internal/wire"
 )
 
+func TestDrainingProxyFinalCounters(t *testing.T) {
+	engine := NewEngine("127.0.0.1", 16, 64)
+	stats := new(counter)
+	key := countKey{id: 12, ratio: 1000, epoch: -1}
+	engine.counters[key] = stats
+	engine.pruneCounters = true
+	p := &proxyProcess{
+		socket: t.TempDir() + "/gone", done: make(chan struct{}),
+		counters: map[int64]*counter{12: stats}, last: make(map[int64][2]int64),
+		log: proxyTrafficLog{closed: make(map[int64][2]int64)},
+	}
+	engine.proxy.draining = p
+	p.addTraffic(12, 30, 50)
+	for _, part := range []string{"hop", "x_12 20 ", "40\nhopx_12 -5 20\n", strings.Repeat("x", 4097), "hopx_12 50 50\n"} {
+		p.log.Write([]byte(part))
+	}
+	check := func(in, out int64) {
+		t.Helper()
+		rows := engine.Traffic()
+		if len(rows) != 1 || rows[0].RuleID != 12 || rows[0].In != in || rows[0].Out != out {
+			t.Fatalf("wanted %d/%d, got %+v", in, out, rows)
+		}
+	}
+	check(30, 50)
+	if len(engine.Traffic()) != 0 || engine.counters[key] != stats {
+		t.Fatal("draining counter lost or double charged")
+	}
+	p.log.Write([]byte("hopx_12 15 17\nhopx_12 3 4\n"))
+	close(p.done)
+	check(8, 11)
+	if len(engine.Traffic()) != 0 || engine.counters[key] != nil || engine.proxy.draining != nil {
+		t.Fatal("drained counter not retired")
+	}
+}
+
 func TestForwardStopsWhenSubscriptionEnds(t *testing.T) {
 	for _, mode := range []string{"builtin", "haproxy", "haproxy-metered"} {
 		t.Run(mode, func(t *testing.T) {

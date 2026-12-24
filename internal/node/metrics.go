@@ -152,16 +152,35 @@ func (r *procReader) lines(path string, done func([]string) bool) {
 	}
 }
 
+func descriptorCount() int {
+	// Recent Linux kernels expose the open FD count as the directory size.
+	// Stat does not open a descriptor, so it needs no adjustment.
+	const path = "/proc/self/fd"
+	var stat unix.Stat_t
+	if unix.Stat(path, &stat) == nil && stat.Size > 0 {
+		return int(stat.Size)
+	}
+	dir, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer dir.Close()
+	count := -1 // exclude the directory itself
+	for {
+		names, err := dir.Readdirnames(256)
+		count += len(names)
+		if err != nil {
+			return max(0, count)
+		}
+	}
+}
+
 func (s *sampler) sample(dir string) wire.Metrics {
 	var m wire.Metrics
-	if descriptors, err := os.Open("/proc/self/fd"); err == nil {
-		names, _ := descriptors.Readdirnames(-1)
-		_ = descriptors.Close()
-		m.FileDescriptors = max(0, len(names)-1)
-		var limit unix.Rlimit
-		if unix.Getrlimit(unix.RLIMIT_NOFILE, &limit) == nil {
-			m.FileLimit = limit.Cur
-		}
+	m.FileDescriptors = descriptorCount()
+	var limit unix.Rlimit
+	if unix.Getrlimit(unix.RLIMIT_NOFILE, &limit) == nil {
+		m.FileLimit = limit.Cur
 	}
 	s.proc.lines("/proc/stat", func(f []string) bool {
 		if f[0] != "cpu" || len(f) < 6 {

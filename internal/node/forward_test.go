@@ -11,6 +11,7 @@ import (
 	"net"
 	"runtime"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,60 @@ import (
 	"hopx/internal/relay"
 	"hopx/internal/wire"
 )
+
+type streamTestConn struct {
+	net.Conn
+	data               bytes.Buffer
+	halfClosed, closed bool
+}
+
+func (c *streamTestConn) Read(p []byte) (int, error)  { return c.data.Read(p) }
+func (c *streamTestConn) Write(p []byte) (int, error) { return c.data.Write(p) }
+func (c *streamTestConn) CloseWrite() error           { c.halfClosed = true; return nil }
+func (c *streamTestConn) Close() error                { c.closed = true; return nil }
+
+func TestMergeRuleDelta(t *testing.T) {
+	rule := func(id int64) wire.Forward { return wire.Forward{Rule: wire.Rule{ID: id}} }
+	base := wire.Config{Revision: "base", Rules: []wire.Forward{rule(2), rule(4), rule(6), rule(8)}}
+	delta := wire.ConfigDelta{Base: "base", Revision: "next", Remove: []int64{2, 8},
+		Rules: []wire.Forward{rule(1), rule(4), rule(5), rule(9)}}
+	delta.Rules[1].RateMbps = 17
+	next, err := mergeDelta(base, delta)
+	if err != nil || len(next.Rules) != 5 || next.Revision != "next" || next.Rules[1].RateMbps != 17 || base.Rules[1].RateMbps != 0 {
+		t.Fatal("merge changed the original or lost edits", err)
+	}
+	for i, id := range []int64{1, 4, 5, 6, 9} {
+		if next.Rules[i].ID != id {
+			t.Fatal("wrong rule order")
+		}
+	}
+	for _, invalid := range [][]int64{{8, 2}, {4}, {11}, {2, 2}} {
+		delta.Remove = invalid
+		if _, err := mergeDelta(base, delta); err == nil {
+			t.Fatal("malformed delta accepted", invalid)
+		}
+	}
+}
+
+func TestForwardStreamBufferTransition(t *testing.T) {
+	for _, size := range []int{0, 1, 2047, 2048, 2049, 16384, 65539} {
+		payload := make([]byte, size)
+		if _, err := rand.Read(payload); err != nil {
+			t.Fatal(err)
+		}
+		src, dst := new(streamTestConn), new(streamTestConn)
+		src.data.Write(payload)
+		key := quotaKey{owner: 1}
+		grant := &localGrant{QuotaGrant: wire.QuotaGrant{Allocated: int64(size) * 1500, Expires: time.Now().Add(time.Minute).Unix()}}
+		rr := ruleRuntime{quota: &quotaBook{rules: map[quotaKey]bool{key: true}, active: map[quotaKey]*localGrant{key: grant}}}
+		var count atomic.Int64
+		rr.copy(t.Context(), dst, src, quotaCharge{key: key, ratio: 1500}, &count)
+		if dst.closed || !dst.halfClosed || !bytes.Equal(payload, dst.data.Bytes()) || count.Load() != int64(size) ||
+			grant.spent != int64(size)*1500 || grant.pending != 0 {
+			t.Fatalf("failed at %d bytes: received=%d counted=%d spent=%d", size, dst.data.Len(), count.Load(), grant.spent)
+		}
+	}
+}
 
 func tcpEcho(t *testing.T, prefix byte) string {
 	t.Helper()

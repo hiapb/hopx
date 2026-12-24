@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"net"
 	"net/netip"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/icmp"
@@ -24,29 +26,48 @@ func permittedPingAddress(address netip.Addr, publicOnly bool) bool {
 func pingHost(ctx context.Context, task wire.DiagnosticTask) *wire.DiagnosticResult {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	result := &wire.DiagnosticResult{ID: task.ID}
 	addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", task.PingHost)
 	if err != nil {
-		result.Error = "目标名称解析失败"
-		return result
+		return &wire.DiagnosticResult{ID: task.ID, Error: "目标名称解析失败"}
 	}
+	return pingResolved(ctx, task, addresses)
+}
+
+func pingResolved(ctx context.Context, task wire.DiagnosticTask, addresses []netip.Addr) *wire.DiagnosticResult {
+	result := &wire.DiagnosticResult{ID: task.ID}
+	// A local failure applies to the address family. Try the other family
+	// without turning one hostname into a probe of every resolved address.
+	var tried [2]bool
 	for _, candidate := range addresses {
 		address := candidate.Unmap()
+		if ctx.Err() != nil {
+			result.Error = "Ping 已取消或超时"
+			return result
+		}
 		if !permittedPingAddress(address, task.PublicOnly) {
 			continue
 		}
-		result.Address = address.String()
+		family := 0
 		network, bind, protocol := "udp4", "0.0.0.0", 1
 		var request, reply icmp.Type = ipv4.ICMPTypeEcho, ipv4.ICMPTypeEchoReply
 		if address.Is6() {
+			family = 1
 			network, bind, protocol = "udp6", "::", 58
 			request, reply = ipv6.ICMPTypeEchoRequest, ipv6.ICMPTypeEchoReply
 		}
-		conn, err := icmp.ListenPacket(network, bind)
-		if err != nil {
-			result.Error = "该节点无法创建 ICMP 套接字"
+		if tried[family] {
 			continue
 		}
+		tried[family] = true
+		conn, err := icmp.ListenPacket(network, bind)
+		if err != nil {
+			if !result.PingPermissionDenied {
+				result.PingPermissionDenied = errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)
+				result.Error = pingLocalError(err)
+			}
+			continue
+		}
+		result.PingPermissionDenied = false
 		defer conn.Close()
 		deadline, _ := ctx.Deadline()
 		_ = conn.SetDeadline(deadline)
@@ -64,9 +85,10 @@ func pingHost(ctx context.Context, task wire.DiagnosticTask) *wire.DiagnosticRes
 		}
 		started := time.Now()
 		if _, err = conn.WriteTo(frame, net.UDPAddrFromAddrPort(netip.AddrPortFrom(address, 0))); err != nil {
-			result.Error = "无法发送 Ping 请求"
-			return result
+			result.Error = pingLocalError(err)
+			continue
 		}
+		result.Address = address.String()
 		var response [256]byte
 		for {
 			count, from, err := conn.ReadFrom(response[:])
@@ -92,4 +114,19 @@ func pingHost(ctx context.Context, task wire.DiagnosticTask) *wire.DiagnosticRes
 		result.Error = "目标没有可探测的 IP 地址"
 	}
 	return result
+}
+
+func pingLocalError(err error) string {
+	switch {
+	case errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM):
+		return "节点缺少 ICMP Ping 权限"
+	case errors.Is(err, syscall.EAFNOSUPPORT), errors.Is(err, syscall.EPROTONOSUPPORT):
+		return "节点不支持该 IP 版本的 ICMP Ping"
+	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.EADDRNOTAVAIL):
+		return "节点没有可用的网络路由"
+	case errors.Is(err, syscall.EMFILE), errors.Is(err, syscall.ENFILE), errors.Is(err, syscall.ENOBUFS):
+		return "节点网络资源不足，请稍后重试"
+	default:
+		return "节点无法发起 ICMP Ping"
+	}
 }

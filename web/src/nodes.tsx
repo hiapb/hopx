@@ -19,6 +19,7 @@ import { useConfirmAction } from "./confirm-action";
 import DismissibleTooltip from "./dismissible-tooltip";
 import TrafficRatio from "./traffic-ratio";
 import IconAction from "./icon-action";
+import NodeRepair from "./node-repair";
 import { NodeFlag, nodeDisplayName, nodeRegion } from "./node-location";
 
 const speed = (mbps: number) =>
@@ -311,7 +312,7 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
   const [pingNodeID, setPingNodeID] = useState<number>();
   const [pingHost, setPingHost] = useState("");
   const [pingPending, setPingPending] = useState(false);
-  const [pingResult, setPingResult] = useState<{ id: number; text: string; ok: boolean }>();
+  const [pingResult, setPingResult] = useState<{ id: number; text: string; ok: boolean; checkPermission?: boolean }>();
   const pingNode = pingNodeID === undefined ? undefined : nodes[pingNodeID];
   const canPing = Boolean(lookingGlass && pingNode?.online && pingNode.acceptPing);
   const pingRequest = useRef<AbortController | undefined>(undefined);
@@ -332,11 +333,15 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
     setPingResult(undefined);
     setPingPending(true);
     try {
-      const result = await api<{ connected: boolean; latencyMs: number; address?: string; error?: string }>(
+      const result = await api<{ connected: boolean; latencyMs: number; address?: string; error?: string; pingPermissionDenied?: boolean }>(
         "/nodes/" + nodeID + "/ping", "POST", { host: pingHost.trim() }, request.signal,
       );
-      const label = result.connected ? "Ping 成功 · " + result.latencyMs + " ms" : result.error || "未收到 Ping 响应";
-      if (!request.signal.aborted) setPingResult({ id: nodeID, ok: result.connected, text: label + (result.address ? " · " + result.address : "") });
+      const legacy = result.error === "该节点无法创建 ICMP 套接字";
+      const label = result.connected ? "Ping 成功 · " + result.latencyMs + " ms"
+        : legacy ? "节点无法发起 Ping，请检查 ICMP 权限" : result.error || "未收到 Ping 响应";
+      if (!request.signal.aborted) setPingResult({ id: nodeID, ok: result.connected,
+        checkPermission: !result.connected && (legacy || result.pingPermissionDenied),
+        text: label + (result.address && !legacy ? " · " + result.address : "") });
     } catch (error) {
       if (!request.signal.aborted) setPingResult({ id: nodeID, ok: false, text: (error as Error).message });
     } finally {
@@ -910,7 +915,8 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
                 <Button type="primary" disabled={!pingHost.trim()} loading={pingPending} onClick={() => void ping()}>开始 Ping</Button>
               </Space.Compact>}
         {pingResult && pingResult.id === pingNodeID && <Alert style={{ marginTop: 12 }} showIcon
-          type={pingResult.ok ? "success" : "warning"} message={pingResult.text} />}
+          type={pingResult.ok ? "success" : "warning"} message={pingResult.text}
+          description={user.admin && pingResult.checkPermission ? <NodeRepair action="repair-ping" /> : undefined} />}
       </Modal>
     </section>
   );

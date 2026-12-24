@@ -12,6 +12,17 @@ type HopTable struct {
 	Sets [][][]int `json:"sets"`
 }
 
+// OrderedRules is the shared precondition for the linear configuration diff
+// and merge. If an older peer sends a different order, use a full snapshot.
+func OrderedRules(rules []Forward) bool {
+	for i := 1; i < len(rules); i++ {
+		if rules[i-1].ID >= rules[i].ID {
+			return false
+		}
+	}
+	return true
+}
+
 // IndexHops stores each endpoint once across all candidate paths.
 func IndexHops(sets [][][]Hop) *HopTable {
 	if len(sets) == 0 {

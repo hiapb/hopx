@@ -6,11 +6,32 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"hopx/internal/wire"
 )
+
+func TestConfigDeltaMixedChanges(t *testing.T) {
+	rule := func(id int64) wire.Forward { return wire.Forward{Rule: wire.Rule{ID: id}} }
+	base := wire.Config{Revision: "base", Rules: []wire.Forward{rule(2), rule(4), rule(6), rule(8)}}
+	next := wire.Config{Revision: "next", Rules: []wire.Forward{rule(1), rule(4), rule(5), rule(6), rule(9)}}
+	next.Rules[1].RateMbps = 17
+	delta := configDelta(base, next)
+	if delta == nil || !slices.Equal(delta.Remove, []int64{2, 8}) || len(delta.Rules) != 4 || delta.Rules[1].RateMbps != 17 {
+		t.Fatalf("missing edits: %+v", delta)
+	}
+	for i, id := range []int64{1, 4, 5, 9} {
+		if delta.Rules[i].ID != id {
+			t.Fatal("included an unchanged rule or returned edits out of order")
+		}
+	}
+	slices.Reverse(next.Rules)
+	if configDelta(base, next) != nil {
+		t.Fatal("unordered rules should use a full snapshot")
+	}
+}
 
 func TestRuleChangesOnlyWaitForAffectedRules(t *testing.T) {
 	const password = "rule-status-fixture"

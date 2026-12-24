@@ -1030,30 +1030,45 @@ func mergeDelta(previous wire.Config, delta wire.ConfigDelta) (wire.Config, erro
 	if err := wire.DecodeRoutes(delta.Rules, delta.RouteSets, delta.HopTable); err != nil {
 		return wire.Config{}, err
 	}
-	byID := make(map[int64]wire.Forward, len(previous.Rules)+len(delta.Rules))
-	for _, r := range previous.Rules {
-		byID[r.ID] = r
+	if !wire.OrderedRules(previous.Rules) || !wire.OrderedRules(delta.Rules) || !slices.IsSorted(delta.Remove) {
+		return wire.Config{}, errors.New("unordered configuration delta")
 	}
-	for _, id := range delta.Remove {
-		delete(byID, id)
-	}
-	for _, r := range delta.Rules {
-		byID[r.ID] = r
-	}
-	result := wire.Config{Revision: delta.Revision, Rules: make([]wire.Forward, 0, len(byID))}
-	for _, r := range byID {
-		result.Rules = append(result.Rules, r)
-	}
-	slices.SortFunc(result.Rules, func(a, b wire.Forward) int {
-		if a.ID < b.ID {
-			return -1
+	// Merge into a new slice. The running config must survive a failed apply.
+	// Count replacements so bulk updates and removals do not retain spare slots.
+	edits, removed := delta.Rules, delta.Remove
+	size := len(previous.Rules) - len(removed)
+	cursor := 0
+	for i := range edits {
+		for cursor < len(previous.Rules) && previous.Rules[cursor].ID < edits[i].ID {
+			cursor++
 		}
-		if a.ID > b.ID {
-			return 1
+		if cursor == len(previous.Rules) || previous.Rules[cursor].ID != edits[i].ID {
+			size++
 		}
-		return 0
-	})
-	return result, nil
+	}
+	rules := make([]wire.Forward, 0, max(size, 0))
+	for i := range previous.Rules {
+		old := &previous.Rules[i]
+		for len(edits) > 0 && edits[0].ID < old.ID {
+			rules = append(rules, edits[0])
+			edits = edits[1:]
+		}
+		if len(removed) > 0 && removed[0] == old.ID {
+			if len(edits) > 0 && edits[0].ID == old.ID {
+				return wire.Config{}, errors.New("conflicting configuration delta")
+			}
+			removed = removed[1:]
+		} else if len(edits) > 0 && edits[0].ID == old.ID {
+			rules = append(rules, edits[0])
+			edits = edits[1:]
+		} else {
+			rules = append(rules, *old)
+		}
+	}
+	if len(removed) != 0 {
+		return wire.Config{}, errors.New("unknown removal in configuration delta")
+	}
+	return wire.Config{Revision: delta.Revision, Rules: append(rules, edits...)}, nil
 }
 
 func (e *Engine) checkConnectivity(ctx context.Context, task wire.DiagnosticTask) *wire.DiagnosticResult {

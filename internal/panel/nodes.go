@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -391,33 +392,86 @@ func (s *Server) statusSnapshot(equipmentGroup int64) (nodeStatusSnapshot, error
 }
 
 func (s *Server) visibleDevices(u User, equipmentGroup int64) ([]wire.Device, error) {
+	return s.filteredDevices(u, equipmentGroup, 0)
+}
+
+func (s *Server) filteredDevices(u User, equipmentGroup, nodeID int64) ([]wire.Device, error) {
+	return s.collectDevices(u, equipmentGroup, nodeID, nil)
+}
+
+func (s *Server) collectDevices(u User, equipmentGroup, nodeID int64, stream *nodeStream) ([]wire.Device, error) {
 	snapshot, err := s.statusSnapshot(equipmentGroup)
 	if err != nil {
 		return nil, err
 	}
+	// A single-node diagnostic uses the same permission checks and redaction
+	// as the status list, but does not need copies of unrelated devices.
+	if nodeID != 0 {
+		var match []wire.Device
+		for i := range snapshot.devices {
+			if snapshot.devices[i].ID == nodeID {
+				match = snapshot.devices[i : i+1]
+				break
+			}
+		}
+		if len(match) == 0 {
+			return nil, nil
+		}
+		snapshot.devices = match
+		for i := range snapshot.groups {
+			if snapshot.groups[i].ID == match[0].GroupID {
+				snapshot.groups = snapshot.groups[i : i+1]
+				break
+			}
+		}
+	}
 	showStatus := u.Admin || snapshot.settings["showNodeStatus"] != "false"
 	showAdminIPs := u.Admin && snapshot.settings["hideAdminIPs"] != "true"
-	visible := make(map[int64]wire.DeviceGroup, len(snapshot.groups))
-	for _, g := range snapshot.groups {
+	var visible map[int64]*wire.DeviceGroup
+	if stream != nil {
+		visible = stream.groups
+		defer clear(visible)
+	} else {
+		visible = make(map[int64]*wire.DeviceGroup, len(snapshot.groups))
+	}
+	for i := range snapshot.groups {
+		g := &snapshot.groups[i]
 		owns := g.Owner == u.ID
 		if equipmentGroup != 0 {
 			if u.Admin || owns {
 				visible[g.ID] = g
 			}
-		} else if canUse(u, g) && g.Routing.StatusVisibility != "none" &&
+		} else if canUse(u, *g) && g.Routing.StatusVisibility != "none" &&
 			(u.Admin || owns || (!g.HideStatus && g.Routing.StatusVisibility != "admin" && showStatus)) {
 			visible[g.ID] = g
 		}
 	}
-	list := []wire.Device{}
+	// Size the viewer's private slice before taking the heartbeat lock.
+	// Most users see only a subset of all registered devices.
+	var list []wire.Device
+	if stream == nil {
+		count := 0
+		for i := range snapshot.devices {
+			d := &snapshot.devices[i]
+			if visible[d.GroupID] != nil && (equipmentGroup != 0 || !d.Revoked && !d.StatusHidden) {
+				count++
+			}
+		}
+		list = make([]wire.Device, 0, count)
+		if count == 0 {
+			return list, nil
+		}
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	currentTime := time.Now()
-	for _, d := range snapshot.devices {
-		g, ok := visible[d.GroupID]
-		if !ok || (equipmentGroup == 0 && (d.Revoked || d.StatusHidden)) {
+	for i := range snapshot.devices {
+		source := &snapshot.devices[i]
+		g := visible[source.GroupID]
+		if g == nil || (equipmentGroup == 0 && (source.Revoked || source.StatusHidden)) {
 			continue
 		}
+		d := *source
 		registration := d.Registration
 		d.Registration = wire.Registration{Name: registration.Name, Region: registration.Region, RelayTransport: registration.RelayTransport}
 		d.CanSetRelayConnectIP = equipmentGroup != 0 && u.Admin && !d.Revoked && registration.RelayAddress != "" && registration.ReverseID == "" &&
@@ -446,7 +500,11 @@ func (s *Server) visibleDevices(u User, equipmentGroup int64) ([]wire.Device, er
 				d.Metrics.Bandwidth = live.metrics
 			}
 		}
-		list = append(list, d)
+		if stream != nil {
+			stream.observe(d)
+		} else {
+			list = append(list, d)
+		}
 	}
 	return list, nil
 }
@@ -483,6 +541,61 @@ func (s *Server) listNodes(w http.ResponseWriter, r *http.Request, u User) {
 	respond(w, 200, list)
 }
 
+// A stream owns its redacted devices. Reuse them across snapshots without
+// retaining the shared snapshot or passing mutable data to another viewer.
+type nodeStream struct {
+	previous, next map[int64]*wire.Device
+	groups         map[int64]*wire.DeviceGroup
+	watching       []int64
+	unwatching     []int64
+	Items          []*wire.Device `json:"items"`
+	Removed        []int64        `json:"removed"`
+}
+
+func (stream *nodeStream) observe(d wire.Device) {
+	old := stream.previous[d.ID]
+	if d.Online && (old == nil || !old.Online) {
+		stream.watching = append(stream.watching, d.ID)
+	} else if !d.Online && old != nil && old.Online {
+		stream.unwatching = append(stream.unwatching, d.ID)
+	}
+	if old == nil || *old != d {
+		if old == nil {
+			old = new(wire.Device)
+		}
+		*old = d
+		stream.Items = append(stream.Items, old)
+	}
+	stream.next[d.ID] = old
+}
+
+func (stream *nodeStream) refresh(s *Server, viewer User) error {
+	if stream.previous == nil {
+		stream.previous = make(map[int64]*wire.Device)
+		stream.next = make(map[int64]*wire.Device)
+		stream.groups = make(map[int64]*wire.DeviceGroup)
+		stream.Items, stream.Removed = []*wire.Device{}, []int64{}
+	}
+	clear(stream.Items)
+	stream.Items, stream.Removed = stream.Items[:0], stream.Removed[:0]
+	stream.watching, stream.unwatching = stream.watching[:0], stream.unwatching[:0]
+	if _, err := s.collectDevices(viewer, 0, 0, stream); err != nil {
+		return err
+	}
+	for id, old := range stream.previous {
+		if stream.next[id] == nil {
+			stream.Removed = append(stream.Removed, id)
+			if old.Online {
+				stream.unwatching = append(stream.unwatching, id)
+			}
+		}
+	}
+	s.changeBandwidthViewers(stream.watching, stream.unwatching)
+	clear(stream.previous)
+	stream.previous, stream.next = stream.next, stream.previous
+	return nil
+}
+
 func (s *Server) events(w http.ResponseWriter, r *http.Request, viewer User) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -499,10 +612,11 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, viewer User) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	previous := make(map[int64]wire.Device)
+	var stream nodeStream
+	var changes []bandwidthEvent
 	defer func() {
-		removed := make([]int64, 0, len(previous))
-		for id, device := range previous {
+		removed := make([]int64, 0, len(stream.previous))
+		for id, device := range stream.previous {
 			if device.Online {
 				removed = append(removed, id)
 			}
@@ -510,10 +624,13 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, viewer User) {
 		s.changeBandwidthViewers(nil, removed)
 	}()
 	var nextSnapshot time.Time
-	send := func(event string, payload any) bool {
-		raw, _ := json.Marshal(payload)
+	encoder := json.NewEncoder(w)
+	send := func(prefix string, payload any) bool {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Second))
-		if _, err := fmt.Fprintf(w, "%sdata: %s\n\n", event, raw); err != nil {
+		if _, err := io.WriteString(w, prefix); err != nil || encoder.Encode(payload) != nil {
+			return false
+		}
+		if _, err := io.WriteString(w, "\n"); err != nil {
 			return false
 		}
 		flusher.Flush()
@@ -530,41 +647,19 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, viewer User) {
 					return
 				}
 			}
-			list, err := s.visibleNodes(viewer)
-			if err != nil {
+			if err := stream.refresh(s, viewer); err != nil {
 				return
 			}
-			next := make(map[int64]wire.Device, len(list))
-			updates := []wire.Device{}
-			var watching, unwatching []int64
-			for _, d := range list {
-				next[d.ID] = d
-				old := previous[d.ID]
-				if d.Online && !old.Online {
-					watching = append(watching, d.ID)
-				}
-				if d != old {
-					updates = append(updates, d)
-				}
+			if count := len(stream.previous); cap(changes) < count || cap(changes) > 2*count {
+				changes = make([]bandwidthEvent, 0, count)
 			}
-			removed := []int64{}
-			for id, old := range previous {
-				current, kept := next[id]
-				if !kept {
-					removed = append(removed, id)
-				}
-				if old.Online && !current.Online {
-					unwatching = append(unwatching, id)
-				}
-			}
-			s.changeBandwidthViewers(watching, unwatching)
-			previous = next
-			if !send("", map[string]any{"items": updates, "removed": removed}) {
+			if !send("data: ", &stream) {
 				return
 			}
 			nextSnapshot = now.Add(5 * time.Second)
-		} else if changes := s.bandwidthUpdates(previous); len(changes) != 0 {
-			if !send("event: bandwidth\n", changes) {
+		} else {
+			changes = s.bandwidthUpdates(stream.previous, changes[:0])
+			if len(changes) != 0 && !send("event: bandwidth\ndata: ", changes) {
 				return
 			}
 		}
@@ -779,22 +874,29 @@ func configDelta(base, next wire.Config) *wire.ConfigDelta {
 	if base.Revision == "" || base.Revision == next.Revision {
 		return nil
 	}
-	old := make(map[int64]wire.Forward, len(base.Rules))
-	for _, r := range base.Rules {
-		old[r.ID] = r
+	if !wire.OrderedRules(base.Rules) || !wire.OrderedRules(next.Rules) {
+		return nil
 	}
 	delta := wire.ConfigDelta{Base: base.Revision, Revision: next.Revision}
-	for _, r := range next.Rules {
-		previous, existed := old[r.ID]
-		if !existed || !reflect.DeepEqual(previous, r) {
-			delta.Rules = append(delta.Rules, r)
+	old := base.Rules
+	for i := range next.Rules {
+		r := &next.Rules[i]
+		for len(old) > 0 && old[0].ID < r.ID {
+			delta.Remove = append(delta.Remove, old[0].ID)
+			old = old[1:]
 		}
-		delete(old, r.ID)
+		if len(old) == 0 || old[0].ID != r.ID {
+			delta.Rules = append(delta.Rules, *r)
+			continue
+		}
+		if !reflect.DeepEqual(&old[0], r) {
+			delta.Rules = append(delta.Rules, *r)
+		}
+		old = old[1:]
 	}
-	for id := range old {
-		delta.Remove = append(delta.Remove, id)
+	for i := range old {
+		delta.Remove = append(delta.Remove, old[i].ID)
 	}
-	slices.Sort(delta.Remove)
 	return &delta
 }
 

@@ -16,6 +16,67 @@ import (
 	"hopx/internal/wire"
 )
 
+func TestRetiringCounterAndReportRetry(t *testing.T) {
+	e := NewEngine("127.0.0.1", 16, 64)
+	key := countKey{id: 1, ratio: 1000, epoch: 2}
+	stats := new(counter)
+	e.counters[key] = stats
+	e.pruneCounters = true
+	stats.retain()
+	if len(e.Traffic()) != 0 || e.counters[key] != stats {
+		t.Fatal("retired while a writer was active")
+	}
+	stats.in.Add(81)
+	stats.writers.Add(-1)
+	rows := e.Traffic()
+	if len(rows) != 1 || rows[0].In != 81 || e.counters[key] != nil || stats.retain() {
+		t.Fatal("last write missing or retired counter still usable")
+	}
+	e.restore(rows)
+	retry := e.Traffic()
+	if len(retry) != 1 || retry[0].In != 81 || retry[0].QuotaEpoch == nil || *retry[0].QuotaEpoch != 2 ||
+		len(e.Traffic()) != 0 || len(e.counters) != 0 {
+		t.Fatal("retry lost or duplicated traffic")
+	}
+}
+
+func TestQuotaChargeRoutesAndPartialWrite(t *testing.T) {
+	key := quotaKey{owner: 12, epoch: 4}
+	expiry := time.Now().Add(time.Hour).Unix()
+	backup := int64(1500)
+	rr := ruleRuntime{rule: wire.Forward{
+		Rule: wire.Rule{Owner: key.owner}, QuotaEpoch: key.epoch, QuotaManaged: true,
+		Expires: expiry, Ratio: 2000, EntryRatio: 500, BackupRatio: &backup,
+	}, accounting: new(counter), backupAccounting: new(counter), splitAccounting: new(counter)}
+	q := quotaBook{rules: map[quotaKey]bool{key: true}, active: map[quotaKey]*localGrant{
+		key: {QuotaGrant: wire.QuotaGrant{Allocated: 100000, Expires: expiry}},
+	}}
+	for _, test := range []struct {
+		backup, split bool
+		ratio         int64
+		counter       *counter
+	}{{false, false, 2000, rr.accounting}, {true, false, 1500, rr.backupAccounting},
+		{false, true, 500, rr.splitAccounting}, {true, true, 500, rr.splitAccounting}} {
+		charge, counter := rr.billing(test.backup, test.split)
+		if charge != (quotaCharge{key, test.ratio, expiry}) || counter != test.counter {
+			t.Fatal("incorrect billing selection", charge)
+		}
+		reservation, ok := q.take(charge, 10)
+		if !ok {
+			t.Fatal("valid grant refused")
+		}
+		reservation.finish(4)
+	}
+	if grant := q.active[key]; grant.pending != 0 || grant.spent != 18000 {
+		t.Fatalf("wrong charge after short writes: %+v", grant)
+	}
+	rr.rule.Expires = 1
+	charge, _ := rr.billing(false, false)
+	if _, ok := q.take(charge, 1); ok {
+		t.Fatal("expired rule accepted")
+	}
+}
+
 func TestIngressReportsKeepQuotaEpoch(t *testing.T) {
 	engine := NewEngine("127.0.0.1", 8, 32)
 	defer engine.Close()

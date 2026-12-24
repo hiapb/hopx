@@ -9,6 +9,21 @@ import (
 
 type quotaKey struct{ owner, epoch int64 }
 
+// Only these fields are needed per write. Keep the route, TLS and target
+// configuration out of both the connection state and the packet path.
+type quotaCharge struct {
+	key     quotaKey
+	ratio   int64
+	expires int64
+}
+
+func chargeFor(rule *wire.Forward, ratio int64) quotaCharge {
+	if !rule.QuotaManaged {
+		return quotaCharge{}
+	}
+	return quotaCharge{quotaKey{rule.Owner, rule.QuotaEpoch}, ratio, rule.Expires}
+}
+
 type quotaBook struct {
 	wake      chan struct{}
 	mu        sync.Mutex
@@ -52,10 +67,9 @@ func (q *quotaBook) updateRules(rules []wire.Forward) {
 	}
 }
 
-func (q *quotaBook) attachExit(rule wire.Forward, ticket string) {
+func (q *quotaBook) attachExit(key quotaKey, ticket string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	key := quotaKey{rule.Owner, rule.QuotaEpoch}
 	delete(q.idleExits, key)
 	if q.exits == nil {
 		q.exits = make(map[quotaKey]map[string]int)
@@ -67,10 +81,9 @@ func (q *quotaBook) attachExit(rule wire.Forward, ticket string) {
 	q.exits[key][ticket]++
 }
 
-func (q *quotaBook) detachExit(rule wire.Forward, ticket string, overlay bool) {
+func (q *quotaBook) detachExit(key quotaKey, ticket string, overlay bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	key := quotaKey{rule.Owner, rule.QuotaEpoch}
 	tickets := q.exits[key]
 	if tickets[ticket] <= 1 {
 		delete(tickets, ticket)
@@ -200,24 +213,29 @@ func (r quotaReservation) finish(actual int) {
 	r.book.mu.Unlock()
 }
 
-func (q *quotaBook) take(rule wire.Forward, length int) (quotaReservation, bool) {
-	reservation, ok, _ := q.reserve(rule, length, false)
+func (q *quotaBook) take(charge quotaCharge, length int) (quotaReservation, bool) {
+	if charge.ratio == 0 {
+		return quotaReservation{}, true
+	}
+	reservation, ok, _ := q.reserve(charge, length, false)
 	return reservation, ok
 }
 
-func (q *quotaBook) reserve(rule wire.Forward, length int, wait bool) (quotaReservation, bool, <-chan struct{}) {
-	if !rule.QuotaManaged || rule.Ratio == 0 {
+func (q *quotaBook) reserve(charge quotaCharge, length int, wait bool) (quotaReservation, bool, <-chan struct{}) {
+	if charge.ratio == 0 {
 		return quotaReservation{}, true, nil
 	}
-	if rule.Expires > 0 && rule.Expires <= time.Now().Unix() {
+	cost := int64(length) * charge.ratio
+	q.mu.Lock()
+	now := time.Now().Unix()
+	if charge.expires > 0 && charge.expires <= now {
+		q.mu.Unlock()
 		return quotaReservation{}, false, nil
 	}
-	cost := int64(length) * rule.Ratio
-	q.mu.Lock()
-	key := quotaKey{rule.Owner, rule.QuotaEpoch}
+	key := charge.key
 	g := q.active[key]
 	eligible := q.rules[key] || len(q.exits[key]) > 0
-	if !eligible || g == nil || g.closing || g.Expires <= time.Now().Unix() || cost > g.Allocated-g.spent-g.pending {
+	if !eligible || g == nil || g.closing || g.Expires <= now || cost > g.Allocated-g.spent-g.pending {
 		var changed chan struct{}
 		if eligible {
 			q.requestSync()
@@ -240,7 +258,7 @@ func (q *quotaBook) reserve(rule wire.Forward, length int, wait bool) (quotaRese
 		q.requestSync()
 	}
 	q.mu.Unlock()
-	return quotaReservation{book: q, grant: g, key: key, ratio: rule.Ratio, reservedSize: length}, true, nil
+	return quotaReservation{book: q, grant: g, key: key, ratio: charge.ratio, reservedSize: length}, true, nil
 }
 
 func (q *quotaBook) requestSync() {

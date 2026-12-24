@@ -210,6 +210,9 @@ func (a *admission) enter(ip string, maxConnections, maxIPs int) bool {
 	if maxIPs > 0 && a.ips[ip] == 0 && len(a.ips) >= maxIPs {
 		return false
 	}
+	if a.ips == nil {
+		a.ips = make(map[string]int)
+	}
 	a.ips[ip]++
 	a.active++
 	return true
@@ -230,7 +233,7 @@ func (a *admission) leave(ip string) {
 }
 
 func newAdmission(mbps int) *admission {
-	a := &admission{ips: make(map[string]int), rate: mbps}
+	a := &admission{rate: mbps}
 	if mbps > 0 {
 		a.limiter = rate.NewLimiter(rate.Limit(int64(mbps)*125000), 128<<10)
 	}
@@ -285,6 +288,7 @@ type Engine struct {
 	mu            sync.Mutex
 	listeners     map[listenerKey]*listener
 	counters      map[countKey]*counter
+	pruneCounters bool
 	userAdmission map[int64]*admission
 	ruleAdmission map[int64]*admission
 	activeRules   map[int64]*ruleRuntime
@@ -521,7 +525,7 @@ func (e *Engine) revokeRules(rules []wire.Forward) bool {
 	revoked := make(map[int64]bool)
 	for id, active := range e.activeRules {
 		next := enabled[id]
-		old := active.rule
+		old := &active.rule
 		if next != nil && (!next.QuotaManaged || old.QuotaManaged && next.QuotaEpoch == old.QuotaEpoch) &&
 			(!next.HAProxyQuotaManaged() || old.HAProxyQuotaManaged()) &&
 			(next.Expires == 0 || old.Expires > 0 && next.Expires >= old.Expires) {
@@ -534,6 +538,7 @@ func (e *Engine) revokeRules(rules []wire.Forward) bool {
 	if len(revoked) == 0 {
 		return false
 	}
+	e.pruneCounters = true
 	for key, listener := range e.listeners {
 		if revoked[listener.route.Load().rule.ID] {
 			listener.close()
@@ -579,14 +584,15 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 			return fmt.Errorf("remove revoked rules from cache: %w", err)
 		}
 	}
-	next := map[listenerKey]*ruleRuntime{}
+	next := make(map[listenerKey]*ruleRuntime, min(len(c.Rules), e.maxListeners))
 	var proxyRules []proxyRule
 	newCounters := make(map[countKey]*counter)
 	users := make(map[int64]*admission)
-	rules := make(map[int64]*admission)
+	rules := make(map[int64]*admission, len(c.Rules))
 	candidates := make(map[int64]*ruleRuntime, len(c.Rules))
 	paths := pathCache{bySlice: make(map[hopSlice]*relay.Session), byHash: make(map[[32]byte]*relay.Session), mux: &e.mux}
-	for _, f := range c.Rules {
+	for i := range c.Rules {
+		f := c.Rules[i]
 		if !f.Enabled {
 			continue
 		}
@@ -627,7 +633,7 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 			users[f.Owner] = user
 		}
 		rr := e.activeRules[f.ID]
-		if rr == nil || f.TLSShared || !reflect.DeepEqual(rr.rule, f) {
+		if rr == nil || f.TLSShared || !reflect.DeepEqual(&rr.rule, &c.Rules[i]) {
 			var err error
 			rr, err = compile(f, stats, backupStats, user, rule, paths, &e.quota, e.reverse)
 			if err != nil {
@@ -747,6 +753,9 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 	}
 	for key, l := range e.listeners {
 		if rr := next[key]; rr != nil {
+			if l.route.Load().ruleRuntime == rr && !(key.network == "tcp" && rr.rule.HAProxyGoManaged()) {
+				continue
+			}
 			route := routeFor(key, rr)
 			l.route.Store(route)
 			if key.network == "tcp" && rr.rule.HAProxy && route.proxyAddress == "" {
@@ -781,6 +790,7 @@ func (e *Engine) apply(ctx context.Context, c wire.Config, save, invalidateCache
 		e.counters[key] = stats
 	}
 	e.userAdmission, e.ruleAdmission, e.activeRules = users, rules, candidates
+	e.pruneCounters = true
 	success = true
 	e.applied = c.Revision
 	e.quota.updateRules(c.Rules)
@@ -830,28 +840,41 @@ func (e *Engine) Traffic() []wire.Traffic {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.proxy.connections = 0
-	for _, process := range []*proxyProcess{e.proxy.active, e.proxy.draining} {
+	for _, slot := range []**proxyProcess{&e.proxy.active, &e.proxy.draining} {
+		process := *slot
+		if process == nil {
+			continue
+		}
 		if process.running() {
 			connections, _ := process.sample()
 			e.proxy.connections += connections
 		}
+		// Wait() finishes copying stdout before closing done. Check it before
+		// flushing: a process exiting during the flush stays for the next tick.
+		if !process.running() {
+			*slot = nil
+		}
 		process.flushTraffic()
 	}
-	if !e.proxy.draining.running() {
-		e.proxy.draining = nil
-	}
-	if !e.proxy.active.running() {
-		e.proxy.active = nil
-	}
 	values := []wire.Traffic{}
-	activeProxy, drainingProxy := e.proxy.active.running(), e.proxy.draining.running()
+	// Ownership can change only on apply, revoke or restore. Keep checking
+	// retired counters until all old connections and both proxies release them.
+	prune := e.pruneCounters
+	e.pruneCounters = false
 	for k, v := range e.counters {
-		active := e.activeRules[k.id]
-		if (active == nil || (active.accounting != v && active.backupAccounting != v && active.splitAccounting != v && active.proxyAccounting != v)) &&
-			(!activeProxy || e.proxy.active.counters[k.id] != v) &&
-			(!drainingProxy || e.proxy.draining.counters[k.id] != v) &&
-			v.writers.CompareAndSwap(0, -1) {
-			delete(e.counters, k)
+		if prune {
+			active := e.activeRules[k.id]
+			if active == nil || active.accounting != v && active.backupAccounting != v && active.splitAccounting != v && active.proxyAccounting != v {
+				if e.proxy.active != nil && e.proxy.active.counters[k.id] == v ||
+					e.proxy.draining != nil && e.proxy.draining.counters[k.id] == v || !v.writers.CompareAndSwap(0, -1) {
+					e.pruneCounters = true
+				} else {
+					delete(e.counters, k)
+				}
+			}
+		}
+		if v.in.Load() == 0 && v.out.Load() == 0 {
+			continue
 		}
 		in, out := v.in.Swap(0), v.out.Swap(0)
 		if in != 0 || out != 0 {
@@ -891,6 +914,7 @@ func (e *Engine) restore(values []wire.Traffic) {
 		k := countKey{id: v.RuleID, ratio: v.Ratio, epoch: epoch, quotaManaged: v.QuotaManaged}
 		if e.counters[k] == nil {
 			e.counters[k] = &counter{}
+			e.pruneCounters = true
 		}
 		e.counters[k].in.Add(v.In)
 		e.counters[k].out.Add(v.Out)
@@ -1060,17 +1084,15 @@ func (rr *ruleRuntime) recordRoute(last *atomic.Int64, backup bool) {
 	last.Store(at)
 }
 
-func (rr *ruleRuntime) billing(backup, metered bool) (wire.Forward, *counter) {
-	rule := rr.rule
+func (rr *ruleRuntime) billing(backup, metered bool) (quotaCharge, *counter) {
+	rule := &rr.rule
 	if metered {
-		rule.Ratio = rule.EntryRatio
-		return rule, rr.splitAccounting
+		return chargeFor(rule, rule.EntryRatio), rr.splitAccounting
 	}
 	if backup && rule.BackupRatio != nil {
-		rule.Ratio = *rule.BackupRatio
-		return rule, rr.backupAccounting
+		return chargeFor(rule, *rule.BackupRatio), rr.backupAccounting
 	}
-	return rule, rr.accounting
+	return chargeFor(rule, rule.Ratio), rr.accounting
 }
 
 type loadConn struct {
@@ -1274,11 +1296,12 @@ func (rr *ruleRuntime) serveTCP(ctx context.Context, client net.Conn) {
 	<-done
 }
 
+var smallTCPBuffers = sync.Pool{New: func() any { return new([2 << 10]byte) }}
 var tcpBuffers = sync.Pool{New: func() any { return new([16 << 10]byte) }}
 
 type countedWriter struct {
 	runtime *ruleRuntime
-	billing wire.Forward
+	billing quotaCharge
 	ctx     context.Context
 	io.Writer
 	limit     *rate.Limiter
@@ -1286,7 +1309,7 @@ type countedWriter struct {
 	bytes     *atomic.Int64
 }
 
-func (w countedWriter) Write(p []byte) (int, error) {
+func (w *countedWriter) Write(p []byte) (int, error) {
 	if w.limit != nil {
 		if e := w.limit.WaitN(w.ctx, len(p)); e != nil {
 			return 0, e
@@ -1307,10 +1330,39 @@ func (w countedWriter) Write(p []byte) (int, error) {
 	return n, e
 }
 
-func (rr *ruleRuntime) copy(ctx context.Context, dst, src net.Conn, billing wire.Forward, bytes *atomic.Int64) {
-	buf := tcpBuffers.Get().(*[16 << 10]byte)
-	defer tcpBuffers.Put(buf)
-	_, e := io.CopyBuffer(countedWriter{rr, billing, ctx, dst, rr.limit, rr.userLimiter(), bytes}, struct{ io.Reader }{src}, buf[:])
+// Each direction grows independently. A connection waiting for requests
+// should not pin a bulk-transfer buffer for its whole lifetime.
+func (w *countedWriter) copySmall(src io.Reader) (grow bool, err error) {
+	small := smallTCPBuffers.Get().(*[2 << 10]byte)
+	defer smallTCPBuffers.Put(small)
+	for {
+		n, readErr := src.Read(small[:])
+		if n > 0 {
+			written, err := w.Write(small[:n])
+			if err != nil {
+				return false, err
+			}
+			if written != n {
+				return false, io.ErrShortWrite
+			}
+		}
+		if readErr == io.EOF {
+			return false, nil
+		}
+		if readErr != nil || n == len(small) {
+			return readErr == nil, readErr
+		}
+	}
+}
+
+func (rr *ruleRuntime) copy(ctx context.Context, dst, src net.Conn, billing quotaCharge, bytes *atomic.Int64) {
+	writer := countedWriter{rr, billing, ctx, dst, rr.limit, rr.userLimiter(), bytes}
+	grow, e := writer.copySmall(src)
+	if grow {
+		buf := tcpBuffers.Get().(*[16 << 10]byte)
+		_, e = io.CopyBuffer(&writer, struct{ io.Reader }{src}, buf[:])
+		tcpBuffers.Put(buf)
+	}
 	if closer, ok := dst.(interface{ CloseWrite() error }); ok && e == nil {
 		_ = closer.CloseWrite()
 	} else {

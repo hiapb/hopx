@@ -290,6 +290,104 @@ require_systemd() {
   done
 }
 
+# Linux datagram ICMP uses ping_group_range for both IPv4 and IPv6.
+# Never grant CAP_NET_RAW to the forwarding process or widen a custom range.
+ping_range=/proc/sys/net/ipv4/ping_group_range
+ping_conf=/etc/sysctl.d/60-hopx-ping.conf
+
+owns_ping_group() {
+  [[ $1 =~ ^[1-9][0-9]*$ && -f $ping_conf && ! -L $ping_conf ]] &&
+    [[ $(<"$ping_conf") == "# Managed by HopX"$'\n'"net.ipv4.ping_group_range = $1 $1" ]]
+}
+
+configure_node_ping() {
+  local user=$1 name=$2 low high groups gid entry created=false
+  if ! read -r low high < "$ping_range"; then
+    notice "$name 无法读取系统 Ping 策略，转发不受影响。"
+    return 1
+  fi
+  groups=$(id -G "$user") || return 1
+  for gid in $groups; do
+    if (( gid >= low && gid <= high )); then
+      ok 'Ping 权限' "$name · 当前账户已在允许范围内"
+      if owns_ping_group "$gid" && systemctl is-active --quiet "$name.service"; then
+        notice '若刚加入专用组，请在维护时重启对应服务以加载新权限。'
+      fi
+      return 0
+    fi
+  done
+  entry=$(getent group hopx-ping || true)
+  gid=$(cut -d: -f3 <<< "$entry")
+  if [[ $low == 1 && $high == 0 ]]; then
+    if [[ -z $entry && ! -e $ping_conf && ! -L $ping_conf && -w $ping_range ]]; then
+      if [[ ! -d /etc/sysctl.d ]]; then install -d -m 0755 /etc/sysctl.d || return 1; fi
+      groupadd --system hopx-ping || return 1
+      gid=$(getent group hopx-ping | cut -d: -f3)
+      if [[ ! $gid =~ ^[1-9][0-9]*$ ]] ||
+          ! (set -C; printf '# Managed by HopX\nnet.ipv4.ping_group_range = %s %s\n' "$gid" "$gid" > "$ping_conf"); then
+        groupdel hopx-ping || true
+        return 1
+      fi
+      created=true
+    fi
+    if ! owns_ping_group "$gid"; then
+      notice "$name 系统禁止 Ping，请检查系统策略或容器权限。"
+      return 1
+    fi
+    if ! printf '%s %s\n' "$gid" "$gid" > "$ping_range"; then
+      if $created; then cleanup_node_ping || notice '未能清理 Ping 专用组。'; fi
+      notice "$name 系统拒绝调整 Ping 权限。"
+      return 1
+    fi
+  elif [[ $low != "$gid" || $high != "$gid" ]] || ! owns_ping_group "$gid"; then
+    notice "$name 账户不在系统允许的 Ping 组范围 $low–$high 内，已保留原策略。"
+    return 1
+  fi
+  if [[ " $groups " != *" $gid "* ]] && ! usermod -aG hopx-ping "$user"; then
+    if $created; then cleanup_node_ping || notice '未能清理 Ping 专用组。'; fi
+    return 1
+  fi
+  ok 'Ping 权限' "$name · 已配置专用组"
+  if systemctl is-active --quiet "$name.service"; then
+    notice "服务下次启动时生效。为避免中断转发，未自动重启。维护时可执行 sudo systemctl restart $name.service"
+  fi
+}
+
+repair_node_ping() {
+  require_systemd
+  lock_node_registry
+  heading '节点 Ping 权限'
+  local file name user found=false failed=false
+  for file in /etc/systemd/system/hopx-node{,-*}.service; do
+    [[ -f $file ]] || continue
+    name=${file##*/}
+    name=${name%.service}
+    user=hopx-node
+    if [[ $name != hopx-node ]]; then
+      [[ $name =~ ^hopx-node-[a-z][a-z0-9-]{0,19}$ ]] || continue
+      user=hx-node-${name#hopx-node-}
+    fi
+    [[ -f /etc/$name/node.env ]] || continue
+    if ! $found; then publish_node_manager; found=true; fi
+    configure_node_ping "$user" "$name" || failed=true
+  done
+  if ! $found; then notice '本机没有已安装的 HopX 节点。'; fi
+  if $failed; then die '部分节点未能配置 Ping，现有转发服务仍在运行。'; fi
+}
+
+cleanup_node_ping() {
+  local low high gid
+  [[ -f $ping_conf ]] || return 0
+  gid=$(getent group hopx-ping | cut -d: -f3) || return 0
+  owns_ping_group "$gid" || return 0
+  read -r low high < "$ping_range" || return 1
+  if [[ $low == "$gid" && $high == "$gid" ]]; then
+    printf '1 0\n' > "$ping_range" || return 1
+  fi
+  rm -f -- "$ping_conf" || return 1
+  groupdel hopx-ping
+}
+
 configure_mesh_node() {
   local origin=${1%/}
   if [[ $origin =~ ^https://([A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\])(:[0-9]{1,5})?$ ]]; then
@@ -389,6 +487,7 @@ remove_instance() {
 
 cleanup_shared_node_files() {
   has_node_instances && return 0
+  cleanup_node_ping || notice '请检查本机 HopX Ping 专用组和系统配置。'
   if [[ -d $managed_tailscale ]]; then cleanup_tailscale; fi
   local unit
   for unit in hopx-tailscale.service hopx-tailscale@.path hopx-tailscale-cleanup.service hopx-tailscale-cleanup.timer; do
@@ -485,12 +584,14 @@ manage() {
 }
 
 case "${1:-}" in
+  repair-ping) [[ $# == 1 ]] || die '用法：node-install.sh repair-ping'; repair_node_ping; exit ;;
   prepare-tailscale) lock_node_registry; prepare_tailscale; exit ;;
   cleanup-tailscale) lock_node_registry; cleanup_tailscale; exit ;;
   refresh-system) [[ $# == 1 ]] || die '用法：node-install.sh refresh-system'; refresh_node_system; exit ;;
   list|uninstall) manage "$@"; exit ;;
   --help|-h)
     heading '节点管理'
+    printf '  repair-ping                   检查并修复本机节点 Ping 权限\n'
     printf '  list                          查看本机实例\n  uninstall --instance 名称    卸载单个节点\n  uninstall --all               卸载本机全部 HopX 节点\n  refresh-system                补装本机组网组件\n  PANEL_URL TOKEN [安装选项]    接入节点\n\n'
     printf '  --tailscale                   启用 Tailscale 组网\n  --tailscale-port 端口         私网中继端口，默认 38473\n  --tailscale-auth-file 路径    从本机文件读取 Tailscale 短期密钥\n'
     printf '  --relay-auto                  自动识别出口公网 IP，优先监听 46666\n  --relay-port 端口             指定本机中继监听端口\n  --relay-address 主机:端口     自定义出口连接地址\n'
@@ -637,6 +738,7 @@ publish_node_manager
 install_tailscale_units
 write_environment HOPX_RELEASE_KEY "$config/release.pem" >> "$tmp/node.env"
 if $already_registered; then
+  configure_node_ping "$account" "$service" || notice 'Ping 暂不可用，不影响转发。'
   configure_mesh_node "$(configured_panel_origin "$config/node.env")"
   enable_tailscale_trigger
   if [[ -n $tailscale_port ]] && ! grep -Fxq "HOPX_TAILSCALE_PORT=\"$tailscale_port\"" "$config/node.env"; then
@@ -741,6 +843,7 @@ install_node() {
   if ! id "$account" >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir "$dir" --shell /usr/sbin/nologin "$account"
   fi
+  configure_node_ping "$account" "$service" || notice 'Ping 暂不可用，不影响转发。'
   install -d -m 0755 "${runner%/*}"
   install -d -m 0755 "$config"
   configure_mesh_node "$base"

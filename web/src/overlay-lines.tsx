@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Alert, App, Button, Checkbox, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tag } from "antd";
-import { Activity, ArrowRight, Copy, Network, Pencil, Plus, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Activity, ArrowRight, Network, Pencil, Plus, SlidersHorizontal, Trash2 } from "lucide-react";
+import NodeRepair from "./node-repair";
 import { api, useData } from "./api";
 import { useConfirmAction } from "./confirm-action";
 import IconAction from "./icon-action";
@@ -137,29 +138,11 @@ export default function OverlayLines() {
       const status = devices.get(device);
       return status?.online && status.error === missingSystemComponent;
     });
-    const repairURL = new URL("/releases/node-install.sh", window.location.origin);
-    const repairCommand = repairURL.protocol === "https:"
-      ? `( tmp=$(mktemp) && trap 'rm -f -- "$tmp"' EXIT && curl --proto '=https' -fsS -o "$tmp" '${repairURL.href.replaceAll("'", "'\\''")}' && sudo bash "$tmp" refresh-system )`
-      : "";
     return <div className="overlay-paths">
       {needsControl && <Alert type="warning" showIcon message="自动入网控制服务未启用"
         description={<a href="#/settings?section=mesh">前往站点设置配置组网控制域名</a>} />}
       {needsSystemComponent && <Alert type="warning" showIcon message="部分节点缺少系统组网组件"
-        description={<div className="overlay-repair">
-          <p>请在提示补装的节点机器上执行一次。同一台机器有多个实例也只需执行一次。</p>
-          {repairCommand ? <details>
-            <summary>查看补装命令</summary>
-            <pre tabIndex={0}><code>{repairCommand}</code></pre>
-            <Button size="small" icon={<Copy size={14} />} onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(repairCommand);
-                message.success("补装命令已复制");
-              } catch {
-                message.error("请选择命令文本手动复制");
-              }
-            }}>复制补装命令</Button>
-          </details> : <p>请用面板的公网 HTTPS 地址打开本页以获取补装命令。</p>}
-        </div>} />}
+        description={<NodeRepair action="refresh-system" />} />}
       {needsLogin && !catalog.value.autoJoin && <Alert type="info" showIcon message="请将待授权节点加入同一个 Tailscale 私网" />}
       {entryOptions.length > 1 && <label className="overlay-path-source"><span>入口机器</span><Select aria-label="查看入口链路" showSearch optionFilterProp="label"
         options={entryOptions} value={entry} onChange={value => setLinkEntries(current => ({ ...current, [line.id]: value }))} /></label>}

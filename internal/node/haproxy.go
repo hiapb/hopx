@@ -47,33 +47,53 @@ type proxyTrafficLog struct {
 	mu      sync.Mutex
 	closed  map[int64][2]int64
 	pending []byte
+	dirty   bool
+	discard bool
 }
 
 func (l *proxyTrafficLog) Write(data []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.pending = append(l.pending, data...)
-	for {
-		line, rest, ok := bytes.Cut(l.pending, []byte("\n"))
-		if !ok {
-			if len(l.pending) > 4096 {
-				l.pending = l.pending[:0]
-			}
-			return len(data), nil
+	size := len(data)
+	for len(data) > 0 {
+		line, rest, complete := bytes.Cut(data, []byte("\n"))
+		data = rest
+		if l.discard || len(l.pending)+len(line) > 4096 {
+			l.pending = l.pending[:0]
+			l.discard = !complete
+			continue
 		}
-		l.pending = rest
-		fields := bytes.Fields(line)
-		if len(fields) != 3 || !bytes.HasPrefix(fields[0], []byte("hopx_")) {
+		if !complete {
+			l.pending = append(l.pending, line...)
+			break
+		}
+		if len(l.pending) != 0 {
+			line = append(l.pending, line...)
+			l.pending = line[:0]
+		}
+		var fields [3][]byte
+		n := 0
+		for field := range bytes.FieldsSeq(line) {
+			if n == len(fields) {
+				n++
+				break
+			}
+			fields[n] = field
+			n++
+		}
+		if n != len(fields) || !bytes.HasPrefix(fields[0], []byte("hopx_")) {
 			continue
 		}
 		id, idErr := strconv.ParseInt(string(fields[0][5:]), 10, 64)
 		in, inErr := strconv.ParseInt(string(fields[1]), 10, 64)
 		out, outErr := strconv.ParseInt(string(fields[2]), 10, 64)
-		if idErr == nil && inErr == nil && outErr == nil {
+		if idErr == nil && inErr == nil && outErr == nil && id > 0 && in >= 0 && out >= 0 {
 			total := l.closed[id]
 			l.closed[id] = [2]int64{total[0] + in, total[1] + out}
+			l.dirty = true
 		}
 	}
+	return size, nil
 }
 
 func (p *proxyProcess) addTraffic(id int64, in, out int64) {
@@ -93,9 +113,13 @@ func (p *proxyProcess) flushTraffic() {
 	}
 	p.log.mu.Lock()
 	defer p.log.mu.Unlock()
+	if !p.log.dirty {
+		return
+	}
 	for id, closed := range p.log.closed {
 		p.addTraffic(id, closed[0], closed[1])
 	}
+	p.log.dirty = false
 }
 
 type proxyFrontend struct {
@@ -328,10 +352,14 @@ func (p *proxyProcess) sample() (int, error) {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(time.Second))
-	if _, err := io.WriteString(conn, "show stat\n"); err != nil {
+	// All proxies, frontend rows only. Backend/server rows grow with the
+	// number of targets and do not participate in our traffic accounting.
+	if _, err := io.WriteString(conn, "show stat -1 1 -1\n"); err != nil {
 		return 0, err
 	}
 	reader := csv.NewReader(conn)
+	// Rows are consumed before the next Read, even with many backends per rule.
+	reader.ReuseRecord = true
 	header, err := reader.Read()
 	if err != nil {
 		return 0, err
@@ -346,6 +374,8 @@ func (p *proxyProcess) sample() (int, error) {
 		}
 	}
 	connections := 0
+	px, sv := fields["pxname"], fields["svname"]
+	bin, bout, scur := fields["bin"], fields["bout"], fields["scur"]
 	for {
 		row, err := reader.Read()
 		if errors.Is(err, io.EOF) {
@@ -354,8 +384,8 @@ func (p *proxyProcess) sample() (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		name := row[fields["pxname"]]
-		if row[fields["svname"]] != "FRONTEND" || !strings.HasPrefix(name, "hopx_") {
+		name := row[px]
+		if row[sv] != "FRONTEND" || !strings.HasPrefix(name, "hopx_") {
 			continue
 		}
 		id, _ := strconv.ParseInt(strings.TrimPrefix(name, "hopx_"), 10, 64)
@@ -363,9 +393,9 @@ func (p *proxyProcess) sample() (int, error) {
 		if stats == nil {
 			continue
 		}
-		in, _ := strconv.ParseInt(row[fields["bin"]], 10, 64)
-		out, _ := strconv.ParseInt(row[fields["bout"]], 10, 64)
-		active, _ := strconv.Atoi(row[fields["scur"]])
+		in, _ := strconv.ParseInt(row[bin], 10, 64)
+		out, _ := strconv.ParseInt(row[bout], 10, 64)
+		active, _ := strconv.Atoi(row[scur])
 		p.addTraffic(id, in, out)
 		connections += active
 	}
@@ -694,8 +724,7 @@ func (route *listenerRoute) serveQuotaProxy(client net.Conn) {
 		return
 	}
 	defer route.leave(ip)
-	billing := route.rule
-	billing.Ratio = billing.HAProxyRatio
+	billing := chargeFor(&route.rule, route.rule.HAProxyRatio)
 	reservation, allowed := route.quota.take(billing, 1)
 	if !allowed {
 		return

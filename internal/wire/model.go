@@ -496,6 +496,8 @@ type DiagnosticPoll struct {
 }
 
 type DiagnosticResult struct {
+	PingPermissionDenied bool `json:"pingPermissionDenied,omitempty"`
+
 	RecentRoutes []RecentRoute      `json:"recentRoutes,omitempty"`
 	Bindings     []PortBinding      `json:"bindings,omitempty"`
 	Links        []LinkProbe        `json:"links,omitempty"`

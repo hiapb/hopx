@@ -17,6 +17,55 @@ import (
 	"hopx/internal/wire"
 )
 
+func TestNodeStreamIsolationAndSubscriptionChanges(t *testing.T) {
+	s := &Server{nodeStatus: nodeStatusSnapshot{
+		until:  time.Now().Add(time.Hour),
+		groups: []wire.DeviceGroup{{ID: 4, UserGroup: 2}},
+		devices: []wire.Device{{ID: 7, GroupID: 4, Online: true,
+			Registration: wire.Registration{IPv4: "192.0.2.7", Name: "test"}}},
+	}}
+	admin, member := User{ID: 1, Admin: true}, User{ID: 2, Group: 2}
+	var a, m nodeStream
+	refresh := func(feed *nodeStream, viewer User, updates, removed, viewers int) {
+		t.Helper()
+		if err := feed.refresh(s, viewer); err != nil {
+			t.Fatal(err)
+		}
+		got := 0
+		if state := s.nodeBandwidth[7]; state != nil {
+			got = state.viewers
+		}
+		if len(feed.Items) != updates || len(feed.Removed) != removed || got != viewers {
+			t.Fatalf("updates=%d removed=%d subscribers=%d", len(feed.Items), len(feed.Removed), got)
+		}
+	}
+	refresh(&a, admin, 1, 0, 1)
+	refresh(&m, member, 1, 0, 2)
+	if a.Items[0].IPv4 == "" || m.Items[0].IPv4 != "" || a.Items[0] == m.Items[0] {
+		t.Fatal("stream snapshots are not isolated")
+	}
+	refresh(&m, member, 0, 0, 2)
+	if encoded, _ := json.Marshal(&m); string(encoded) != `{"items":[],"removed":[]}` {
+		t.Fatalf("unexpected empty event: %s", encoded)
+	}
+	refresh(&a, member, 1, 0, 2)
+	if a.Items[0].IPv4 != "" {
+		t.Fatal("admin address retained after demotion")
+	}
+	refresh(&m, User{ID: 2, Group: 3}, 0, 1, 1)
+	refresh(&m, member, 1, 0, 2)
+	s.nodeStatus.devices[0].Online = false
+	refresh(&a, member, 1, 0, 1)
+	refresh(&m, member, 1, 0, 0)
+	s.nodeStatus.devices[0].Online = true
+	refresh(&m, member, 1, 0, 1)
+	s.nodeStatus.devices[0].StatusHidden = true
+	refresh(&m, member, 0, 1, 0)
+	if len(m.previous) != 0 || len(m.groups) != 0 || len(s.nodeBandwidth) != 0 {
+		t.Fatal("hidden node retained in stream")
+	}
+}
+
 func TestNodeBandwidthStreamAndCheckpoint(t *testing.T) {
 	panel, err := Open(Options{Database: filepath.Join(t.TempDir(), "test.db"), AdminPassword: "test-password-123"})
 	if err != nil {
@@ -105,7 +154,7 @@ func TestNodeBandwidthStreamAndCheckpoint(t *testing.T) {
 	var visible []wire.Device
 	testRequest(t, client, "GET", base+"/nodes", nil, nil, 200, &visible)
 	if len(visible) != 1 || visible[0].Metrics.Bandwidth != newer.Metrics.Bandwidth ||
-		len(panel.bandwidthUpdates(map[int64]wire.Device{node.ID: visible[0]})) != 0 {
+		len(panel.bandwidthUpdates(map[int64]*wire.Device{node.ID: &visible[0]}, nil)) != 0 {
 		t.Fatalf("older live upload overrode a newer heartbeat: %+v", visible)
 	}
 

@@ -91,6 +91,15 @@ func TestNodeAddressesAndCredentialsStayScoped(t *testing.T) {
 	if err != nil || len(personal) != 1 || personal[0].IPv4 != "192.0.2.3" {
 		t.Fatal("owners should retain addresses in their personal device management")
 	}
+	one, err := s.filteredDevices(member, 0, 1)
+	if err != nil || len(one) != 1 || one[0].ID != 1 || one[0].IPv4 != "" || one[0].ReverseToken != "" {
+		t.Fatal("single-node diagnostic returned the wrong node or exposed its address or credentials")
+	}
+	for _, id := range []int64{1, 3, 404} {
+		if nodes, err := s.filteredDevices(User{ID: 5, Group: 7}, 0, id); err != nil || len(nodes) != 0 {
+			t.Fatal("single-node diagnostic bypassed visibility or returned a missing node")
+		}
+	}
 	rec = httptest.NewRecorder()
 	s.listNodes(rec, httptest.NewRequest(http.MethodGet, "/api/nodes", nil), User{ID: 1, Admin: true})
 	if strings.Contains(rec.Body.String(), "fixture-secret") || !strings.Contains(rec.Body.String(), "192.0.2.2") {

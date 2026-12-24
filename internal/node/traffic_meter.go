@@ -55,12 +55,12 @@ func (e *Engine) meterTarget(ctx context.Context, ticket string, target net.Conn
 	conn := &exitConn{Conn: target, ctx: ctx, traffic: traffic}
 	if meter.Managed {
 		conn.quota = &e.quota
-		conn.billing = wire.Forward{Rule: wire.Rule{Owner: meter.Owner}, Ratio: meter.Ratio, QuotaEpoch: meter.Epoch, QuotaManaged: true}
-		e.quota.attachExit(conn.billing, ticket)
+		conn.billing = quotaCharge{key: quotaKey{meter.Owner, meter.Epoch}, ratio: meter.Ratio}
+		e.quota.attachExit(conn.billing.key, ticket)
 	}
 	return conn, func() {
 		if conn.quota != nil {
-			conn.quota.detachExit(conn.billing, ticket, meter.Overlay)
+			conn.quota.detachExit(conn.billing.key, ticket, meter.Overlay)
 		}
 		e.exitMu.Lock()
 		traffic.refs--
@@ -94,7 +94,7 @@ type exitConn struct {
 	ctx     context.Context
 	traffic *exitTraffic
 	quota   *quotaBook
-	billing wire.Forward
+	billing quotaCharge
 }
 
 func (c *exitConn) take(size int) (quotaReservation, error) {

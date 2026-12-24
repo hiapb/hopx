@@ -175,21 +175,20 @@ func TestOverlayRequestsFullPermissionsAfterLateRenewal(t *testing.T) {
 
 func TestOverlayExitReusesQuotaAcrossShortConnections(t *testing.T) {
 	book := quotaBook{active: make(map[quotaKey]*localGrant)}
-	rule := wire.Forward{Rule: wire.Rule{Owner: 1}, QuotaManaged: true, Ratio: 1000}
 	key := quotaKey{owner: 1}
 	book.apply([]wire.QuotaGrant{{ID: "grant", Owner: 1, Allocated: 80000, Expires: time.Now().Add(time.Minute).Unix()}}, nil)
-	book.attachExit(rule, "meter")
-	book.detachExit(rule, "meter", true)
+	book.attachExit(key, "meter")
+	book.detachExit(key, "meter", true)
 	if claim := book.claims(false)[0]; claim.Close || claim.Want {
 		t.Fatalf("idle exit should hold its allowance without requesting more: %+v", claim)
 	}
-	book.attachExit(rule, "meter")
-	reservation, ok := book.take(rule, 8)
+	book.attachExit(key, "meter")
+	reservation, ok := book.take(quotaCharge{key: key, ratio: 1000}, 8)
 	if !ok {
 		t.Fatal("the next connection could not use the held allowance")
 	}
 	reservation.finish(8)
-	book.detachExit(rule, "meter", true)
+	book.detachExit(key, "meter", true)
 	book.idleExits[key] = time.Now().Add(-time.Second)
 	if claim := book.claims(false)[0]; !claim.Close || claim.Spent != 8000 {
 		t.Fatalf("idle allowance did not close and settle: %+v", claim)
