@@ -618,6 +618,14 @@ button.probe-meter { width: 100%; border: 0; border-radius: 4px; background: non
   .probe-filters .ant-select { flex: 1 1 94px; max-width: none; }
   .node-head { gap: 0 10px; }
   .probe-group-rates { gap: 2px 8px; }
+  .node-table .probe-addresses .mono {
+    display: inline-flex;
+    align-items: center;
+    font-family: ui-monospace, monospace;
+    white-space: nowrap;
+    overflow-wrap: normal;
+  }
+  .node-table .probe-addresses svg { flex: none; }
   .node-table .probe-rate { white-space: nowrap; }
   .probe-rate-unit { font-size: 11px; font-weight: 550; }
 }

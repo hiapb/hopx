@@ -310,9 +310,6 @@ configure_node_ping() {
   for gid in $groups; do
     if (( gid >= low && gid <= high )); then
       ok 'Ping 权限' "$name · 当前账户已在允许范围内"
-      if owns_ping_group "$gid" && systemctl is-active --quiet "$name.service"; then
-        notice '若刚加入专用组，请在维护时重启对应服务以加载新权限。'
-      fi
       return 0
     fi
   done
@@ -348,20 +345,75 @@ configure_node_ping() {
     return 1
   fi
   ok 'Ping 权限' "$name · 已配置专用组"
-  if systemctl is-active --quiet "$name.service"; then
-    notice "服务下次启动时生效。为避免中断转发，未自动重启。维护时可执行 sudo systemctl restart $name.service"
+}
+
+# id -G sees newly assigned groups immediately. The running process keeps
+# its old credentials until systemd launches the next node version.
+ping_process_status() {
+  local pid=$1 uid=$2 gid=$3
+  [[ $pid =~ ^[1-9][0-9]*$ && -r /proc/$pid/status ]] || return 2
+  awk -v uid="$uid" -v gid="$gid" '
+    $1 == "Uid:" { owner = ($3 == uid) }
+    $1 == "Gid:" { primary = ($3 == gid) }
+    $1 == "Groups:" {
+      known = 1
+      for (i = 2; i <= NF; i++) if ($i == gid) member = 1
+    }
+    END { if (!owner || !known) exit 2; if (!primary && !member) exit 3 }
+  ' "/proc/$pid/status"
+}
+
+activate_node_ping() {
+  local user=$1 name=$2 apply=$3 low high uid pid status next attempt
+  read -r low high < "$ping_range" || return 1
+  [[ $low == "$high" ]] && owns_ping_group "$low" || return 0
+  systemctl is-active --quiet "$name.service" || return 0
+  uid=$(id -u "$user") || return 1
+  pid=$(systemctl show --property=MainPID --value "$name.service") || return 1
+  if ping_process_status "$pid" "$uid" "$low"; then
+    ok 'Ping 权限' "$name · 运行中已生效"
+    return 0
+  else
+    status=$?
   fi
+  if [[ $status != 3 ]]; then
+    notice "$name 无法确认当前进程的权限，已保留运行状态。"
+    return 1
+  fi
+  if [[ $apply != --apply || -e /opt/$name/state/update.pending ]]; then
+    notice "$name 将在节点自动升级或下次启动时加载权限。"
+    return 0
+  fi
+  # Only the explicit repair command can restart a stale instance. Never
+  # revive an inactive service or restart an instance already rolling out.
+  next=$(systemctl show --property=MainPID --value "$name.service") || return 1
+  [[ $next == "$pid" ]] || return 0
+  notice "$name 正在重新加载服务，现有连接可能短暂中断。"
+  systemctl try-restart "$name.service" || return 1
+  # Type=simple may become active before systemd has switched the UID.
+  for ((attempt=0; attempt<20; attempt++)); do
+    next=$(systemctl show --property=MainPID --value "$name.service") || return 1
+    if [[ $next != "$pid" ]] && ping_process_status "$next" "$uid" "$low"; then
+      ok 'Ping 权限' "$name · 已自动加载"
+      return 0
+    fi
+    sleep 0.1
+  done
+  notice "$name 尚未确认新进程的 Ping 权限。"
+  return 1
 }
 
 repair_node_ping() {
   require_systemd
   lock_node_registry
   heading '节点 Ping 权限'
-  local file name user found=false failed=false
+  local file name user target=${1:-} found=false failed=false
+  if [[ $target == default ]]; then target=hopx-node; elif [[ -n $target ]]; then target=hopx-node-$target; fi
   for file in /etc/systemd/system/hopx-node{,-*}.service; do
     [[ -f $file ]] || continue
     name=${file##*/}
     name=${name%.service}
+    [[ -z $target || $target == "$name" ]] || continue
     user=hopx-node
     if [[ $name != hopx-node ]]; then
       [[ $name =~ ^hopx-node-[a-z][a-z0-9-]{0,19}$ ]] || continue
@@ -369,10 +421,15 @@ repair_node_ping() {
     fi
     [[ -f /etc/$name/node.env ]] || continue
     if ! $found; then publish_node_manager; found=true; fi
-    configure_node_ping "$user" "$name" || failed=true
+    if ! configure_node_ping "$user" "$name" || ! activate_node_ping "$user" "$name" "${target:+--apply}"; then
+      failed=true
+    fi
   done
-  if ! $found; then notice '本机没有已安装的 HopX 节点。'; fi
-  if $failed; then die '部分节点未能配置 Ping，现有转发服务仍在运行。'; fi
+  if ! $found; then
+    [[ -z $target ]] || die "本机没有找到 $target。"
+    notice '本机没有已安装的 HopX 节点。'
+  fi
+  if $failed; then die '部分节点的 Ping 权限尚未确认，请检查对应服务状态和系统策略。'; fi
 }
 
 cleanup_node_ping() {
@@ -584,14 +641,17 @@ manage() {
 }
 
 case "${1:-}" in
-  repair-ping) [[ $# == 1 ]] || die '用法：node-install.sh repair-ping'; repair_node_ping; exit ;;
+  repair-ping)
+    [[ $# == 1 || ( $# == 3 && $2 == --apply && $3 =~ ^[a-z][a-z0-9-]{0,19}$ ) ]] || die '用法：node-install.sh repair-ping [--apply 实例名]'
+    repair_node_ping "${3:-}"
+    exit ;;
   prepare-tailscale) lock_node_registry; prepare_tailscale; exit ;;
   cleanup-tailscale) lock_node_registry; cleanup_tailscale; exit ;;
   refresh-system) [[ $# == 1 ]] || die '用法：node-install.sh refresh-system'; refresh_node_system; exit ;;
   list|uninstall) manage "$@"; exit ;;
   --help|-h)
     heading '节点管理'
-    printf '  repair-ping                   检查并修复本机节点 Ping 权限\n'
+    printf '  repair-ping [--apply 实例名]  修复 Ping 权限，--apply 仅在指定运行实例尚未加载新组时重启它\n'
     printf '  list                          查看本机实例\n  uninstall --instance 名称    卸载单个节点\n  uninstall --all               卸载本机全部 HopX 节点\n  refresh-system                补装本机组网组件\n  PANEL_URL TOKEN [安装选项]    接入节点\n\n'
     printf '  --tailscale                   启用 Tailscale 组网\n  --tailscale-port 端口         私网中继端口，默认 38473\n  --tailscale-auth-file 路径    从本机文件读取 Tailscale 短期密钥\n'
     printf '  --relay-auto                  自动识别出口公网 IP，优先监听 46666\n  --relay-port 端口             指定本机中继监听端口\n  --relay-address 主机:端口     自定义出口连接地址\n'

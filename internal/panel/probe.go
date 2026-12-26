@@ -762,6 +762,9 @@ func (s *Server) runDiagnostic(w http.ResponseWriter, r *http.Request, nodeID in
 		if !showIP {
 			result.Address = ""
 		}
+		if task.PublicOnly || task.PingHost == "" {
+			result.PingInstance, result.PingPermissionState = "", ""
+		}
 		respond(w, 200, result)
 	case http.StatusTooManyRequests:
 		fail(w, status, "诊断任务繁忙，请稍后再试")

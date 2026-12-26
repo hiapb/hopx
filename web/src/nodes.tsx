@@ -47,6 +47,15 @@ const trafficDirections = [
   { label: "下行", rate: "inMbps", total: "inBytes", cumulative: "总下载", Icon: ArrowDown },
 ] as const;
 type TrafficDirection = (typeof trafficDirections)[number];
+type PingResponse = {
+  connected: boolean;
+  latencyMs: number;
+  address?: string;
+  error?: string;
+  pingPermissionDenied?: boolean;
+  pingPermissionState?: "pending" | "restricted" | "setup";
+  pingInstance?: string;
+};
 
 function ResourceMeter({ node, metric, label, narrow }: {
   node: Node;
@@ -272,7 +281,7 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
         if (!document.hidden) {
           const result = await api<NodeRollout>("/admin/node-rollout", "GET", undefined, request.signal);
           if (!request.signal.aborted) {
-            setRollout(current => current?.version === result.version && current.node === result.node &&
+            setRollout(current => current && current.version === result.version && current.node === result.node &&
               current.name === result.name && current.phase === result.phase && current.reason === result.reason ? current : result);
           }
         }
@@ -312,7 +321,7 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
   const [pingNodeID, setPingNodeID] = useState<number>();
   const [pingHost, setPingHost] = useState("");
   const [pingPending, setPingPending] = useState(false);
-  const [pingResult, setPingResult] = useState<{ id: number; text: string; ok: boolean; checkPermission?: boolean }>();
+  const [pingResult, setPingResult] = useState<{ id: number; text: string; ok: boolean; repair?: boolean; instance?: string }>();
   const pingNode = pingNodeID === undefined ? undefined : nodes[pingNodeID];
   const canPing = Boolean(lookingGlass && pingNode?.online && pingNode.acceptPing);
   const pingRequest = useRef<AbortController | undefined>(undefined);
@@ -333,14 +342,22 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
     setPingResult(undefined);
     setPingPending(true);
     try {
-      const result = await api<{ connected: boolean; latencyMs: number; address?: string; error?: string; pingPermissionDenied?: boolean }>(
+      const result = await api<PingResponse>(
         "/nodes/" + nodeID + "/ping", "POST", { host: pingHost.trim() }, request.signal,
       );
       const legacy = result.error === "该节点无法创建 ICMP 套接字";
-      const label = result.connected ? "Ping 成功 · " + result.latencyMs + " ms"
+      const denied = !result.connected && (legacy || result.pingPermissionDenied);
+      const upgrading = (rollout?.phase === "updating" || rollout?.phase === "checking") &&
+        (rollout.node === nodeID || rollout.version !== pingNode.version);
+      const state = user.admin && denied ? result.pingPermissionState : undefined;
+      let label = result.connected ? "Ping 成功 · " + result.latencyMs + " ms"
         : legacy ? "节点无法发起 Ping，请检查 ICMP 权限" : result.error || "未收到 Ping 响应";
+      if (state === "pending") label = "Ping 权限已配置，节点下次自动升级或启动时生效";
+      else if (state === "restricted") label = "系统策略限制了 ICMP Ping，请检查主机或容器的权限设置";
+      else if (user.admin && denied && upgrading) label = "正在发布节点更新，请在升级完成后重试 Ping";
       if (!request.signal.aborted) setPingResult({ id: nodeID, ok: result.connected,
-        checkPermission: !result.connected && (legacy || result.pingPermissionDenied),
+        repair: user.admin && denied && !upgrading && state !== "restricted" && state !== "pending",
+        instance: result.pingInstance,
         text: label + (result.address && !legacy ? " · " + result.address : "") });
     } catch (error) {
       if (!request.signal.aborted) setPingResult({ id: nodeID, ok: false, text: (error as Error).message });
@@ -725,6 +742,14 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
           {shown.map(({ group: g, all, matches }) => {
             const running = all.filter(node => node.online);
             const totals = sumBandwidth(all);
+            // Keep the copy icon with the address. Size each scrollable table
+            // independently so IPv4-only groups don't reserve space for IPv6.
+            const tableColumns = mobile && showExitIP ? columns.map(column => {
+              if (column !== addressColumn) return column;
+              const chars = matches.reduce((max, node) =>
+                Math.max(max, node.ipv4?.length ?? 0, node.ipv6?.length ?? 0), 0);
+              return { ...column, width: Math.max(148, chars * 8 + 36) };
+            }) : columns;
             return (
               <section className="node-section" key={g.id} aria-labelledby={"node-group-" + g.id}>
                 <header className="node-head">
@@ -749,10 +774,10 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
                   size="small"
                   rowKey="id"
                   tableLayout="fixed"
-                  scroll={mobile ? { x: columns.reduce((width, column) => width + (typeof column.width === "number" ? column.width : 0), 0) } : undefined}
+                  scroll={mobile ? { x: tableColumns.reduce((width, column) => width + (typeof column.width === "number" ? column.width : 0), 0) } : undefined}
                   dataSource={matches}
                   pagination={matches.length > 25 ? { pageSize: 25, hideOnSinglePage: true, size: "small" } : false}
-                  columns={columns}
+                  columns={tableColumns}
                 /> : <p className="probe-group-empty">此设备组暂无节点</p>}
               </section>
             );
@@ -916,7 +941,7 @@ export default function Nodes({ user, lookingGlass, showExitIP }: { user: User; 
               </Space.Compact>}
         {pingResult && pingResult.id === pingNodeID && <Alert style={{ marginTop: 12 }} showIcon
           type={pingResult.ok ? "success" : "warning"} message={pingResult.text}
-          description={user.admin && pingResult.checkPermission ? <NodeRepair action="repair-ping" /> : undefined} />}
+          description={user.admin && pingResult.repair ? <NodeRepair action="repair-ping" instance={pingResult.instance} /> : undefined} />}
       </Modal>
     </section>
   );

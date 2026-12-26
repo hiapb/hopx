@@ -7,6 +7,12 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
+	"os/user"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -30,7 +36,77 @@ func pingHost(ctx context.Context, task wire.DiagnosticTask) *wire.DiagnosticRes
 	if err != nil {
 		return &wire.DiagnosticResult{ID: task.ID, Error: "目标名称解析失败"}
 	}
-	return pingResolved(ctx, task, addresses)
+	result := pingResolved(ctx, task, addresses)
+	// Only inspect local policy for an administrator after a socket denial.
+	// A timeout or an unreachable host never needs a permission repair.
+	if result.PingPermissionDenied && !task.PublicOnly && runtime.GOOS == "linux" {
+		result.PingPermissionState, result.PingInstance = pingPermissionState()
+	}
+	return result
+}
+
+func pingPermissionState() (state, instance string) {
+	account, err := user.Current()
+	if err != nil {
+		return "", ""
+	}
+	switch {
+	case account.Username == "hopx-node":
+		instance = "default"
+	case strings.HasPrefix(account.Username, "hx-node-"):
+		instance = strings.TrimPrefix(account.Username, "hx-node-")
+	}
+	data, err := os.ReadFile("/proc/sys/net/ipv4/ping_group_range")
+	if err != nil {
+		return "", instance
+	}
+	groups, err := os.Getgroups()
+	if err != nil {
+		return "", instance
+	}
+	state, gid := pingGroupPolicy(string(data), append(groups, os.Getegid()))
+	if gid == "" {
+		return state, instance
+	}
+	group, err := user.LookupGroup("hopx-ping")
+	if err != nil || group.Gid != gid {
+		return "restricted", instance
+	}
+	// GroupIds reads the account database, unlike Getgroups which reads
+	// the credentials of this process at its last start.
+	ids, err := account.GroupIds()
+	if err != nil {
+		return "", instance
+	}
+	if slices.Contains(ids, gid) {
+		return "pending", instance
+	}
+	return "setup", instance
+}
+
+func pingGroupPolicy(policy string, groups []int) (state, checkGID string) {
+	fields := strings.Fields(policy)
+	if len(fields) != 2 {
+		return "", ""
+	}
+	low, errLow := strconv.Atoi(fields[0])
+	high, errHigh := strconv.Atoi(fields[1])
+	if errLow != nil || errHigh != nil {
+		return "", ""
+	}
+	if low == 1 && high == 0 {
+		return "setup", ""
+	}
+	for _, gid := range groups {
+		if gid >= low && gid <= high {
+			// A separate container or security policy blocked this socket.
+			return "restricted", ""
+		}
+	}
+	if low == high {
+		return "", fields[0]
+	}
+	return "restricted", ""
 }
 
 func pingResolved(ctx context.Context, task wire.DiagnosticTask, addresses []netip.Addr) *wire.DiagnosticResult {
